@@ -6,6 +6,7 @@ use crate::services::seeder;
 #[command("bot:seed")]
 pub async fn seed(console: &mut Console) -> laravel::Result<()> {
     seeder::ensure_seeded().await?;
+    seeder::reset_stuck_generating_sessions().await?;
     console.success("Seeding selesai (admin bootstrap & starter D2P siap).");
     Ok(())
 }

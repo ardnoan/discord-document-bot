@@ -62,11 +62,14 @@ pub async fn ensure_seeded() -> laravel::Result<()> {
     // (the seeder only seeds an empty table and would not retry).
     db::transaction(async |tx| seed_fresh_install(tx).await).await?;
 
-    fill_missing_template_labels().await?;
-    reset_stuck_generating_sessions().await
+    fill_missing_template_labels().await
 }
 
-async fn reset_stuck_generating_sessions() -> laravel::Result<()> {
+/// Put drafts left in `generating` by a killed process back to collecting. Only `bot:seed` calls
+/// this: the deploy runs it before the server starts, when no generation can be in flight.
+/// `ensure_seeded` must not, because every console command (e.g. `bot:register` run from a
+/// laptop against the production DB) boots the app while the live server may be generating.
+pub async fn reset_stuck_generating_sessions() -> laravel::Result<()> {
     let stuck: Vec<DocSessionRow> = db::table("doc_sessions")
         .filter(col("status").eq(STATUS_GENERATING))
         .get()

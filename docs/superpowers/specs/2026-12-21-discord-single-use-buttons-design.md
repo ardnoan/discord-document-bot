@@ -42,7 +42,9 @@ dua kali. User ingin "satu tombol, satu aksi".
   - Draft yang macet di `generating` (proses mati di tengah penyusunan) dipulihkan dengan dua cara:
     - `bot:seed`, yang berjalan sebelum server di setiap deploy, mengembalikan semua draft
       `generating` ke `collecting_fields` (kalau langkahnya field) atau `collecting_photos`.
-      Jumlahnya dicatat di satu baris log INFO.
+      Jumlahnya dicatat di satu baris log INFO. Hanya `bot:seed` yang melakukannya. Perintah konsol
+      lain (misalnya `bot:register` dari laptop ke database produksi) tidak boleh, karena server
+      yang sedang hidup mungkin sedang menyusun dokumen.
     - Create Doc boleh mengklaim draft `generating` yang `updated_at`-nya lebih dari 15 menit
       lalu, dengan UPDATE bersyarat. Klaim, pelepasan, dan penyelesaian selalu memperbarui
       `updated_at`, jadi klaim yang masih baru tetap dibalas "Dokumen sedang disusun.".

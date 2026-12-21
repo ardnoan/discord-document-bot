@@ -1901,7 +1901,13 @@ async fn startup_resets_stuck_generating_sessions(_app: Application) -> laravel:
         age_session(id, 1).await?;
     }
 
+    // Every console command boots the app and runs ensure_seeded (e.g. `bot:register` from a
+    // laptop against the production DB while the server is generating), so it must not reset.
     seeder::ensure_seeded().await?;
+    assert_eq!(session_status(on_field).await?, "generating");
+
+    // Only `bot:seed`, which the deploy runs before the server starts, resets stuck drafts.
+    seeder::reset_stuck_generating_sessions().await?;
 
     assert_eq!(session_status(on_field).await?, "collecting_fields");
     assert_eq!(session_status(on_section).await?, "collecting_photos");
