@@ -1,6 +1,6 @@
 # Versi dokumen, pilihan template, nama file, dan D2P v2
 
-Tanggal: 2026-12-21 · Status: draf, menunggu builder check dan persetujuan
+Tanggal: 2026-12-21 · Status: disetujui dan diimplementasikan
 
 ## Kenapa
 

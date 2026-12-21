@@ -22,6 +22,10 @@ pub const RESERVED_FIELD_KEYS: &[&str] = &[
     "date_only",
 ];
 
+/// Placeholder lama yang masih diisi `doc_service` dari data pembuat, jadi tetap dianggap dikenal
+/// oleh validasi pola nama file. Bukan kunci terlarang: isian dengan nama ini menimpa nilainya.
+pub const LEGACY_FILENAME_PLACEHOLDERS: &[&str] = &["generated_by", "author", "discord_id"];
+
 /// Nilai placeholder nama file yang tidak berasal dari isian dokumen.
 #[derive(Debug, Clone, Copy)]
 pub struct FilenameVars<'a> {
@@ -310,7 +314,9 @@ impl DocSchema {
         let mut unknown: Vec<String> = Vec::new();
         for caps in re_placeholder.captures_iter(pattern) {
             let name = &caps[1];
-            let known = RESERVED_FIELD_KEYS.contains(&name) || self.find_field(name).is_some();
+            let known = RESERVED_FIELD_KEYS.contains(&name)
+                || LEGACY_FILENAME_PLACEHOLDERS.contains(&name)
+                || self.find_field(name).is_some();
             if !known && !unknown.iter().any(|u| u == name) {
                 unknown.push(name.to_string());
             }
@@ -647,6 +653,17 @@ photo_sections:
         assert_eq!(
             schema.unknown_filename_placeholders("{slug}-{tangal}-{x}-{tangal}"),
             vec!["tangal".to_string(), "x".to_string()]
+        );
+    }
+
+    #[test]
+    fn legacy_creator_placeholders_are_known() {
+        // doc_service still fills these for patterns saved before the new placeholders existed.
+        let schema = DocSchema::default();
+        assert!(
+            schema
+                .unknown_filename_placeholders("{slug}-{generated_by}-{author}-{discord_id}-{date}")
+                .is_empty()
         );
     }
 
