@@ -14,12 +14,16 @@ use crate::services::catalog::{self, StartOutcome};
 use crate::services::discord::{
     self, ButtonDef, CALLBACK_PONG, DiscordAttachment, DiscordClient, DiscordInteraction,
     DiscordMessage, DiscordUser, INTERACTION_APP_COMMAND, INTERACTION_MESSAGE_COMPONENT,
-    INTERACTION_MODAL_SUBMIT, INTERACTION_PING,
+    INTERACTION_MODAL_SUBMIT, INTERACTION_PING, SelectDef,
 };
 use crate::services::doc_service::{
     DocSessionRow, DocTypeRow, SessionPhotoRow, generate_document_for_session,
     log_generation_error, record_upload_timing,
 };
+
+/// `custom_id` of the `/start` select menu of document choices.
+const START_SELECT_ID: &str = "pilih_dokumen";
+const CHOICE_UNAVAILABLE: &str = "Pilihan ini sudah tidak aktif. Jalankan /start lagi.";
 
 fn lerr(e: impl std::fmt::Display) -> laravel::Error {
     laravel::Error::msg(e.to_string())
@@ -258,9 +262,13 @@ async fn handle_slash_command(
 
     match cmd {
         "start" => {
-            let (content, rows) = build_start_prompt(&user.id).await?;
+            let (content, select) = build_start_prompt(&user.id).await?;
+            let response = match &select {
+                Some(select) => discord::msg_response_select(&content, select, true),
+                None => discord::msg_response(&content, &[], true),
+            };
             Ok(InteractionOutcome {
-                response: discord::msg_response(&content, &rows, true),
+                response,
                 deferred: None,
             })
         }
@@ -411,6 +419,19 @@ async fn handle_component(
         .as_ref()
         .and_then(|d| d["custom_id"].as_str())
         .unwrap_or("");
+
+    if custom_id == START_SELECT_ID {
+        let value = interaction
+            .data
+            .as_ref()
+            .and_then(|d| d["values"][0].as_str())
+            .unwrap_or("");
+        let (content, rows) = start_session_for_choice(&user.id, value).await?;
+        return Ok(InteractionOutcome {
+            response: discord::msg_response(&content, &rows, true),
+            deferred: None,
+        });
+    }
 
     if let Some(slug) = custom_id.strip_prefix("start_doc:") {
         let (content, rows) = start_session_for_slug(&user.id, slug).await?;
@@ -564,9 +585,17 @@ pub async fn handle_gateway_message(
         let cmd = trimmed.split_whitespace().next().unwrap_or("");
         match cmd {
             "!start" => {
-                let (content, rows) = build_start_prompt(&msg.author.id).await?;
-                dc.send_channel_message(&msg.channel_id, &content, &rows)
-                    .await?;
+                let (content, select) = build_start_prompt(&msg.author.id).await?;
+                match &select {
+                    Some(select) => {
+                        dc.send_channel_select(&msg.channel_id, &content, select)
+                            .await?
+                    }
+                    None => {
+                        dc.send_channel_message(&msg.channel_id, &content, &[])
+                            .await?;
+                    }
+                }
                 return Ok(());
             }
             "!status" => {
@@ -708,39 +737,33 @@ async fn get_active_session(discord_user_id: &str) -> Result<Option<DocSessionRo
     Ok(row)
 }
 
-async fn build_start_prompt(discord_user_id: &str) -> Result<(String, Vec<Vec<ButtonDef>>)> {
-    let doc_types: Vec<DocTypeRow> = db::table("doc_types")
-        .filter(col("is_active").eq(true))
-        .order_by(col("id").asc())
-        .get()
-        .await?;
-
-    if doc_types.is_empty() {
+/// `/start` text plus a select menu of every active (version, template) choice; no menu when
+/// there is nothing to choose.
+async fn build_start_prompt(discord_user_id: &str) -> Result<(String, Option<SelectDef>)> {
+    let choices = catalog::list_choices().await?;
+    if choices.is_empty() {
         return Ok((
             "Belum ada tipe dokumen aktif. Tambahkan melalui Web Admin atau `/admin_upload_schema`."
                 .into(),
-            Vec::new(),
+            None,
         ));
     }
 
-    let mut rows = Vec::new();
-    for dt in doc_types.iter().take(5) {
-        let label = format!("{} ({})", dt.name, dt.output_format.to_ascii_uppercase());
-        rows.push(vec![ButtonDef::primary(
-            label,
-            format!("start_doc:{}", dt.slug),
-        )]);
-    }
+    let select = SelectDef {
+        custom_id: START_SELECT_ID.into(),
+        placeholder: "Pilih versi dan template dokumen".into(),
+        options: choices.into_iter().map(|c| (c.label, c.id)).collect(),
+    };
 
     let mut text = String::from(
-        "Selamat datang di **DocBot**!\nPilih jenis dokumen yang ingin dibuat:",
+        "Selamat datang di **DocBot**!\nPilih jenis dokumen (versi dan template) yang ingin dibuat:",
     );
     if get_active_session(discord_user_id).await?.is_some() {
         text.push_str(
             "\n\n*(Anda masih memiliki draft aktif — cek `/status` atau `/create_doc`. Memilih tipe baru akan mengganti draft lama.)*",
         );
     }
-    Ok((text, rows))
+    Ok((text, Some(select)))
 }
 
 fn build_help_text(is_admin: bool) -> String {
@@ -802,8 +825,62 @@ async fn start_session_for_slug(
     }
 }
 
+/// Choice from the `/start` menu (`pilih:<doc_type_id>:<template_id>`): start a draft pinned to
+/// that template, with the version and template label in the prompt title.
+async fn start_session_for_choice(
+    discord_user_id: &str,
+    choice: &str,
+) -> Result<(String, Vec<Vec<ButtonDef>>)> {
+    let unavailable = || (CHOICE_UNAVAILABLE.to_string(), Vec::new());
+    let Some((doc_type_id, template_id)) = catalog::parse_choice_id(choice) else {
+        return Ok(unavailable());
+    };
+    match catalog::start_session(discord_user_id, doc_type_id, Some(template_id)).await? {
+        StartOutcome::Started {
+            doc_type,
+            schema,
+            status,
+            step_key,
+        } => {
+            let title = session_title(&doc_type, Some(template_id)).await?;
+            Ok(render_step_prompt_titled(
+                &title,
+                &schema,
+                status,
+                step_key.as_deref(),
+            ))
+        }
+        StartOutcome::Unavailable => Ok(unavailable()),
+    }
+}
+
+/// `<name> v<version> · <template label>` for the template a session renders with (the pinned
+/// one, else the newest active one); `<name> v<version>` when there is none.
+async fn session_title(doc_type: &DocTypeRow, template_id: Option<i64>) -> Result<String> {
+    let tpl_format = OutputFormat::from_str_loose(&doc_type.output_format).template_format();
+    let template = catalog::template_for_session(doc_type.id, tpl_format, template_id).await?;
+    Ok(match template {
+        Some(t) => {
+            let label = t
+                .label
+                .unwrap_or_else(|| catalog::label_from_filename(&t.filename));
+            catalog::choice_label(&doc_type.name, doc_type.version, &label)
+        }
+        None => format!("{} v{}", doc_type.name, doc_type.version),
+    })
+}
+
 fn render_step_prompt(
     doc_type: &DocTypeRow,
+    schema: &DocSchema,
+    status: &str,
+    step_key: Option<&str>,
+) -> (String, Vec<Vec<ButtonDef>>) {
+    render_step_prompt_titled(&doc_type.name, schema, status, step_key)
+}
+
+fn render_step_prompt_titled(
+    title: &str,
     schema: &DocSchema,
     status: &str,
     step_key: Option<&str>,
@@ -818,7 +895,7 @@ fn render_step_prompt(
                 };
                 let mut msg = format!(
                     "**[{}]**\nMasukkan data: **{}**{}",
-                    doc_type.name, field.label, req_tag
+                    title, field.label, req_tag
                 );
                 if let Some(ph) = &field.placeholder {
                     if !ph.trim().is_empty() {
@@ -849,7 +926,7 @@ fn render_step_prompt(
             };
             let mut msg = format!(
                 "**[{}]**\nSilakan unggah foto untuk bagian:\n• **{}** ({})",
-                doc_type.name, sec.label, min_info
+                title, sec.label, min_info
             );
             if let Some(desc) = &sec.description {
                 if !desc.trim().is_empty() {
@@ -886,7 +963,7 @@ fn render_step_prompt(
 
     let msg = format!(
         "**[{}]**\nSilakan unggah foto-foto Anda dengan `/upload` (atau langsung drag & drop di mode Gateway).\nSetelah selesai, klik **Create Doc** atau ketik `/create_doc`.",
-        doc_type.name
+        title
     );
     (
         msg,
@@ -1166,9 +1243,10 @@ async fn build_status_prompt(discord_user_id: &str) -> Result<(String, Vec<Vec<B
         .get()
         .await?;
 
+    let title = session_title(&doc_type, session.template_id).await?;
     let mut msg = format!(
         "**Status Draft:** {} ({})\nMode: `{}`\n",
-        doc_type.name,
+        title,
         doc_type.output_format.to_ascii_uppercase(),
         doc_type.input_mode
     );

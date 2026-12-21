@@ -27,6 +27,12 @@ pub const BTN_SECONDARY: u8 = 2;
 pub const BTN_SUCCESS: u8 = 3;
 pub const BTN_DANGER: u8 = 4;
 
+// Component types
+pub const COMPONENT_ACTION_ROW: u8 = 1;
+pub const COMPONENT_STRING_SELECT: u8 = 3;
+/// Most options in one string select.
+pub const MAX_SELECT_OPTIONS: usize = 25;
+
 fn dc_err(e: impl std::fmt::Display) -> LError {
     LError::msg(e.to_string())
 }
@@ -243,6 +249,45 @@ pub fn msg_response(content: &str, rows: &[Vec<ButtonDef>], ephemeral: bool) -> 
         "type": CALLBACK_CHANNEL_MESSAGE,
         "data": data,
     })
+}
+
+/// One string select menu: `options` are `(label, value)` pairs.
+#[derive(Debug, Clone)]
+pub struct SelectDef {
+    pub custom_id: String,
+    pub placeholder: String,
+    pub options: Vec<(String, String)>,
+}
+
+/// A string select in its own action row, within Discord's limits (25 options, 100-char
+/// label/value/custom_id, 150-char placeholder).
+pub fn build_select_components(select: &SelectDef) -> Value {
+    let options: Vec<Value> = select
+        .options
+        .iter()
+        .take(MAX_SELECT_OPTIONS)
+        .map(|(label, value)| {
+            json!({
+                "label": truncate_str(label, 100),
+                "value": truncate_str(value, 100),
+            })
+        })
+        .collect();
+    json!([{
+        "type": COMPONENT_ACTION_ROW,
+        "components": [{
+            "type": COMPONENT_STRING_SELECT,
+            "custom_id": truncate_str(&select.custom_id, 100),
+            "placeholder": truncate_str(&select.placeholder, 150),
+            "options": options,
+        }],
+    }])
+}
+
+pub fn msg_response_select(content: &str, select: &SelectDef, ephemeral: bool) -> Value {
+    let mut resp = msg_response(content, &[], ephemeral);
+    resp["data"]["components"] = build_select_components(select);
+    resp
 }
 
 pub fn deferred_response(ephemeral: bool) -> Value {
@@ -537,16 +582,35 @@ impl DiscordClient {
         content: &str,
         rows: &[Vec<ButtonDef>],
     ) -> Result<Value> {
-        let url = format!("{DISCORD_API_BASE}/channels/{channel_id}/messages");
         let mut payload = json!({ "content": truncate_str(content, 1950) });
         if !rows.is_empty() {
             payload["components"] = build_components(rows);
         }
+        self.post_channel_message(channel_id, &payload).await
+    }
+
+    /// Send a channel/DM message with one string select menu (used by Gateway mode).
+    pub async fn send_channel_select(
+        &self,
+        channel_id: &str,
+        content: &str,
+        select: &SelectDef,
+    ) -> Result<()> {
+        let payload = json!({
+            "content": truncate_str(content, 1950),
+            "components": build_select_components(select),
+        });
+        self.post_channel_message(channel_id, &payload).await?;
+        Ok(())
+    }
+
+    async fn post_channel_message(&self, channel_id: &str, payload: &Value) -> Result<Value> {
+        let url = format!("{DISCORD_API_BASE}/channels/{channel_id}/messages");
         let resp = self
             .http
             .post(&url)
             .header("Authorization", self.auth_header())
-            .json(&payload)
+            .json(payload)
             .send()
             .await
             .map_err(|e| dc_err(format!("Discord send message failed: {e}")))?;
@@ -742,5 +806,33 @@ mod tests {
         assert!(verify_discord_signature(&pk_hex, &sig_hex, ts, body));
         assert!(!verify_discord_signature(&pk_hex, &sig_hex, ts, br#"{"type":2}"#));
         assert!(!verify_discord_signature(&pk_hex, "deadbeef", ts, body));
+    }
+
+    #[test]
+    fn select_menu_json_respects_discord_limits() {
+        let select = SelectDef {
+            custom_id: "pilih_dokumen".into(),
+            placeholder: "Pilih".into(),
+            options: (1..=30)
+                .map(|n| (format!("{n}{}", "é".repeat(120)), format!("pilih:{n}:{n}")))
+                .collect(),
+        };
+        let resp = msg_response_select("Halo", &select, true);
+        assert_eq!(resp["type"], CALLBACK_CHANNEL_MESSAGE);
+        assert_eq!(resp["data"]["flags"], FLAG_EPHEMERAL);
+        assert_eq!(resp["data"]["content"], "Halo");
+        let row = &resp["data"]["components"][0];
+        assert_eq!(row["type"], 1);
+        let menu = &row["components"][0];
+        assert_eq!(menu["type"], COMPONENT_STRING_SELECT);
+        assert_eq!(menu["custom_id"], "pilih_dokumen");
+        assert_eq!(menu["placeholder"], "Pilih");
+        let options = menu["options"].as_array().unwrap();
+        assert_eq!(options.len(), 25);
+        assert_eq!(options[0]["value"], "pilih:1:1");
+        assert_eq!(options[0]["label"].as_str().unwrap().chars().count(), 100);
+
+        let public = msg_response_select("Halo", &select, false);
+        assert!(public["data"].get("flags").is_none());
     }
 }

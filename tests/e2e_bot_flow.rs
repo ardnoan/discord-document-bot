@@ -1219,3 +1219,181 @@ async fn deleted_template_falls_back_to_newest_active(_app: Application) -> lara
     assert_eq!(doc.template_id, active_template_id(v1_id, "typst").await?);
     Ok(())
 }
+
+/// Signed-interaction payload from the admin user.
+fn admin_interaction(kind: u8, data: Value) -> Value {
+    json!({
+        "id": "20",
+        "application_id": "1583642823926882326",
+        "type": kind,
+        "token": "tok_menu",
+        "channel_id": "999888777",
+        "user": { "id": ADMIN_KEY, "username": "ardnoan" },
+        "data": data
+    })
+}
+
+fn select_choice(value: &str) -> Value {
+    admin_interaction(
+        3,
+        json!({ "custom_id": "pilih_dokumen", "component_type": 3, "values": [value] }),
+    )
+}
+
+fn content_of(resp: &TestResponse) -> String {
+    resp.json()["data"]["content"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+}
+
+#[laravel::test]
+async fn start_shows_select_with_v1_and_v2(app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let v1_id = doc_type_id_by_slug("d2p").await?;
+    let v2_id = doc_type_id_by_slug("d2p-v2").await?;
+    let v2_tpl = active_template_id(v2_id, "typst").await?;
+
+    let resp =
+        post_signed_interaction(&app, &admin_interaction(2, json!({ "name": "start" }))).await;
+    resp.assert_ok();
+    let body = resp.json();
+    assert_eq!(body["type"], CALLBACK_CHANNEL_MESSAGE);
+    assert_eq!(body["data"]["flags"], 64);
+    let row = &body["data"]["components"][0];
+    assert_eq!(row["type"], 1);
+    let select = &row["components"][0];
+    assert_eq!(select["type"], 3);
+    assert_eq!(select["custom_id"], "pilih_dokumen");
+    let options = select["options"].as_array().expect("options");
+    assert_eq!(options.len(), 2, "{select}");
+    for opt in options {
+        assert!(
+            opt["value"].as_str().unwrap().starts_with("pilih:"),
+            "{opt}"
+        );
+    }
+    assert_eq!(
+        options[1]["value"].as_str().unwrap(),
+        catalog::choice_id(v2_id, v2_tpl)
+    );
+    assert_eq!(
+        options[1]["label"],
+        "D2P (Document to Production) v2 · Nama + tanggal"
+    );
+
+    // No active version → the old text, no components.
+    db::table("doc_types")
+        .filter(col("id").is_in([v1_id, v2_id]))
+        .update(values! { is_active: false })
+        .await?;
+    let resp =
+        post_signed_interaction(&app, &admin_interaction(2, json!({ "name": "start" }))).await;
+    resp.assert_ok();
+    assert!(content_of(&resp).starts_with("Belum ada tipe dokumen aktif"));
+    assert!(resp.json()["data"].get("components").is_none());
+    Ok(())
+}
+
+#[laravel::test]
+async fn selecting_option_starts_session_with_template(app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let v2_id = doc_type_id_by_slug("d2p-v2").await?;
+    let v2_tpl = active_template_id(v2_id, "typst").await?;
+    let choice = catalog::choice_id(v2_id, v2_tpl);
+
+    let resp = post_signed_interaction(&app, &select_choice(&choice)).await;
+    resp.assert_ok();
+    let body = resp.json();
+    assert_eq!(body["type"], CALLBACK_CHANNEL_MESSAGE);
+    assert_eq!(body["data"]["flags"], 64);
+    let content = content_of(&resp);
+    assert!(content.contains("v2 · Nama + tanggal"), "{content}");
+    assert!(content.contains("unggah foto"), "{content}");
+    assert_eq!(
+        body["data"]["components"][0]["components"][0]["custom_id"],
+        "create_doc"
+    );
+    let session = latest_session().await?;
+    assert_eq!(session.doc_type_id, v2_id);
+    assert_eq!(session.template_id, Some(v2_tpl));
+
+    // The choice is gone since the menu was sent, or the value was tampered with.
+    db::table("doc_templates")
+        .filter(col("id").eq(v2_tpl))
+        .update(values! { is_active: false })
+        .await?;
+    for value in [choice.as_str(), "pilih:x:1"] {
+        let resp = post_signed_interaction(&app, &select_choice(value)).await;
+        resp.assert_ok();
+        assert_eq!(
+            content_of(&resp),
+            "Pilihan ini sudah tidak aktif. Jalankan /start lagi."
+        );
+        assert_eq!(resp.json()["data"]["flags"], 64);
+    }
+    assert_eq!(latest_session().await?.id, session.id);
+    Ok(())
+}
+
+#[laravel::test]
+async fn legacy_start_doc_button_still_works(app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let v1_id = doc_type_id_by_slug("d2p").await?;
+    let click = admin_interaction(
+        3,
+        json!({ "custom_id": "start_doc:d2p", "component_type": 2 }),
+    );
+
+    let resp = post_signed_interaction(&app, &click).await;
+    resp.assert_ok();
+    assert_eq!(
+        resp.json()["data"]["components"][0]["components"][0]["custom_id"],
+        "create_doc"
+    );
+    let session = latest_session().await?;
+    assert_eq!(session.doc_type_id, v1_id);
+    assert_eq!(session.template_id, None);
+
+    db::table("doc_types")
+        .filter(col("id").eq(v1_id))
+        .update(values! { is_active: false })
+        .await?;
+    let resp = post_signed_interaction(&app, &click).await;
+    resp.assert_ok();
+    assert_eq!(
+        content_of(&resp),
+        "Tipe dokumen tidak ditemukan atau nonaktif."
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn status_mentions_version_and_template(app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let v2_id = doc_type_id_by_slug("d2p-v2").await?;
+    let v2_tpl = active_template_id(v2_id, "typst").await?;
+    let status = admin_interaction(2, json!({ "name": "status" }));
+
+    post_signed_interaction(&app, &select_choice(&catalog::choice_id(v2_id, v2_tpl)))
+        .await
+        .assert_ok();
+    let resp = post_signed_interaction(&app, &status).await;
+    resp.assert_ok();
+    let content = content_of(&resp);
+    assert!(content.contains("v2"), "{content}");
+    assert!(content.contains("Nama + tanggal"), "{content}");
+
+    // No pinned template (old button): the newest active template's label.
+    let click = admin_interaction(
+        3,
+        json!({ "custom_id": "start_doc:d2p", "component_type": 2 }),
+    );
+    post_signed_interaction(&app, &click).await.assert_ok();
+    assert_eq!(latest_session().await?.template_id, None);
+    let resp = post_signed_interaction(&app, &status).await;
+    let content = content_of(&resp);
+    assert!(content.contains("v1"), "{content}");
+    assert!(content.contains("Foto saja (3 per halaman)"), "{content}");
+    Ok(())
+}
