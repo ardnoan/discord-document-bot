@@ -3127,3 +3127,109 @@ async fn edit_page_renders_edge_versions(app: Application) -> laravel::Result<()
         .assert_see("tanpa-keluarga");
     Ok(())
 }
+
+// ==================== Admin RPG UI: review follow-ups ====================
+
+/// Stored schema of `doc_type_id` as raw JSON.
+async fn stored_schema_value(doc_type_id: i64) -> laravel::Result<Value> {
+    let json: Option<String> = db::table("doc_types")
+        .filter(col("id").eq(doc_type_id))
+        .value("schema_json")
+        .await?;
+    Ok(serde_json::from_str(&json.expect("schema")).expect("schema json"))
+}
+
+async fn set_schema_json(doc_type_id: i64, schema_json: &str) -> laravel::Result<()> {
+    db::table("doc_types")
+        .filter(col("id").eq(doc_type_id))
+        .update(values! { schema_json: schema_json })
+        .await?;
+    Ok(())
+}
+
+#[laravel::test]
+async fn shown_yaml_round_trips_whole_schema(app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let v1_id = doc_type_id_by_slug("d2p").await?;
+    let full = json!({
+        "fields": [
+            { "key": "lokasi", "label": "Lokasi", "required": true, "placeholder": "Gedung A" },
+            { "key": "catatan", "label": "Catatan", "required": false, "placeholder": null }
+        ],
+        "photo_sections": [
+            { "key": "sebelum", "label": "Sebelum", "min_photos": 2, "description": "Kondisi awal" }
+        ],
+        "image_rules": { "max_width_px": 1600, "jpeg_quality": 70, "max_photos_per_doc": 12 },
+        "filename_template": "{slug}-{lokasi}-{tanggal}"
+    });
+    set_schema_json(v1_id, &full.to_string()).await?;
+
+    let page = app
+        .get(&format!("/admin/doc-types/{v1_id}"))
+        .with_session(admin_session())
+        .await;
+    page.assert_ok();
+    let yaml = page
+        .view_data("schema_yaml")
+        .and_then(Value::as_str)
+        .expect("schema_yaml")
+        .to_string();
+    assert!(!yaml.contains("filename_template"), "{yaml}");
+
+    let resp = app
+        .post(&format!("/admin/doc-types/{v1_id}"))
+        .with_session(admin_session())
+        .form(&update_form(&yaml))
+        .await;
+    assert!(flash_error_of(&resp).is_empty(), "{}", flash_error_of(&resp));
+    assert_eq!(stored_schema_value(v1_id).await?, full);
+    Ok(())
+}
+
+#[laravel::test]
+async fn unparsable_stored_schema_keeps_filename_pattern(app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let v1_id = doc_type_id_by_slug("d2p").await?;
+    // An object that `DocSchema::from_json` refuses (invalid field key), with a pattern.
+    set_schema_json(
+        v1_id,
+        r#"{"fields":[{"key":"Kunci Rusak","label":"X"}],"filename_template":"{slug}-rusak-{tanggal}"}"#,
+    )
+    .await?;
+
+    let page = app
+        .get(&format!("/admin/doc-types/{v1_id}"))
+        .with_session(admin_session())
+        .await;
+    page.assert_ok();
+    let textarea = textarea_content(&page.text(), "schema_text");
+    assert!(!textarea.contains("filename_template"), "{textarea}");
+
+    let resp = app
+        .post(&format!("/admin/doc-types/{v1_id}"))
+        .with_session(admin_session())
+        .form(&update_form("fields:\n  - key: catatan\n    label: Catatan\n"))
+        .await;
+    assert!(flash_error_of(&resp).is_empty(), "{}", flash_error_of(&resp));
+    assert_eq!(
+        stored_schema(v1_id).await?.filename_template.as_deref(),
+        Some("{slug}-rusak-{tanggal}")
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn advanced_link_opens_details(app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let v1_id = doc_type_id_by_slug("d2p").await?;
+    let html = app
+        .get(&format!("/admin/doc-types/{v1_id}"))
+        .with_session(admin_session())
+        .await
+        .text();
+    // The link targets the <details> itself, and a script opens it for #advanced.
+    assert!(html.contains("<details class=\"advanced\" id=\"advanced-details\""), "details id");
+    assert!(html.contains("href=\"#advanced\""), "link");
+    assert!(html.contains("hashchange"), "hash script");
+    Ok(())
+}

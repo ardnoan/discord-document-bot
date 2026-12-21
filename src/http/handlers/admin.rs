@@ -744,23 +744,18 @@ pub async fn doc_types_store(session: Session, request: Request) -> laravel::Res
     Ok(Redirect::to(format!("/admin/doc-types/{id}")))
 }
 
-/// YAML for the "Mode lanjutan" textarea: the schema without `filename_template`, which has its
-/// own panel. Saving YAML without that key keeps the stored pattern, so a stale page cannot
-/// overwrite it. An unparsable schema is shown as stored (minus the key when it is a JSON object).
+/// YAML for the "Mode lanjutan" textarea: the whole schema without `filename_template`, which
+/// has its own panel. Saving YAML without that key keeps the stored pattern, so a stale page cannot
+/// overwrite it. The schema goes through a generic value, so keys added to [`DocSchema`] later are
+/// shown too. An unparsable schema is shown as stored (minus the key when it is a JSON object).
 fn schema_yaml_for_form(schema: Option<&DocSchema>, raw_json: &str) -> String {
-    #[derive(Serialize)]
-    struct FormSchema<'a> {
-        fields: &'a [crate::domain::schema::FieldDef],
-        photo_sections: &'a [crate::domain::schema::PhotoSectionDef],
-        image_rules: &'a crate::domain::schema::ImageRules,
-    }
-    if let Some(s) = schema {
-        let shown = FormSchema {
-            fields: &s.fields,
-            photo_sections: &s.photo_sections,
-            image_rules: &s.image_rules,
-        };
-        if let Ok(yaml) = yaml_serde::to_string(&shown) {
+    if let Some(s) = schema
+        && let Ok(mut value) = yaml_serde::to_value(s)
+    {
+        if let Some(map) = value.as_mapping_mut() {
+            map.shift_remove("filename_template");
+        }
+        if let Ok(yaml) = yaml_serde::to_string(&value) {
             return yaml;
         }
     }
@@ -771,6 +766,16 @@ fn schema_yaml_for_form(schema: Option<&DocSchema>, raw_json: &str) -> String {
         }
         _ => raw_json.to_string(),
     }
+}
+
+/// `filename_template` of a stored `schema_json`, read as plain JSON so a schema that
+/// [`DocSchema::from_json`] refuses still gives its pattern back.
+fn stored_filename_template(schema_json: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(schema_json)
+        .ok()?
+        .get("filename_template")?
+        .as_str()
+        .map(str::to_string)
 }
 
 pub async fn doc_types_edit(
@@ -1033,9 +1038,7 @@ pub async fn doc_types_update(
             .filter(col("id").eq(id))
             .value("schema_json")
             .await?;
-        schema.filename_template = stored
-            .and_then(|json| DocSchema::from_json(&json).ok())
-            .and_then(|s| s.filename_template);
+        schema.filename_template = stored.as_deref().and_then(stored_filename_template);
     }
     if let Some(error) = schema_filename_error(&schema) {
         session.flash("flash_error", error);

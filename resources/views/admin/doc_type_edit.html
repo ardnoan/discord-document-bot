@@ -179,7 +179,7 @@
   </section>
 
   <section class="box" id="advanced">
-    <details class="advanced">
+    <details class="advanced" id="advanced-details">
       <summary>Mode lanjutan: YAML/JSON</summary>
       <p class="hint">Mode <strong>Free</strong>: user langsung upload foto lalu Create Doc. Mode <strong>Guided</strong>: bot menanyakan isian dan foto per bagian. Pola nama file tidak ada di sini; atur di panel Pola nama file.</p>
       <form method="POST" action="/admin/doc-types/{{ doc.id }}">
@@ -227,4 +227,25 @@
       </p>
     </details>
   </section>
+{% endblock %}
+{% block scripts %}
+<script>
+  // "Mode lanjutan" terbuka saat halaman dibuka dengan #advanced atau tautannya diklik.
+  (function () {
+    var details = document.getElementById('advanced-details');
+    if (!details) return;
+    function openAdvanced() {
+      if (!details.open) details.open = true;
+    }
+    function fromHash() {
+      if (location.hash === '#advanced') openAdvanced();
+    }
+    // Klik ulang saat hash sudah #advanced tidak memicu hashchange, jadi tautan juga membuka.
+    document.querySelectorAll('a[href="#advanced"]').forEach(function (a) {
+      a.addEventListener('click', openAdvanced);
+    });
+    window.addEventListener('hashchange', fromHash);
+    fromHash();
+  })();
+</script>
 {% endblock %}
