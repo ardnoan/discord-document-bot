@@ -1,0 +1,14 @@
+slug: d2p
+name: "D2P (Document to Production)"
+description: "Upload foto evidence lalu Create Doc untuk menghasilkan dokumen D2P bersih."
+output_format: pdf
+input_mode: free
+filename_template: "{slug}-{date}"
+
+fields: []
+photo_sections: []
+
+image_rules:
+  max_width_px: 1600
+  jpeg_quality: 85
+  max_photos_per_doc: 30

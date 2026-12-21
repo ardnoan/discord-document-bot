@@ -1,0 +1,73 @@
+# Build binary Linux DocBot lalu terbitkan ke GitHub Release bergulir
+# "docbot-latest". Server Wispbyte (512 MB RAM) tidak sanggup meng-compile
+# typst, jadi server cukup mengunduh hasil build dari sini.
+name: docbot-release
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: docbot-release
+  cancel-in-progress: true
+
+env:
+  RELEASE_TAG: docbot-latest
+  ASSET: docbot-linux-x86_64.tar.gz
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    # Debian bookworm (glibc 2.36) sama dengan Dockerfile, dan tidak lebih baru
+    # dari image Wispbyte ghcr.io/parkervcp/yolks:rust_latest.
+    container: rust:1.99-bookworm
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release --locked --bin discord-doc-bot
+
+      - name: Package
+        run: |
+          mkdir -p dist/docbot/resources dist/docbot/storage/app
+          cp target/release/discord-doc-bot dist/docbot/
+          strip dist/docbot/discord-doc-bot
+          cp -r resources/views dist/docbot/resources/views
+          tar -C dist/docbot -czf "dist/$ASSET" .
+          ls -lh "dist/$ASSET"
+          sha256sum "dist/$ASSET"
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: docbot
+          path: dist/${{ env.ASSET }}
+          retention-days: 7
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: docbot
+
+      - name: Publish rolling release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --prerelease --target "$GITHUB_SHA" \
+              --title "DocBot (build terbaru)" --notes "Dibuat otomatis."
+          fi
+          gh release upload "$RELEASE_TAG" "$ASSET" --clobber
+          gh release edit "$RELEASE_TAG" \
+            --notes "Build dari commit $GITHUB_SHA ($(date -u +%Y-%m-%dT%H:%MZ)). Dipakai server Wispbyte lewat deploy/wispbyte-startup.sh."

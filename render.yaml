@@ -1,0 +1,37 @@
+services:
+  - type: web
+    name: discord-doc-bot
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: APP_DEBUG
+        value: "false"
+      - key: APP_KEY
+        sync: false # Generate locally with: cargo run -- key:generate --show
+      - key: APP_URL
+        sync: false # e.g. https://discord-doc-bot.onrender.com
+      - key: DB_CONNECTION
+        value: postgres
+      - key: DATABASE_URL
+        sync: false # Neon / Supabase free tier postgres:// URL
+      - key: SESSION_DRIVER
+        value: database
+      - key: DISCORD_BOT_TOKEN
+        sync: false
+      - key: DISCORD_APPLICATION_ID
+        sync: false
+      - key: DISCORD_PUBLIC_KEY
+        sync: false # Hex Ed25519 public key from Discord Developer Portal
+      - key: DISCORD_GUILD_ID
+        sync: false # Optional: fill for instant slash-command sync
+      - key: DISCORD_ENABLE_GATEWAY
+        value: "false"
+      - key: BOT_OPEN_ACCESS
+        value: "false"
+      - key: BOOTSTRAP_ADMIN_DISCORD_ID
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false

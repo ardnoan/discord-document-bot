@@ -1,0 +1,38 @@
+[package]
+name = "discord-doc-bot"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+
+[lib]
+name = "app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "discord-doc-bot"
+path = "src/main.rs"
+
+[dependencies]
+laravel-rust = { version = "0.4.0", default-features = false, features = ["minijinja", "database-postgres", "database-sqlite"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+yaml_serde = "0.10.7"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "multipart"] }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "tiff", "gif", "bmp", "ico"] }
+zip = { version = "9.10.0", default-features = false, features = ["deflate"] }
+quick-xml = "0.42.0"
+typst = "0.15"
+typst-pdf = "0.15"
+typst-as-lib = { version = "0.18.0", features = ["typst-kit-fonts", "typst-kit-embed-fonts"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
+futures-util = "0.3"
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+ed25519-dalek = "3.0.0"
+hex = "0.4.3"
+tracing = "0.1"
+anyhow = "1"
+thiserror = "2"
+chrono = { version = "0.4", features = ["serde"] }
+subtle = "2"
+regex = "1"

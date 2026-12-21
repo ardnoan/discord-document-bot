@@ -1,0 +1,86 @@
+{% extends "layouts.admin" %}
+{% block title %}Tipe Dokumen{% endblock %}
+{% block content %}
+  <div class="page-head">
+    <div>
+      <h1 class="page-title">Tipe Dokumen</h1>
+      <p class="page-sub">Tambah, ubah, aktif/nonaktifkan, atau hapus jenis dokumen &amp; template tanpa menyentuh kode.</p>
+    </div>
+    <a class="btn btn-primary" href="/admin/doc-types/new">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+      Tambah Tipe Dokumen
+    </a>
+  </div>
+
+  <div class="card">
+    <div class="card-head">
+      <h2 class="card-title">Daftar Tipe Dokumen ({{ docs | length }})</h2>
+    </div>
+    {% if docs %}
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Slug</th>
+              <th>Nama Dokumen</th>
+              <th>Output</th>
+              <th>Mode Input</th>
+              <th>Status</th>
+              <th style="text-align:right;">Aksi</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for d in docs %}
+              <tr>
+                <td><span class="code-chip">{{ d.slug }}</span></td>
+                <td>
+                  <div style="font-weight:600; color:var(--text);">{{ d.name }}</div>
+                  {% if d.description %}<div class="muted" style="font-size:12.5px;">{{ d.description }}</div>{% endif %}
+                </td>
+                <td>
+                  {% if d.output_format == 'pdf' %}
+                    <span class="badge badge-pdf">PDF</span>
+                  {% else %}
+                    <span class="badge badge-docx">DOCX</span>
+                  {% endif %}
+                </td>
+                <td>
+                  {% if d.input_mode == 'free' %}
+                    <span class="badge badge-indigo">Free</span>
+                  {% else %}
+                    <span class="badge">Guided</span>
+                  {% endif %}
+                </td>
+                <td>
+                  {% if d.is_active %}
+                    <span class="badge badge-ok">Aktif</span>
+                  {% else %}
+                    <span class="badge badge-err">Nonaktif</span>
+                  {% endif %}
+                </td>
+                <td>
+                  <div class="row" style="justify-content:flex-end;">
+                    <a class="btn btn-sm btn-primary" href="/admin/doc-types/{{ d.id }}">Edit &amp; Template</a>
+                    <form class="inline-form" method="POST" action="/admin/doc-types/{{ d.id }}/toggle">
+                      {{ csrf_field() }}
+                      <button class="btn btn-sm btn-secondary" type="submit">{% if d.is_active %}Nonaktifkan{% else %}Aktifkan{% endif %}</button>
+                    </form>
+                    <form class="inline-form" method="POST" action="/admin/doc-types/{{ d.id }}/delete" onsubmit="return confirm('Hapus tipe dokumen ini beserta semua templatenya?')">
+                      {{ csrf_field() }}
+                      <button class="btn btn-sm btn-danger" type="submit">Hapus</button>
+                    </form>
+                  </div>
+                </td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% else %}
+      <div class="empty">
+        <p>Belum ada tipe dokumen terdaftar.</p>
+        <a class="btn btn-primary" href="/admin/doc-types/new">+ Buat Tipe Dokumen Pertama</a>
+      </div>
+    {% endif %}
+  </div>
+{% endblock %}

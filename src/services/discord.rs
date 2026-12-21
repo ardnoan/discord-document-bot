@@ -1,0 +1,746 @@
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use laravel::{Error as LError, Result};
+use reqwest::multipart::{Form, Part};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+pub const DISCORD_API_BASE: &str = "https://discord.com/api/v10";
+
+// Interaction types
+pub const INTERACTION_PING: u8 = 1;
+pub const INTERACTION_APP_COMMAND: u8 = 2;
+pub const INTERACTION_MESSAGE_COMPONENT: u8 = 3;
+pub const INTERACTION_MODAL_SUBMIT: u8 = 5;
+
+// Interaction callback types
+pub const CALLBACK_PONG: u8 = 1;
+pub const CALLBACK_CHANNEL_MESSAGE: u8 = 4;
+pub const CALLBACK_DEFERRED_CHANNEL_MESSAGE: u8 = 5;
+pub const CALLBACK_MODAL: u8 = 9;
+
+// Message flags
+pub const FLAG_EPHEMERAL: u64 = 1 << 6;
+
+// Button styles
+pub const BTN_PRIMARY: u8 = 1;
+pub const BTN_SECONDARY: u8 = 2;
+pub const BTN_SUCCESS: u8 = 3;
+pub const BTN_DANGER: u8 = 4;
+
+fn dc_err(e: impl std::fmt::Display) -> LError {
+    LError::msg(e.to_string())
+}
+
+/// Verify Discord's mandatory Ed25519 signature for HTTP Interactions endpoints.
+pub fn verify_discord_signature(
+    public_key_hex: &str,
+    signature_hex: &str,
+    timestamp: &str,
+    body: &[u8],
+) -> bool {
+    let Ok(pk_vec) = hex::decode(public_key_hex.trim()) else {
+        return false;
+    };
+    let Ok(pk_arr): std::result::Result<[u8; 32], _> = pk_vec.try_into() else {
+        return false;
+    };
+    let Ok(verifying_key) = VerifyingKey::from_bytes(&pk_arr) else {
+        return false;
+    };
+
+    let Ok(sig_vec) = hex::decode(signature_hex.trim()) else {
+        return false;
+    };
+    let Ok(sig_arr): std::result::Result<[u8; 64], _> = sig_vec.try_into() else {
+        return false;
+    };
+    let sig = Signature::from_bytes(&sig_arr);
+
+    let mut msg = Vec::with_capacity(timestamp.len() + body.len());
+    msg.extend_from_slice(timestamp.as_bytes());
+    msg.extend_from_slice(body);
+
+    verifying_key.verify(&msg, &sig).is_ok()
+}
+
+#[derive(Debug, Clone)]
+pub struct DiscordClient {
+    http: reqwest::Client,
+    token: String,
+    application_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DiscordUser {
+    pub id: String,
+    pub username: String,
+    pub global_name: Option<String>,
+    #[serde(default)]
+    pub bot: bool,
+}
+
+impl DiscordUser {
+    pub fn display_name(&self) -> String {
+        if let Some(g) = &self.global_name {
+            if !g.trim().is_empty() {
+                return g.clone();
+            }
+        }
+        format!("@{}", self.username)
+    }
+
+    pub fn full_name(&self) -> String {
+        self.global_name
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| self.username.clone())
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DiscordMember {
+    pub user: Option<DiscordUser>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DiscordAttachment {
+    pub id: String,
+    pub filename: String,
+    pub url: String,
+    pub content_type: Option<String>,
+    pub size: Option<u64>,
+}
+
+impl DiscordAttachment {
+    pub fn is_image(&self) -> bool {
+        let by_mime = self
+            .content_type
+            .as_deref()
+            .map(|m| m.starts_with("image/"))
+            .unwrap_or(false);
+        let lower = self.filename.to_ascii_lowercase();
+        let by_ext = lower.ends_with(".jpg")
+            || lower.ends_with(".jpeg")
+            || lower.ends_with(".png")
+            || lower.ends_with(".webp");
+        by_mime || by_ext
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DiscordMessage {
+    pub id: String,
+    pub channel_id: String,
+    pub author: DiscordUser,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub attachments: Vec<DiscordAttachment>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DiscordInteraction {
+    pub id: String,
+    pub application_id: String,
+    #[serde(rename = "type")]
+    pub kind: u8,
+    pub token: String,
+    pub channel_id: Option<String>,
+    pub guild_id: Option<String>,
+    pub member: Option<DiscordMember>,
+    pub user: Option<DiscordUser>,
+    pub data: Option<Value>,
+}
+
+impl DiscordInteraction {
+    pub fn actor(&self) -> Option<&DiscordUser> {
+        self.user
+            .as_ref()
+            .or_else(|| self.member.as_ref().and_then(|m| m.user.as_ref()))
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ButtonDef {
+    pub label: String,
+    pub custom_id: String,
+    pub style: u8,
+}
+
+impl ButtonDef {
+    pub fn primary(label: impl Into<String>, custom_id: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            custom_id: custom_id.into(),
+            style: BTN_PRIMARY,
+        }
+    }
+
+    pub fn secondary(label: impl Into<String>, custom_id: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            custom_id: custom_id.into(),
+            style: BTN_SECONDARY,
+        }
+    }
+
+    pub fn success(label: impl Into<String>, custom_id: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            custom_id: custom_id.into(),
+            style: BTN_SUCCESS,
+        }
+    }
+
+    pub fn danger(label: impl Into<String>, custom_id: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            custom_id: custom_id.into(),
+            style: BTN_DANGER,
+        }
+    }
+}
+
+/// Convert rows of buttons (max 5 rows, max 5 buttons/row) into Discord ActionRow components JSON.
+pub fn build_components(rows: &[Vec<ButtonDef>]) -> Value {
+    let json_rows: Vec<Value> = rows
+        .iter()
+        .filter(|r| !r.is_empty())
+        .take(5)
+        .map(|row| {
+            let btns: Vec<Value> = row
+                .iter()
+                .take(5)
+                .map(|b| {
+                    json!({
+                        "type": 2,
+                        "style": b.style,
+                        "label": truncate_str(&b.label, 80),
+                        "custom_id": truncate_str(&b.custom_id, 100),
+                    })
+                })
+                .collect();
+            json!({
+                "type": 1,
+                "components": btns,
+            })
+        })
+        .collect();
+    Value::Array(json_rows)
+}
+
+pub fn msg_response(content: &str, rows: &[Vec<ButtonDef>], ephemeral: bool) -> Value {
+    let mut data = json!({
+        "content": truncate_str(content, 1950),
+    });
+    if !rows.is_empty() {
+        data["components"] = build_components(rows);
+    }
+    if ephemeral {
+        data["flags"] = json!(FLAG_EPHEMERAL);
+    }
+    json!({
+        "type": CALLBACK_CHANNEL_MESSAGE,
+        "data": data,
+    })
+}
+
+pub fn deferred_response(ephemeral: bool) -> Value {
+    let mut data = json!({});
+    if ephemeral {
+        data["flags"] = json!(FLAG_EPHEMERAL);
+    }
+    json!({
+        "type": CALLBACK_DEFERRED_CHANNEL_MESSAGE,
+        "data": data,
+    })
+}
+
+pub fn modal_response(
+    custom_id: &str,
+    title: &str,
+    input_id: &str,
+    label: &str,
+    placeholder: Option<&str>,
+    required: bool,
+) -> Value {
+    let mut input = json!({
+        "type": 4, // TextInput
+        "custom_id": truncate_str(input_id, 100),
+        "style": 2, // Paragraph (supports short or multiline values nicely)
+        "label": truncate_str(label, 45),
+        "required": required,
+    });
+    if let Some(ph) = placeholder {
+        if !ph.trim().is_empty() {
+            input["placeholder"] = json!(truncate_str(ph, 100));
+        }
+    }
+    json!({
+        "type": CALLBACK_MODAL,
+        "data": {
+            "custom_id": truncate_str(custom_id, 100),
+            "title": truncate_str(title, 45),
+            "components": [{
+                "type": 1,
+                "components": [input],
+            }],
+        },
+    })
+}
+
+fn truncate_str(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        s.chars().take(max_chars.saturating_sub(1)).collect::<String>() + "…"
+    }
+}
+
+/// Build the full list of Discord slash commands (zero-hardcode for doc types!).
+pub fn slash_commands_definition() -> Value {
+    json!([
+        {
+            "name": "start",
+            "description": "Mulai draft dokumen baru dan pilih jenis dokumen",
+            "integration_types": [0, 1],
+            "contexts": [0, 1, 2]
+        },
+        {
+            "name": "upload",
+            "description": "Unggah 1-5 foto evidence sekaligus ke draft aktif",
+            "integration_types": [0, 1],
+            "contexts": [0, 1, 2],
+            "options": [
+                { "type": 11, "name": "foto1", "description": "Foto evidence #1", "required": true },
+                { "type": 11, "name": "foto2", "description": "Foto evidence #2", "required": false },
+                { "type": 11, "name": "foto3", "description": "Foto evidence #3", "required": false },
+                { "type": 11, "name": "foto4", "description": "Foto evidence #4", "required": false },
+                { "type": 11, "name": "foto5", "description": "Foto evidence #5", "required": false },
+                { "type": 3, "name": "caption", "description": "Caption opsional untuk foto yang diunggah", "required": false }
+            ]
+        },
+        {
+            "name": "status",
+            "description": "Lihat progress draft dokumen aktif dan jumlah foto",
+            "integration_types": [0, 1],
+            "contexts": [0, 1, 2]
+        },
+        {
+            "name": "create_doc",
+            "description": "Proses semua foto dan buat dokumen selesai (PDF/DOCX)",
+            "integration_types": [0, 1],
+            "contexts": [0, 1, 2]
+        },
+        {
+            "name": "cancel",
+            "description": "Batalkan draft dokumen yang sedang aktif",
+            "integration_types": [0, 1],
+            "contexts": [0, 1, 2]
+        },
+        {
+            "name": "help",
+            "description": "Tampilkan panduan penggunaan bot",
+            "integration_types": [0, 1],
+            "contexts": [0, 1, 2]
+        },
+        {
+            "name": "admin_users",
+            "description": "[Admin] Lihat daftar whitelist user Discord",
+            "integration_types": [0, 1],
+            "contexts": [0, 1, 2]
+        },
+        {
+            "name": "admin_allow",
+            "description": "[Admin] Izinkan user Discord memakai bot",
+            "integration_types": [0, 1],
+            "contexts": [0, 1, 2],
+            "options": [
+                { "type": 3, "name": "user_id", "description": "Discord User ID (snowflake)", "required": true },
+                {
+                    "type": 3,
+                    "name": "role",
+                    "description": "Role user (default: user)",
+                    "required": false,
+                    "choices": [
+                        { "name": "user", "value": "user" },
+                        { "name": "admin", "value": "admin" }
+                    ]
+                }
+            ]
+        },
+        {
+            "name": "admin_revoke",
+            "description": "[Admin] Cabut akses user Discord dari whitelist",
+            "integration_types": [0, 1],
+            "contexts": [0, 1, 2],
+            "options": [
+                { "type": 3, "name": "user_id", "description": "Discord User ID (snowflake)", "required": true }
+            ]
+        },
+        {
+            "name": "admin_docs",
+            "description": "[Admin] Lihat daftar tipe dokumen terdaftar",
+            "integration_types": [0, 1],
+            "contexts": [0, 1, 2]
+        },
+        {
+            "name": "admin_upload_template",
+            "description": "[Admin] Upload template .typ (PDF) atau .docx (Word) baru",
+            "integration_types": [0, 1],
+            "contexts": [0, 1, 2],
+            "options": [
+                { "type": 3, "name": "slug", "description": "Slug tipe dokumen (misal: d2p)", "required": true },
+                { "type": 11, "name": "file", "description": "File template .typ atau .docx", "required": true }
+            ]
+        },
+        {
+            "name": "admin_upload_schema",
+            "description": "[Admin] Upload schema YAML/JSON untuk membuat atau update tipe dokumen",
+            "integration_types": [0, 1],
+            "contexts": [0, 1, 2],
+            "options": [
+                { "type": 11, "name": "file", "description": "File schema .yaml atau .json", "required": true }
+            ]
+        }
+    ])
+}
+
+impl DiscordClient {
+    pub fn new(token: String, application_id: String) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(60))
+            .build()
+            .expect("build reqwest client");
+        Self {
+            http,
+            token,
+            application_id,
+        }
+    }
+
+    pub fn is_configured(&self) -> bool {
+        !self.token.trim().is_empty()
+    }
+
+    fn auth_header(&self) -> String {
+        format!("Bot {}", self.token.trim())
+    }
+
+    /// Respond directly to a Gateway `INTERACTION_CREATE` event via REST callback.
+    pub async fn create_interaction_callback(
+        &self,
+        interaction_id: &str,
+        interaction_token: &str,
+        payload: Value,
+    ) -> Result<()> {
+        let url = format!(
+            "{DISCORD_API_BASE}/interactions/{interaction_id}/{interaction_token}/callback"
+        );
+        let resp = self
+            .http
+            .post(&url)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| dc_err(format!("Discord interaction callback failed: {e}")))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(dc_err(format!(
+                "Discord callback error ({status}): {body}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Edit the original deferred interaction reply (text + optional buttons).
+    pub async fn edit_interaction_response(
+        &self,
+        app_id: &str,
+        interaction_token: &str,
+        content: &str,
+        rows: &[Vec<ButtonDef>],
+    ) -> Result<Value> {
+        let url = format!(
+            "{DISCORD_API_BASE}/webhooks/{app_id}/{interaction_token}/messages/@original"
+        );
+        let mut payload = json!({ "content": truncate_str(content, 1950) });
+        payload["components"] = if rows.is_empty() {
+            json!([])
+        } else {
+            build_components(rows)
+        };
+        let resp = self
+            .http
+            .patch(&url)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| dc_err(format!("Discord edit response failed: {e}")))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(dc_err(format!(
+                "Discord edit response error ({status}): {text}"
+            )));
+        }
+        Ok(serde_json::from_str(&text).unwrap_or(Value::Null))
+    }
+
+    /// Edit the original deferred interaction reply and attach a generated file (.pdf / .docx).
+    pub async fn edit_interaction_with_file(
+        &self,
+        app_id: &str,
+        interaction_token: &str,
+        content: &str,
+        filename: &str,
+        mime_type: &str,
+        bytes: Vec<u8>,
+    ) -> Result<()> {
+        let url = format!(
+            "{DISCORD_API_BASE}/webhooks/{app_id}/{interaction_token}/messages/@original"
+        );
+        let payload = json!({
+            "content": truncate_str(content, 1950),
+            "components": [],
+        });
+        let file_part = Part::bytes(bytes)
+            .file_name(filename.to_string())
+            .mime_str(mime_type)
+            .map_err(dc_err)?;
+        let form = Form::new()
+            .text("payload_json", payload.to_string())
+            .part("files[0]", file_part);
+
+        let resp = self
+            .http
+            .patch(&url)
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|e| dc_err(format!("Discord upload doc failed: {e}")))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(dc_err(format!(
+                "Discord upload doc error ({status}): {body}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Send a regular message in a Discord channel/DM (used by Gateway mode).
+    pub async fn send_channel_message(
+        &self,
+        channel_id: &str,
+        content: &str,
+        rows: &[Vec<ButtonDef>],
+    ) -> Result<Value> {
+        let url = format!("{DISCORD_API_BASE}/channels/{channel_id}/messages");
+        let mut payload = json!({ "content": truncate_str(content, 1950) });
+        if !rows.is_empty() {
+            payload["components"] = build_components(rows);
+        }
+        let resp = self
+            .http
+            .post(&url)
+            .header("Authorization", self.auth_header())
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| dc_err(format!("Discord send message failed: {e}")))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(dc_err(format!(
+                "Discord send message error ({status}): {text}"
+            )));
+        }
+        Ok(serde_json::from_str(&text).unwrap_or(Value::Null))
+    }
+
+    /// Send a regular channel/DM message with a generated file attachment (used by Gateway mode).
+    pub async fn send_channel_file(
+        &self,
+        channel_id: &str,
+        content: &str,
+        filename: &str,
+        mime_type: &str,
+        bytes: Vec<u8>,
+    ) -> Result<()> {
+        let url = format!("{DISCORD_API_BASE}/channels/{channel_id}/messages");
+        let payload = json!({ "content": truncate_str(content, 1950) });
+        let file_part = Part::bytes(bytes)
+            .file_name(filename.to_string())
+            .mime_str(mime_type)
+            .map_err(dc_err)?;
+        let form = Form::new()
+            .text("payload_json", payload.to_string())
+            .part("files[0]", file_part);
+        let resp = self
+            .http
+            .post(&url)
+            .header("Authorization", self.auth_header())
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|e| dc_err(format!("Discord send file failed: {e}")))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(dc_err(format!(
+                "Discord send file error ({status}): {body}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Download a Discord attachment URL; if expired (403/404) and message metadata exists,
+    /// refreshes the signed URL via `GET /channels/{channel_id}/messages/{message_id}`.
+    pub async fn download_attachment(
+        &self,
+        url: &str,
+        channel_id: Option<&str>,
+        message_id: Option<&str>,
+        attachment_id: Option<&str>,
+    ) -> Result<Vec<u8>> {
+        let resp = self
+            .http
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| dc_err(format!("Gagal mengunduh lampiran Discord: {e}")))?;
+
+        if resp.status().is_success() {
+            let bytes = resp.bytes().await.map_err(dc_err)?;
+            return Ok(bytes.to_vec());
+        }
+
+        // Try refreshing expired signed CDN URL if we have message context and bot token
+        if let (Some(ch), Some(msg_id), Some(att_id)) = (channel_id, message_id, attachment_id) {
+            if self.is_configured() {
+                if let Ok(fresh_url) = self.fetch_attachment_url(ch, msg_id, att_id).await {
+                    let retry = self
+                        .http
+                        .get(&fresh_url)
+                        .send()
+                        .await
+                        .map_err(|e| dc_err(format!("Retry download gagal: {e}")))?
+                        .error_for_status()
+                        .map_err(dc_err)?
+                        .bytes()
+                        .await
+                        .map_err(dc_err)?;
+                    return Ok(retry.to_vec());
+                }
+            }
+        }
+
+        Err(dc_err(format!(
+            "Gagal mengunduh lampiran Discord (HTTP {})",
+            resp.status()
+        )))
+    }
+
+    async fn fetch_attachment_url(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        attachment_id: &str,
+    ) -> Result<String> {
+        let url = format!("{DISCORD_API_BASE}/channels/{channel_id}/messages/{message_id}");
+        let resp = self
+            .http
+            .get(&url)
+            .header("Authorization", self.auth_header())
+            .send()
+            .await
+            .map_err(dc_err)?
+            .error_for_status()
+            .map_err(dc_err)?;
+        let msg: DiscordMessage = resp.json().await.map_err(dc_err)?;
+        msg.attachments
+            .into_iter()
+            .find(|a| a.id == attachment_id)
+            .map(|a| a.url)
+            .ok_or_else(|| dc_err("Attachment ID tidak ditemukan pada pesan Discord"))
+    }
+
+    /// Fetch the Gateway WebSocket URL from Discord (`GET /gateway/bot`).
+    pub async fn get_gateway_url(&self) -> Result<String> {
+        let url = format!("{DISCORD_API_BASE}/gateway/bot");
+        let resp = self
+            .http
+            .get(&url)
+            .header("Authorization", self.auth_header())
+            .send()
+            .await
+            .map_err(dc_err)?
+            .error_for_status()
+            .map_err(dc_err)?;
+        let body: Value = resp.json().await.map_err(dc_err)?;
+        let base = body["url"]
+            .as_str()
+            .ok_or_else(|| dc_err("Discord tidak mengembalikan gateway url"))?;
+        Ok(format!("{base}/?v=10&encoding=json"))
+    }
+
+    /// Bulk-register slash commands (guild-specific if `guild_id` is non-empty, otherwise global).
+    pub async fn register_commands(&self, guild_id: Option<&str>) -> Result<Value> {
+        if self.application_id.trim().is_empty() {
+            return Err(dc_err("DISCORD_APPLICATION_ID belum diset di .env"));
+        }
+        let url = match guild_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(gid) => format!(
+                "{DISCORD_API_BASE}/applications/{}/guilds/{gid}/commands",
+                self.application_id.trim()
+            ),
+            None => format!(
+                "{DISCORD_API_BASE}/applications/{}/commands",
+                self.application_id.trim()
+            ),
+        };
+        let cmds = slash_commands_definition();
+        let resp = self
+            .http
+            .put(&url)
+            .header("Authorization", self.auth_header())
+            .json(&cmds)
+            .send()
+            .await
+            .map_err(|e| dc_err(format!("Gagal mendaftarkan slash commands: {e}")))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(dc_err(format!(
+                "Discord register commands error ({status}): {text}"
+            )));
+        }
+        Ok(serde_json::from_str(&text).unwrap_or(Value::Null))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+
+    #[test]
+    fn verifies_valid_and_rejects_tampered_discord_signature() {
+        let secret = [7u8; 32];
+        let signing_key = SigningKey::from_bytes(&secret);
+        let pk_hex = hex::encode(signing_key.verifying_key().as_bytes());
+        let ts = "1734567890";
+        let body = br#"{"type":1}"#;
+
+        let mut msg = Vec::new();
+        msg.extend_from_slice(ts.as_bytes());
+        msg.extend_from_slice(body);
+        let sig_hex = hex::encode(signing_key.sign(&msg).to_bytes());
+
+        assert!(verify_discord_signature(&pk_hex, &sig_hex, ts, body));
+        assert!(!verify_discord_signature(&pk_hex, &sig_hex, ts, br#"{"type":2}"#));
+        assert!(!verify_discord_signature(&pk_hex, "deadbeef", ts, body));
+    }
+}

@@ -1,0 +1,118 @@
+{% extends "layouts.admin" %}
+{% block title %}Whitelist User{% endblock %}
+{% block content %}
+  <div class="page-head">
+    <div>
+      <h1 class="page-title">Whitelist User Discord</h1>
+      <p class="page-sub">Nama yang Anda isi di sini otomatis terdeteksi sebagai <code>{% raw %}{{generated_by}}{% endraw %}</code> saat user membuat dokumen.</p>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-head">
+      <div>
+        <h2 class="card-title">Tambah / Update User</h2>
+        <p class="card-sub">Aktifkan <strong>Developer Mode</strong> di pengaturan Discord → klik kanan profil user → <strong>Copy User ID</strong>.</p>
+      </div>
+    </div>
+    <form method="POST" action="/admin/users">
+      {{ csrf_field() }}
+      <div class="form-grid" style="grid-template-columns: repeat(3, minmax(0, 1fr));">
+        <div>
+          <label for="discord_user_id">Discord User ID (snowflake)</label>
+          <input id="discord_user_id" name="discord_user_id" type="text" required placeholder="Contoh: 123456789012345678">
+        </div>
+        <div>
+          <label for="full_name">Nama Lengkap (untuk Dokumen)</label>
+          <input id="full_name" name="full_name" type="text" placeholder="Contoh: Budi Santoso">
+        </div>
+        <div>
+          <label for="role">Role</label>
+          <select id="role" name="role">
+            <option value="user">User (buat dokumen)</option>
+            <option value="admin">Admin (+ perintah /admin_*)</option>
+          </select>
+        </div>
+      </div>
+      <div style="margin-top: 14px;">
+        <button class="btn btn-primary" type="submit">Simpan ke Whitelist</button>
+      </div>
+    </form>
+  </div>
+
+  <div class="card">
+    <div class="card-head">
+      <h2 class="card-title">Daftar User ({{ users | length }})</h2>
+    </div>
+    {% if users %}
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>User &amp; Discord ID</th>
+              <th>Nama Pembuat (Otomatis di Doc)</th>
+              <th>Role</th>
+              <th>Akses</th>
+              <th style="text-align:right;">Aksi</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for u in users %}
+              <tr>
+                <td>
+                  <div class="user-cell">
+                    <div class="avatar">{{ (u.full_name or u.username or "U")[:1] | upper }}</div>
+                    <div>
+                      <div class="user-name">{% if u.username %}@{{ u.username }}{% else %}User Discord{% endif %}</div>
+                      <div class="user-sub">{{ u.discord_user_id }}</div>
+                    </div>
+                  </div>
+                </td>
+                <td>
+                  <form class="inline-form" method="POST" action="/admin/users/{{ u.id }}/name" style="width:100%; max-width:290px;">
+                    {{ csrf_field() }}
+                    <input type="text" name="full_name" value="{{ u.full_name or '' }}" placeholder="Isi nama lengkap..." style="padding:6px 10px; font-size:13px;">
+                    <button class="btn btn-sm btn-secondary" type="submit">Simpan</button>
+                  </form>
+                </td>
+                <td>
+                  {% if u.role == 'admin' %}
+                    <span class="badge badge-indigo">admin</span>
+                  {% else %}
+                    <span class="badge">user</span>
+                  {% endif %}
+                </td>
+                <td>
+                  {% if u.is_allowed %}
+                    <span class="badge badge-ok">Diizinkan</span>
+                  {% else %}
+                    <span class="badge badge-err">Diblokir</span>
+                  {% endif %}
+                </td>
+                <td>
+                  <div class="row" style="justify-content:flex-end;">
+                    <form class="inline-form" method="POST" action="/admin/users/{{ u.id }}/role">
+                      {{ csrf_field() }}
+                      <input type="hidden" name="role" value="{% if u.role == 'admin' %}user{% else %}admin{% endif %}">
+                      <button class="btn btn-sm btn-secondary" type="submit">Set {% if u.role == 'admin' %}User{% else %}Admin{% endif %}</button>
+                    </form>
+                    <form class="inline-form" method="POST" action="/admin/users/{{ u.id }}/toggle">
+                      {{ csrf_field() }}
+                      <button class="btn btn-sm btn-secondary" type="submit">{% if u.is_allowed %}Blokir{% else %}Izinkan{% endif %}</button>
+                    </form>
+                    <form class="inline-form" method="POST" action="/admin/users/{{ u.id }}/delete" onsubmit="return confirm('Hapus user dari whitelist?')">
+                      {{ csrf_field() }}
+                      <button class="btn btn-sm btn-danger" type="submit">Hapus</button>
+                    </form>
+                  </div>
+                </td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% else %}
+      <div class="empty"><p>Belum ada user di whitelist.</p></div>
+    {% endif %}
+  </div>
+{% endblock %}

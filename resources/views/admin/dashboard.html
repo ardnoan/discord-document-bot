@@ -1,0 +1,194 @@
+{% extends "layouts.admin" %}
+{% block title %}Dashboard{% endblock %}
+{% block content %}
+  <div class="page-head">
+    <div>
+      <h1 class="page-title">Dashboard</h1>
+      <p class="page-sub">Ringkasan aktivitas bot dokumen Discord, statistik generate, dan template starter.</p>
+    </div>
+    <div class="row">
+      <a class="btn btn-secondary" href="/admin/users">Kelola Whitelist</a>
+      <a class="btn btn-primary" href="/admin/doc-types/new">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+        Buat Tipe Dokumen
+      </a>
+    </div>
+  </div>
+
+  <div class="stats-grid">
+    <div class="stat-card">
+      <div>
+        <div class="stat-lbl">Tipe Dokumen Aktif</div>
+        <div class="stat-val">{{ active_docs }}<span style="font-size:18px; color:var(--muted); font-weight:500;"> / {{ doc_count }}</span></div>
+        <div class="stat-meta">Template universal siap pakai</div>
+      </div>
+      <div class="stat-icon ic-indigo">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+      </div>
+    </div>
+
+    <div class="stat-card">
+      <div>
+        <div class="stat-lbl">User Whitelist</div>
+        <div class="stat-val">{{ user_count }}</div>
+        <div class="stat-meta">Akun Discord terdaftar</div>
+      </div>
+      <div class="stat-icon ic-blue">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/></svg>
+      </div>
+    </div>
+
+    <div class="stat-card">
+      <div>
+        <div class="stat-lbl">Dokumen Dibuat</div>
+        <div class="stat-val">{{ total_generated }}</div>
+        <div class="stat-meta">{{ success_count }} sukses · {{ error_count }} error ({{ success_rate }}%)</div>
+      </div>
+      <div class="stat-icon ic-emerald">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
+      </div>
+    </div>
+
+    <div class="stat-card">
+      <div>
+        <div class="stat-lbl">Foto Diproses</div>
+        <div class="stat-val">{{ total_photos }}</div>
+        <div class="stat-meta">Rata-rata {{ avg_duration_ms }} ms / doc</div>
+      </div>
+      <div class="stat-icon ic-amber">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
+      </div>
+    </div>
+  </div>
+
+  {% if has_metrics %}
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <h2 class="card-title">Rata-rata Breakdown Waktu Proses</h2>
+          <p class="card-sub">Gunakan bar ini untuk melihat tahap mana yang paling lama (bottleneck) agar mudah dioptimalkan.</p>
+        </div>
+        <a class="btn btn-sm btn-secondary" href="/admin/logs">Detail per Foto</a>
+      </div>
+      <div class="timing-bar timing-bar-lg">
+        <div class="seg-dl" style="width: {{ pct_avg_download }}%;" title="Download: {{ avg_download_ms }} ms"></div>
+        <div class="seg-proc" style="width: {{ pct_avg_process }}%;" title="Proses Gambar: {{ avg_process_ms }} ms"></div>
+        <div class="seg-render" style="width: {{ pct_avg_render }}%;" title="Render Doc: {{ avg_render_ms }} ms"></div>
+        <div class="seg-upload" style="width: {{ pct_avg_upload }}%;" title="Kirim Discord: {{ avg_upload_ms }} ms"></div>
+      </div>
+      <div class="timing-legend" style="font-size:12.5px; gap:18px;">
+        <span><span class="legend-dot seg-dl"></span>Download CDN: <strong>{{ avg_download_ms }} ms</strong> ({{ pct_avg_download }}%)</span>
+        <span><span class="legend-dot seg-proc"></span>Proses Gambar: <strong>{{ avg_process_ms }} ms</strong> ({{ pct_avg_process }}%)</span>
+        <span><span class="legend-dot seg-render"></span>Render Doc: <strong>{{ avg_render_ms }} ms</strong> ({{ pct_avg_render }}%)</span>
+        <span><span class="legend-dot seg-upload"></span>Kirim Discord: <strong>{{ avg_upload_ms }} ms</strong> ({{ pct_avg_upload }}%)</span>
+      </div>
+    </div>
+  {% endif %}
+
+  <div class="card">
+    <div class="card-head">
+      <div>
+        <h2 class="card-title">Starter Template Referensi (D2P)</h2>
+        <p class="card-sub">Unduh file dasar untuk diedit di Word/Google Docs atau Typst, lalu unggah kembali di menu Tipe Dokumen.</p>
+      </div>
+    </div>
+    <div class="starter-grid">
+      <div class="starter-tile">
+        <span class="badge badge-pdf" style="width:fit-content;">PDF · Typst</span>
+        <h3>d2p_starter.typ</h3>
+        <p>Template halaman A4 putih polos dengan foto ditumpuk rapi (3/halaman). Mendukung variable pembuat otomatis dari whitelist.</p>
+        <a class="btn btn-sm btn-primary" href="/admin/starters/d2p-typ">Download .typ</a>
+      </div>
+      <div class="starter-tile">
+        <span class="badge badge-docx" style="width:fit-content;">Word · DOCX</span>
+        <h3>d2p_starter.docx</h3>
+        <p>Edit bebas di Microsoft Word / Google Docs dengan tag <code>{% raw %}{{generated_by}}{% endraw %}</code> &amp; loop <code>{% raw %}{{#photos}}{% endraw %}</code>.</p>
+        <a class="btn btn-sm btn-secondary" href="/admin/starters/d2p-docx">Download .docx</a>
+      </div>
+      <div class="starter-tile">
+        <span class="badge badge-indigo" style="width:fit-content;">Schema · YAML</span>
+        <h3>d2p_schema.yaml</h3>
+        <p>Konfigurasi mode input (<code>free</code>/<code>guided</code>), metadata, section foto, dan kualitas kompresi gambar.</p>
+        <a class="btn btn-sm btn-secondary" href="/admin/starters/d2p-schema">Download .yaml</a>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-head">
+      <div>
+        <h2 class="card-title">Riwayat Generate Terbaru</h2>
+        <p class="card-sub">Pembuat dokumen otomatis terdeteksi dari Discord ID yang terdaftar di Whitelist.</p>
+      </div>
+      <a class="btn btn-sm btn-secondary" href="/admin/logs">Lihat Semua Log</a>
+    </div>
+    {% if recent_logs %}
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>Dibuat Oleh</th>
+              <th>Dokumen</th>
+              <th>Format</th>
+              <th>Foto</th>
+              <th>Durasi</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for log in recent_logs %}
+              <tr>
+                <td><span class="code-chip">#{{ log.id }}</span></td>
+                <td>
+                  <div class="user-cell">
+                    <div class="avatar">{{ (log.creator_name or log.creator_username or "U")[:1] | upper }}</div>
+                    <div>
+                      <div class="user-name">
+                        {{ log.creator_name or log.creator_username or "Unknown" }}
+                        {% if log.creator_username %}<span class="muted" style="font-weight:400;">(@{{ log.creator_username }})</span>{% endif %}
+                      </div>
+                      <div class="user-sub">{{ log.discord_user_id }}</div>
+                    </div>
+                  </div>
+                </td>
+                <td><span class="code-chip">{{ log.doc_type_slug }}</span></td>
+                <td>
+                  {% if log.output_format == 'pdf' %}
+                    <span class="badge badge-pdf">PDF</span>
+                  {% else %}
+                    <span class="badge badge-docx">DOCX</span>
+                  {% endif %}
+                </td>
+                <td>{{ log.photo_count }} foto</td>
+                <td>
+                  <div class="mono" style="font-weight:600;">{{ log.duration_ms }} ms</div>
+                  {% if log.metrics %}
+                    <div class="timing-bar" style="min-width:110px; height:6px; margin-top:4px;">
+                      <div class="seg-dl" style="width: {{ log.metrics.pct_download }}%;"></div>
+                      <div class="seg-proc" style="width: {{ log.metrics.pct_process }}%;"></div>
+                      <div class="seg-render" style="width: {{ log.metrics.pct_render }}%;"></div>
+                      <div class="seg-upload" style="width: {{ log.metrics.pct_upload }}%;"></div>
+                    </div>
+                    <div class="muted" style="font-size:11px;">terlama: <strong>{{ log.metrics.bottleneck }}</strong></div>
+                  {% endif %}
+                </td>
+                <td>
+                  {% if log.status == 'success' %}
+                    <span class="badge badge-ok">Sukses</span>
+                  {% else %}
+                    <span class="badge badge-err">Error</span>
+                  {% endif %}
+                </td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% else %}
+      <div class="empty">
+        <p>Belum ada dokumen yang digenerate.</p>
+      </div>
+    {% endif %}
+  </div>
+{% endblock %}

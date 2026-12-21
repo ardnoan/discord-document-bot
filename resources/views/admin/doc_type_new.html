@@ -1,0 +1,59 @@
+{% extends "layouts.admin" %}
+{% block title %}Buat Tipe Dokumen Baru{% endblock %}
+{% block content %}
+  <div class="page-head">
+    <div>
+      <h1 class="page-title">Buat Tipe Dokumen Baru</h1>
+      <p class="page-sub">Template minimal siap pakai akan otomatis dibuatkan — Anda bisa langsung upload file Word/Typst setelah menyimpan.</p>
+    </div>
+    <a class="btn btn-secondary" href="/admin/doc-types">Kembali</a>
+  </div>
+
+  <div class="card">
+    <form method="POST" action="/admin/doc-types">
+      {{ csrf_field() }}
+      <div class="form-grid">
+        <div>
+          <label for="slug">Slug (unik, huruf kecil &amp; strip)</label>
+          <input id="slug" name="slug" type="text" required autofocus placeholder="Contoh: berita-acara, uat, laporan-harian">
+        </div>
+        <div>
+          <label for="name">Nama Dokumen</label>
+          <input id="name" name="name" type="text" required placeholder="Contoh: Berita Acara UAT">
+        </div>
+        <div>
+          <label for="output_format">Format Output Utama</label>
+          <select id="output_format" name="output_format">
+            <option value="pdf">PDF (Typst pure-Rust)</option>
+            <option value="docx">DOCX (Microsoft Word)</option>
+          </select>
+        </div>
+        <div>
+          <label for="input_mode">Mode Input Bot</label>
+          <select id="input_mode" name="input_mode">
+            <option value="free">Free (Langsung Upload Foto → Create Doc)</option>
+            <option value="guided">Guided (Tanya Metadata + Foto per Bagian)</option>
+          </select>
+        </div>
+      </div>
+
+      <label for="description">Deskripsi Singkat (opsional)</label>
+      <input id="description" name="description" type="text" placeholder="Keterangan yang ditampilkan ke user saat memilih dokumen di Discord">
+
+      <label for="schema_text">Schema YAML / JSON (opsional — kosongkan jika mode Free tanpa field tambahan)</label>
+      <textarea id="schema_text" name="schema_text" rows="10" class="mono" placeholder="fields: []&#10;photo_sections: []&#10;image_rules:&#10;  max_width_px: 1600&#10;  jpeg_quality: 85&#10;  max_photos_per_doc: 30&#10;filename_template: &quot;{slug}-{generated_by}-{date}&quot;"></textarea>
+      <p class="muted" style="margin:6px 0 0;">
+        Tips: variabel pembuat otomatis dari whitelist Discord ID tersedia di template &amp; nama file:
+        <span class="code-chip">{% raw %}{{generated_by}}{% endraw %}</span>
+        <span class="code-chip">{% raw %}{{generated_by_id}}{% endraw %}</span>
+        <span class="code-chip">{% raw %}{{generated_by_username}}{% endraw %}</span>
+        <span class="code-chip">{% raw %}{{generated_date}}{% endraw %}</span>
+      </p>
+
+      <div class="row" style="margin-top: 20px;">
+        <button class="btn btn-primary" type="submit">Simpan &amp; Lanjut ke Upload Template</button>
+        <a class="btn btn-secondary" href="/admin/doc-types">Batal</a>
+      </div>
+    </form>
+  </div>
+{% endblock %}
