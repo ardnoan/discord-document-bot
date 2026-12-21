@@ -249,7 +249,7 @@ pub async fn login_submit(
         return Ok(Redirect::to("/admin/login"));
     }
     let form = request.parse::<LoginInput>()?;
-    let expected = settings.admin_password.as_bytes();
+    let expected = settings.admin_password.trim().as_bytes();
     let provided = form.password.trim().as_bytes();
     if expected.len() == provided.len() && expected.ct_eq(provided).unwrap_u8() == 1 {
         session.put("admin_authed", true);

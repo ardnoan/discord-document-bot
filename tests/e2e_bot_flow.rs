@@ -361,3 +361,35 @@ async fn weak_admin_password_locks_login(app: Application) {
 
     app.get("/admin").await.assert_redirect_to("/admin/login");
 }
+
+#[laravel::test(app = weak_admin_password_app)]
+async fn weak_admin_password_rejects_existing_admin_session(app: Application) {
+    app.get("/admin")
+        .with_session(json!({ "admin_authed": true }))
+        .await
+        .assert_redirect_to("/admin/login");
+}
+
+#[laravel::test]
+async fn valid_admin_password_logs_in(app: Application) {
+    app.post("/admin/login")
+        .form(&[("password", "test-admin-pw")])
+        .await
+        .assert_redirect_to("/admin")
+        .assert_session_has("admin_authed", true);
+}
+
+fn padded_admin_password_app() -> Application {
+    app::testing::configure()
+        .with_env("ADMIN_PASSWORD", "abcdefghijkl ")
+        .create()
+}
+
+#[laravel::test(app = padded_admin_password_app)]
+async fn admin_password_with_surrounding_spaces_logs_in(app: Application) {
+    app.post("/admin/login")
+        .form(&[("password", "abcdefghijkl")])
+        .await
+        .assert_redirect_to("/admin")
+        .assert_session_has("admin_authed", true);
+}
