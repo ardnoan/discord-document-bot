@@ -252,8 +252,10 @@ pub async fn login_submit(
     }
     // Count the attempt atomically before comparing anything, so a concurrent burst can't slip
     // past the limit; over it, refuse without checking the password.
-    let limiter_key = format!("admin-login:{}", request.ip());
+    let ip = request.ip();
+    let limiter_key = format!("admin-login:{ip}");
     if let Err(too_many) = rate_limit::attempt(&limiter_key, login_limit()).await? {
+        tracing::warn!(ip = %ip, "Login admin diblokir sementara (terlalu banyak percobaan)");
         let wait = too_many.retry_after();
         let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
         let minutes = seconds.div_ceil(60).max(1);
@@ -272,6 +274,7 @@ pub async fn login_submit(
         session.regenerate()?;
         return Ok(Redirect::to("/admin"));
     }
+    tracing::warn!(ip = %ip, "Login admin gagal");
     session.flash("flash_error", "Password admin salah.");
     Ok(Redirect::to("/admin/login"))
 }

@@ -39,7 +39,7 @@ Dokumen bawaan pertama (via seeder): **D2P (Document to Production)**.
 
 ## Pengembangan Lokal (SQLite + Gateway, Tanpa ngrok)
 
-1. Salin `.env.example` menjadi `.env`, isi `DISCORD_BOT_TOKEN`, `DISCORD_APPLICATION_ID`, `DISCORD_PUBLIC_KEY`, `DISCORD_GUILD_ID` (opsional), `BOOTSTRAP_ADMIN_DISCORD_ID`, dan `ADMIN_PASSWORD`.
+1. Salin `.env.example` menjadi `.env`, isi `DISCORD_BOT_TOKEN`, `DISCORD_APPLICATION_ID`, `DISCORD_PUBLIC_KEY`, `DISCORD_GUILD_ID` (opsional), `BOOTSTRAP_ADMIN_DISCORD_ID`, dan `ADMIN_PASSWORD` (minimal 12 karakter).
 2. Generate `APP_KEY`:
    ```powershell
    cargo run -- key:generate --show
@@ -67,7 +67,7 @@ Dokumen bawaan pertama (via seeder): **D2P (Document to Production)**.
 
 1. Buat database **PostgreSQL gratis** di [Neon](https://neon.tech) atau [Supabase](https://supabase.com).
 2. Push repository ini ke GitHub dan deploy sebagai **Web Service (Docker, Free Plan)** menggunakan [render.yaml](render.yaml) (atau Koyeb).
-3. Isi env vars: `APP_KEY`, `APP_URL`, `DB_CONNECTION=postgres`, `DATABASE_URL`, `DISCORD_BOT_TOKEN`, `DISCORD_APPLICATION_ID`, `DISCORD_PUBLIC_KEY`, `BOOTSTRAP_ADMIN_DISCORD_ID`, `ADMIN_PASSWORD`.
+3. Isi env vars: `APP_KEY`, `APP_URL`, `DB_CONNECTION=postgres`, `DATABASE_URL`, `DISCORD_BOT_TOKEN`, `DISCORD_APPLICATION_ID`, `DISCORD_PUBLIC_KEY`, `BOOTSTRAP_ADMIN_DISCORD_ID`, `ADMIN_PASSWORD` (minimal 12 karakter).
    Isi juga `TRUSTED_PROXIES=*` (sudah ada di render.yaml) agar IP klien di belakang proxy Render/Koyeb terbaca benar.
 4. Di **Discord Developer Portal → General Information → Interactions Endpoint URL**, isi:
    ```
@@ -99,7 +99,7 @@ Wispbyte memberi IP:port tanpa HTTPS, jadi bot memakai **mode Gateway** (slash c
 5. **Wispbyte → Configuration → Environment:** `APP_ENV=production`, `APP_DEBUG=false`, `APP_KEY`, `APP_URL=http://IP:PORT`,
    `SERVER_HOST=0.0.0.0`, `SERVER_PORT` = port di tab *Ports*, `DB_CONNECTION=postgres`, `DATABASE_URL` (Neon),
    `SESSION_DRIVER=database`, `DISCORD_ENABLE_GATEWAY=true`, `DISCORD_BOT_TOKEN`, `DISCORD_APPLICATION_ID`,
-   `DISCORD_PUBLIC_KEY`, `BOOTSTRAP_ADMIN_DISCORD_ID`, `ADMIN_PASSWORD`, `BOT_OPEN_ACCESS=false`.
+   `DISCORD_PUBLIC_KEY`, `BOOTSTRAP_ADMIN_DISCORD_ID`, `ADMIN_PASSWORD` (minimal 12 karakter), `BOT_OPEN_ACCESS=false`.
    `TRUSTED_PROXIES` biarkan kosong: Wispbyte tanpa proxy, jadi header `X-Forwarded-For` tidak dipercaya.
 6. **Discord Developer Portal:** aktifkan *Message Content Intent*, dan **kosongkan** *Interactions Endpoint URL*
    (kalau diisi, interaksi tidak dikirim lewat Gateway). Daftarkan command sekali dari laptop: `cargo run -- bot:register`.

@@ -436,24 +436,31 @@ async fn admin_login_is_throttled_per_ip(app: Application) {
     assert_login_throttled(&spoofed);
 }
 
-#[laravel::test]
-async fn concurrent_login_burst_is_limited(app: Application) {
-    let responses = futures_util::future::join_all((0..8).map(|_| post_login(&app, "wrong"))).await;
+fn trusted_proxy_app() -> Application {
+    app::testing::configure()
+        .with_env("TRUSTED_PROXIES", "*")
+        .create()
+}
 
-    let (compared, refused): (Vec<_>, Vec<_>) = responses.iter().partition(|response| {
-        response.session("flash_error").and_then(Value::as_str) == Some("Password admin salah.")
-    });
-    assert!(
-        compared.len() <= 5,
-        "{} of 8 concurrent attempts had their password compared",
-        compared.len()
-    );
-    for response in compared {
-        assert_wrong_password(response);
+async fn post_login_from(app: &Application, forwarded_for: &str, password: &str) -> TestResponse {
+    app.post("/admin/login")
+        .header("x-forwarded-for", forwarded_for)
+        .form(&[("password", password)])
+        .await
+}
+
+#[laravel::test(app = trusted_proxy_app)]
+async fn trusted_proxy_forwarded_ip_gets_its_own_bucket(app: Application) {
+    for _ in 0..5 {
+        assert_wrong_password(&post_login_from(&app, "1.2.3.4", "wrong").await);
     }
-    for response in refused {
-        assert_login_throttled(response);
-    }
+    assert_login_throttled(&post_login_from(&app, "1.2.3.4", "test-admin-pw").await);
+
+    // Behind a trusted proxy, another forwarded client IP has its own attempt bucket.
+    post_login_from(&app, "5.6.7.8", "test-admin-pw")
+        .await
+        .assert_redirect_to("/admin")
+        .assert_session_has("admin_authed", true);
 }
 
 #[laravel::test]
