@@ -25,7 +25,7 @@ typst = "0.15"
 typst-pdf = "0.15"
 typst-layout = "0.15"
 typst-as-lib = { version = "0.18.0", features = ["typst-kit-fonts", "typst-kit-embed-fonts"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util"] }
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
 futures-util = "0.3"
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
@@ -37,3 +37,8 @@ thiserror = "2"
 chrono = { version = "0.4", features = ["serde"] }
 subtle = "2"
 regex = "1"
+base64 = "0.22"
+
+# Batas memori dan CPU untuk proses anak preview (setrlimit), hanya di Linux.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

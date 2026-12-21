@@ -39,7 +39,10 @@ mod tests {
     async fn slots_are_shared_and_released_on_drop() {
         let first = try_acquire().expect("free slot");
         let second = acquire().await;
-        assert!(try_acquire().is_none(), "only {RENDER_SLOTS} renders at once");
+        assert!(
+            try_acquire().is_none(),
+            "only {RENDER_SLOTS} renders at once"
+        );
         drop(first);
         let third = try_acquire().expect("slot freed by drop");
         drop((second, third));

@@ -6,7 +6,7 @@ use crate::config::services::{
     parse_trusted_proxies,
 };
 use crate::routes;
-use crate::services::{discord_gateway, seeder};
+use crate::services::{discord_gateway, preview, seeder};
 
 laravel::db::migrations!(fn migrations = "database/migrations");
 
@@ -29,6 +29,11 @@ pub fn configure() -> ApplicationBuilder {
                 .routes(routes::webhooks::routes);
         })
         .booted(async |_| {
+            // The admin preview child renders one document from stdin and exits: no database,
+            // no Gateway, no startup warnings (see services::preview).
+            if is_preview_child_process() {
+                return Ok(());
+            }
             if let Err(err) = seeder::ensure_seeded().await {
                 tracing::debug!(error = %err, "Startup seed skipped (run `migrate` first if DB is empty)");
             }
@@ -67,19 +72,35 @@ fn is_serve_process() -> bool {
     is_serve_command(std::env::args().skip(1))
 }
 
-fn is_serve_command(mut args: impl Iterator<Item = String>) -> bool {
-    match args.find(|arg| !arg.starts_with('-')) {
-        None => true,
-        Some(command) => command == "serve",
-    }
+fn is_serve_command(args: impl Iterator<Item = String>) -> bool {
+    command_name(args).is_none_or(|command| command == "serve")
+}
+
+/// True when this process is an admin preview child (`preview:render`).
+fn is_preview_child_process() -> bool {
+    command_name(std::env::args().skip(1)).as_deref() == Some(preview::CHILD_COMMAND)
+}
+
+/// The command this process runs: the first argument that is not a flag.
+fn command_name(mut args: impl Iterator<Item = String>) -> Option<String> {
+    args.find(|arg| !arg.starts_with('-'))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::is_serve_command;
+    use super::{command_name, is_serve_command};
 
     fn check(args: &[&str]) -> bool {
         is_serve_command(args.iter().map(|arg| arg.to_string()))
+    }
+
+    #[test]
+    fn preview_child_command_is_recognised() {
+        let name = |args: &[&str]| command_name(args.iter().map(|arg| arg.to_string()));
+        assert_eq!(name(&["preview:render"]).as_deref(), Some("preview:render"));
+        assert_eq!(name(&["-q", "preview:render"]).as_deref(), Some("preview:render"));
+        assert_eq!(name(&[]), None);
+        assert!(!check(&["preview:render"]));
     }
 
     #[test]

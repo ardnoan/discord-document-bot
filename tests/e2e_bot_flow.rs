@@ -1,6 +1,7 @@
 use app::config::services::WEAK_ADMIN_PASSWORD_MESSAGE;
 use app::services::bot_handler;
 use app::services::catalog;
+use app::services::preview;
 use app::services::discord::{
     CALLBACK_CHANNEL_MESSAGE, CALLBACK_DEFERRED_CHANNEL_MESSAGE, CALLBACK_MODAL, CALLBACK_PONG,
     DiscordInteraction,
@@ -1213,9 +1214,11 @@ async fn bot_generation_waits_for_a_render_slot(_app: Application) -> laravel::R
     catalog::start_session(ADMIN_KEY, v1_id, None).await?;
 
     use app::services::render_limit;
-    let slots: Vec<_> = (0..render_limit::RENDER_SLOTS)
-        .map(|_| render_limit::try_acquire().expect("free render slot"))
-        .collect();
+    // Other tests' generations may hold a slot for a moment: wait for both.
+    let mut slots = Vec::new();
+    for _ in 0..render_limit::RENDER_SLOTS {
+        slots.push(render_limit::acquire().await);
+    }
     let done = std::sync::atomic::AtomicBool::new(false);
     let generate = async {
         let doc = generate_latest_session().await;
@@ -1231,7 +1234,6 @@ async fn bot_generation_waits_for_a_render_slot(_app: Application) -> laravel::R
     let (doc, waited) = tokio::join!(generate, release);
     assert!(waited, "generation rendered while every render slot was taken");
     assert!(doc?.bytes.starts_with(b"%PDF"));
-    assert_eq!(render_limit::available(), render_limit::RENDER_SLOTS);
     Ok(())
 }
 
@@ -3587,6 +3589,36 @@ fn preview_error_of(resp: &TestResponse) -> String {
     resp.json()["error"].as_str().unwrap_or_default().to_string()
 }
 
+/// Empty folder the preview child runs in, so it never reads the project's `.env`.
+fn preview_child_dir() -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join("docbot-preview-child");
+    std::fs::create_dir_all(&dir).expect("preview child folder");
+    dir
+}
+
+/// Run preview tests one by one, rendering with the real app binary: previews render in a child
+/// process of `current_exe()`, and this test binary is not the app.
+async fn preview_serial() -> tokio::sync::MutexGuard<'static, ()> {
+    let guard = PREVIEW_TESTS.lock().await;
+    preview::set_child_program(env!("CARGO_BIN_EXE_discord-doc-bot"), Some(preview_child_dir()));
+    preview::set_timeout_for_tests(None);
+    guard
+}
+
+/// POST a preview. Bot generations in parallel tests can briefly take every shared render slot;
+/// wait for one instead of failing on that 429.
+async fn post_preview(app: &Application, url: &str, form: Vec<(&'static str, String)>) -> TestResponse {
+    for _ in 0..200 {
+        let resp = app.post(url).with_session(admin_session()).form(&form).await;
+        if resp.status() == 429 && preview_error_of(&resp) == preview::RENDER_BUSY_MESSAGE {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            continue;
+        }
+        return resp;
+    }
+    panic!("render slots stayed busy");
+}
+
 /// Rows of every table a preview could touch, to prove it writes none of them.
 async fn preview_table_counts() -> laravel::Result<Vec<u64>> {
     let mut counts = Vec::new();
@@ -3598,18 +3630,15 @@ async fn preview_table_counts() -> laravel::Result<Vec<u64>> {
 
 #[laravel::test]
 async fn preview_returns_pdf_from_stored_schema(app: Application) -> laravel::Result<()> {
-    let _serial = PREVIEW_TESTS.lock().await;
+    let _serial = preview_serial().await;
     seeder::ensure_seeded().await?;
     let v1_id = doc_type_id_by_slug("d2p").await?;
     let tpl = active_template_id(v1_id, "typst").await?;
     let schema_before = stored_schema_value(v1_id).await?;
     let counts_before = preview_table_counts().await?;
 
-    let resp = app
-        .post(&format!("/admin/doc-types/{v1_id}/preview"))
-        .with_session(admin_session())
-        .form(&preview_form(tpl, &[("photos", "4")]))
-        .await;
+    let url = format!("/admin/doc-types/{v1_id}/preview");
+    let resp = post_preview(&app, &url, preview_form(tpl, &[("photos", "4")])).await;
     resp.assert_status(200);
     assert_eq!(resp.header("content-type"), Some("application/pdf"));
     let disposition = resp.header("content-disposition").unwrap_or_default();
@@ -3619,11 +3648,7 @@ async fn preview_returns_pdf_from_stored_schema(app: Application) -> laravel::Re
     assert!(name.starts_with("d2p-") && name.ends_with(".pdf"), "{name}");
 
     // Default photo count works too, and nothing was written anywhere.
-    app.post(&format!("/admin/doc-types/{v1_id}/preview"))
-        .with_session(admin_session())
-        .form(&preview_form(tpl, &[]))
-        .await
-        .assert_status(200);
+    post_preview(&app, &url, preview_form(tpl, &[])).await.assert_status(200);
     assert_eq!(preview_table_counts().await?, counts_before);
     assert_eq!(stored_schema_value(v1_id).await?, schema_before);
 
@@ -3637,7 +3662,7 @@ async fn preview_returns_pdf_from_stored_schema(app: Application) -> laravel::Re
 
 #[laravel::test]
 async fn preview_rejects_bad_input(app: Application) -> laravel::Result<()> {
-    let _serial = PREVIEW_TESTS.lock().await;
+    let _serial = preview_serial().await;
     seeder::ensure_seeded().await?;
     let v1_id = doc_type_id_by_slug("d2p").await?;
     let v2_id = doc_type_id_by_slug("d2p-v2").await?;
@@ -3678,7 +3703,7 @@ async fn preview_rejects_bad_input(app: Application) -> laravel::Result<()> {
 
 #[laravel::test]
 async fn preview_uses_unsaved_schema_and_source(app: Application) -> laravel::Result<()> {
-    let _serial = PREVIEW_TESTS.lock().await;
+    let _serial = preview_serial().await;
     seeder::ensure_seeded().await?;
     let v1_id = doc_type_id_by_slug("d2p").await?;
     let tpl = active_template_id(v1_id, "typst").await?;
@@ -3701,14 +3726,15 @@ async fn preview_uses_unsaved_schema_and_source(app: Application) -> laravel::Re
     let url = format!("/admin/doc-types/{v1_id}/preview");
 
     // Broken Typst: 422 with Typst's message, not a 500.
-    let resp = app
-        .post(&url)
-        .with_session(admin_session())
-        .form(&preview_form(
+    let resp = post_preview(
+        &app,
+        &url,
+        preview_form(
             tpl,
             &[("schema_text", schema_text.as_str()), ("template_source", "#fungsi_tidak_ada()")],
-        ))
-        .await;
+        ),
+    )
+    .await;
     resp.assert_status(422);
     let error = preview_error_of(&resp);
     assert!(error.contains("fungsi_tidak_ada"), "{error}");
@@ -3726,14 +3752,15 @@ async fn preview_uses_unsaved_schema_and_source(app: Application) -> laravel::Re
 #assert.eq(inputs.photos.first().width, 800)
 #inputs.fields.project_name
 "#;
-    let resp = app
-        .post(&url)
-        .with_session(admin_session())
-        .form(&preview_form(
+    let resp = post_preview(
+        &app,
+        &url,
+        preview_form(
             tpl,
             &[("schema_text", schema_text.as_str()), ("template_source", source), ("photos", "4")],
-        ))
-        .await;
+        ),
+    )
+    .await;
     resp.assert_status(200);
     assert!(resp.bytes().starts_with(b"%PDF"));
     // Unsaved fields with the stored filename pattern.
@@ -3751,7 +3778,7 @@ async fn preview_uses_unsaved_schema_and_source(app: Application) -> laravel::Re
 
 #[laravel::test]
 async fn preview_docx_is_attachment(app: Application) -> laravel::Result<()> {
-    let _serial = PREVIEW_TESTS.lock().await;
+    let _serial = preview_serial().await;
     seeder::ensure_seeded().await?;
     let v2_id = doc_type_id_by_slug("d2p-v2").await?;
     let typst_tpl = active_template_id(v2_id, "typst").await?;
@@ -3764,11 +3791,7 @@ async fn preview_docx_is_attachment(app: Application) -> laravel::Result<()> {
         bot_handler::save_new_template(v2_id, "d2p.docx", "docx", "Word", docx).await?;
     let url = format!("/admin/doc-types/{v2_id}/preview");
 
-    let resp = app
-        .post(&url)
-        .with_session(admin_session())
-        .form(&preview_form(docx_tpl, &[("photos", "2")]))
-        .await;
+    let resp = post_preview(&app, &url, preview_form(docx_tpl, &[("photos", "2")])).await;
     resp.assert_status(200);
     let disposition = resp.header("content-disposition").unwrap_or_default();
     assert!(disposition.starts_with("attachment"), "{disposition}");
@@ -3796,7 +3819,7 @@ async fn preview_docx_is_attachment(app: Application) -> laravel::Result<()> {
 
 #[laravel::test]
 async fn preview_rejects_when_busy(app: Application) -> laravel::Result<()> {
-    let _serial = PREVIEW_TESTS.lock().await;
+    let _serial = preview_serial().await;
     seeder::ensure_seeded().await?;
     let v1_id = doc_type_id_by_slug("d2p").await?;
     let tpl = active_template_id(v1_id, "typst").await?;
@@ -3815,11 +3838,7 @@ async fn preview_rejects_when_busy(app: Application) -> laravel::Result<()> {
     );
     drop(held);
 
-    app.post(&url)
-        .with_session(admin_session())
-        .form(&preview_form(tpl, &[]))
-        .await
-        .assert_status(200);
+    post_preview(&app, &url, preview_form(tpl, &[])).await.assert_status(200);
     // The finished render gave the lock back.
     assert!(app::services::preview::try_hold_lock().is_some());
     Ok(())
@@ -3863,4 +3882,186 @@ async fn preview_panel_lists_matching_templates(app: Application) -> laravel::Re
     let editor = element_text(&html, "id=\"editor\"", "</section>");
     assert!(editor.contains("data-preview-source"), "{editor}");
     Ok(())
+}
+
+#[laravel::test]
+async fn preview_template_cannot_read_files_or_run_long(app: Application) -> laravel::Result<()> {
+    let _serial = preview_serial().await;
+    seeder::ensure_seeded().await?;
+    let v1_id = doc_type_id_by_slug("d2p").await?;
+    let tpl = active_template_id(v1_id, "typst").await?;
+    let url = format!("/admin/doc-types/{v1_id}/preview");
+    // A file next to the child process: a template still cannot read it.
+    std::fs::write(preview_child_dir().join("rahasia.txt"), "ISI-RAHASIA-123").unwrap();
+    for source in ["#read(\".env\")", "#read(\"rahasia.txt\")", "#image(\"rahasia.txt\")"] {
+        let resp = post_preview(&app, &url, preview_form(tpl, &[("template_source", source)])).await;
+        resp.assert_status(422);
+        let error = preview_error_of(&resp);
+        assert!(error.contains("not found") || error.contains("tidak"), "{source}: {error}");
+        assert!(!error.contains("ISI-RAHASIA"), "{error}");
+    }
+
+    // More than 60 pages.
+    let pages = "#set page(width: 4cm, height: 3cm)\n#for i in range(61) [#if i > 0 { pagebreak() } Hal #i]";
+    let resp = post_preview(&app, &url, preview_form(tpl, &[("template_source", pages)])).await;
+    resp.assert_status(422);
+    assert!(preview_error_of(&resp).contains("61 halaman"), "{}", preview_error_of(&resp));
+    Ok(())
+}
+
+#[laravel::test]
+async fn preview_child_is_killed_on_timeout(app: Application) -> laravel::Result<()> {
+    let _serial = preview_serial().await;
+    seeder::ensure_seeded().await?;
+    let v1_id = doc_type_id_by_slug("d2p").await?;
+    let tpl = active_template_id(v1_id, "typst").await?;
+    let url = format!("/admin/doc-types/{v1_id}/preview");
+    let timeout = std::time::Duration::from_secs(3);
+    preview::set_timeout_for_tests(Some(timeout));
+    // CPU-heavy, memory-light: 100 million loop steps.
+    let heavy = "#let n = 0\n#for i in range(10000) { for j in range(10000) { n += 1 } }\n#n";
+    let started = std::time::Instant::now();
+    let resp = post_preview(&app, &url, preview_form(tpl, &[("template_source", heavy)])).await;
+    let took = started.elapsed();
+    preview::set_timeout_for_tests(None);
+    resp.assert_status(504);
+    assert_eq!(preview_error_of(&resp), preview::TIMEOUT_MESSAGE);
+    assert!(took < timeout + std::time::Duration::from_secs(5), "{took:?}");
+    // The child was killed and reaped before the 504: the preview gate is free right away.
+    assert!(preview::try_hold_lock().is_some(), "preview gate still held after the kill");
+    post_preview(&app, &url, preview_form(tpl, &[("template_source", "Halo")]))
+        .await
+        .assert_status(200);
+    Ok(())
+}
+
+#[laravel::test]
+async fn preview_child_without_result_is_too_heavy(app: Application) -> laravel::Result<()> {
+    let _serial = preview_serial().await;
+    seeder::ensure_seeded().await?;
+    let v1_id = doc_type_id_by_slug("d2p").await?;
+    let tpl = active_template_id(v1_id, "typst").await?;
+    let url = format!("/admin/doc-types/{v1_id}/preview");
+    // This test binary runs zero tests for `preview:render` and exits without an answer, as a
+    // child killed by the memory or CPU limit does.
+    preview::set_child_program(std::env::current_exe().unwrap(), Some(preview_child_dir()));
+    let resp = post_preview(&app, &url, preview_form(tpl, &[])).await;
+    preview::set_child_program(env!("CARGO_BIN_EXE_discord-doc-bot"), Some(preview_child_dir()));
+    resp.assert_status(422);
+    assert_eq!(preview_error_of(&resp), preview::HEAVY_MESSAGE);
+    assert!(preview::try_hold_lock().is_some());
+    Ok(())
+}
+
+#[laravel::test]
+async fn preview_refuses_while_busy_draining_or_out_of_slots(app: Application) -> laravel::Result<()> {
+    let _serial = preview_serial().await;
+    seeder::ensure_seeded().await?;
+    let v1_id = doc_type_id_by_slug("d2p").await?;
+    let tpl = active_template_id(v1_id, "typst").await?;
+    let url = format!("/admin/doc-types/{v1_id}/preview");
+    let post = || app.post(&url).with_session(admin_session()).form(&preview_form(tpl, &[]));
+
+    // A timed-out child that has not stopped yet.
+    let held = preview::try_hold_lock().expect("lock free at start");
+    preview::set_draining_for_tests(true);
+    let resp = post().await;
+    preview::set_draining_for_tests(false);
+    resp.assert_status(429);
+    assert_eq!(preview_error_of(&resp), preview::DRAINING_MESSAGE);
+    drop(held);
+
+    // Every shared render slot taken (bot generations).
+    use app::services::render_limit;
+    let slots: Vec<_> = std::iter::from_fn(render_limit::try_acquire).collect();
+    let resp = post().await;
+    drop(slots);
+    resp.assert_status(429);
+    assert_eq!(preview_error_of(&resp), preview::RENDER_BUSY_MESSAGE);
+    assert!(preview::try_hold_lock().is_some(), "preview gate kept after refusing");
+    Ok(())
+}
+
+#[laravel::test]
+async fn preview_requires_csrf_token(app: Application) -> laravel::Result<()> {
+    let _serial = preview_serial().await;
+    seeder::ensure_seeded().await?;
+    let v1_id = doc_type_id_by_slug("d2p").await?;
+    let tpl = active_template_id(v1_id, "typst").await?;
+    let url = format!("/admin/doc-types/{v1_id}/preview");
+    let session = json!({ "admin_authed": true, "_token": "token-preview-test" });
+
+    // A cross-site POST without `_token` is refused before any render.
+    let resp = app
+        .post(&url)
+        .header("sec-fetch-site", "cross-site")
+        .with_session(session.clone())
+        .form(&preview_form(tpl, &[]))
+        .await;
+    resp.assert_status(403);
+    assert_eq!(resp.header("x-csrf-error"), Some("token-mismatch"));
+
+    // With the session's token it goes through.
+    let resp = app
+        .post(&url)
+        .header("sec-fetch-site", "cross-site")
+        .with_session(session)
+        .form(&preview_form(tpl, &[("_token", "token-preview-test")]))
+        .await;
+    let slots_busy = resp.status() == 429 && preview_error_of(&resp) == preview::RENDER_BUSY_MESSAGE;
+    assert!(resp.status() == 200 || slots_busy, "{}", resp.status());
+    Ok(())
+}
+
+/// The real binary as the admin server runs it: `preview:render` with a JSON request on stdin,
+/// in an empty folder. It answers on stdout and creates nothing (no database, no logs there).
+#[test]
+fn preview_render_command_answers_on_stdout() {
+    use std::io::Write;
+    let dir = std::env::temp_dir().join(format!("docbot-preview-cmd-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let request = |source: &str| preview::ChildRequest {
+        doc_slug: "d2p".into(),
+        doc_name: "D2P".into(),
+        doc_version: 2,
+        schema: app::domain::schema::DocSchema::default(),
+        template_label: "Standar".into(),
+        template: preview::ChildTemplate::Typst { source: source.into() },
+        photos: 3,
+        generated_at: chrono::Utc::now(),
+    };
+    let run = |request: &preview::ChildRequest| {
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_discord-doc-bot"))
+            .arg(preview::CHILD_COMMAND)
+            .current_dir(&dir)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("app binary");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&serde_json::to_vec(request).unwrap())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        preview::parse_child_output(&out.stdout).expect("answer on stdout")
+    };
+
+    match run(&request("#sys.inputs.photos.len() foto")) {
+        preview::ChildResponse::Ok { filename, .. } => {
+            assert!(filename.starts_with("d2p-") && filename.ends_with(".pdf"), "{filename}")
+        }
+        other => panic!("{other:?}"),
+    }
+    match run(&request("#tidak_ada()")) {
+        preview::ChildResponse::Error(error) => assert!(error.contains("tidak_ada"), "{error}"),
+        other => panic!("{other:?}"),
+    }
+    let left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
+    assert!(left.is_empty(), "the child wrote files: {left:?}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

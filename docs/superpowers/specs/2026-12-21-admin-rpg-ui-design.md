@@ -201,11 +201,27 @@ menambah jenis balasan, bukan mengubah route.
 - Batas supaya server aman:
   - hanya **satu preview berjalan sekaligus**. Kalau ada yang sedang jalan, yang lain langsung
     mendapat 429 dengan pesan "Preview lain sedang dibuat, coba lagi sebentar";
-  - render lewat `spawn_blocking`. Browser menunggu paling lama 20 detik, lalu mendapat pesan
-    "Preview terlalu lama". Kunci "satu preview" **baru dilepas setelah render benar-benar
-    selesai**, karena thread render tidak bisa dihentikan. Ini mencegah dua render berjalan
-    bersamaan di RAM 512 MB *(keputusan builder-check)*. Pembuatan dokumen oleh bot tidak ikut
-    dibatasi kunci ini, karena alur bot di luar cakupan pekerjaan ini;
+  - **batas render bersama**: bot dan preview berbagi 2 slot render (`services::render_limit`).
+    Pembuatan dokumen oleh bot menunggu slot kosong; preview langsung mendapat 429 "Server
+    sedang membuat dokumen lain, coba lagi sebentar" kalau kedua slot terpakai;
+  - **preview dirender di proses terpisah**: server menjalankan binary yang sama dengan perintah
+    tersembunyi `preview:render`. Permintaan (template Typst atau Word dalam base64, schema,
+    data versi, jumlah foto, waktu, label template) dikirim sebagai JSON lewat stdin; hasilnya
+    (dokumen base64 dan nama file, atau error) ditulis ke stdout setelah penanda khusus.
+    Proses anak tidak menyalakan server atau Gateway dan tidak menyentuh database (`booted`
+    melewatkan seed untuk perintah ini). Stdin dibatasi 64 MB, stdout yang dibaca 50 MB;
+  - browser menunggu paling lama 20 detik. Lewat dari itu proses anak **dibunuh**, lalu browser
+    mendapat 504 "Preview terlalu lama". Kunci preview dan slot render baru dilepas setelah
+    proses anak benar-benar berhenti, jadi preview berikutnya bisa langsung jalan. Kalau proses
+    itu belum berhenti juga dalam 5 detik, kuncinya dilepas di latar belakang dan permintaan
+    berikutnya mendapat 429 "Preview sebelumnya masih diselesaikan, coba lagi sebentar";
+  - di Linux proses anak dibatasi memori virtual (RLIMIT_AS, default 256 MB, diatur dengan
+    `PREVIEW_MEMORY_LIMIT_MB`, `0` = tanpa batas) dan waktu CPU (RLIMIT_CPU 25 detik). Proses anak
+    yang mati tanpa hasil (kehabisan memori, sinyal, crash) menjadi 422 "Template terlalu berat
+    untuk dirender (batas memori/waktu)". Di Windows dan sistem lain hanya ada batas waktu;
+  - dokumen Typst lebih dari 60 halaman ditolak setelah kompilasi, sebelum ekspor PDF (bot dan
+    preview);
+  - template Word: tiap berkas di dalam ZIP paling besar 20 MB setelah dibuka, semuanya 50 MB;
   - maksimal 6 foto;
   - schema dan source maksimal 200 KB.
 - Preview tidak menyimpan apa pun dan tidak menulis `generation_logs`.

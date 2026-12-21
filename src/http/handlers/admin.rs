@@ -1184,7 +1184,8 @@ fn preview_failed(status: StatusCode, error: impl Into<String>) -> Response {
 /// Render a sample document of this version: the schema from the editor (default: stored), the
 /// chosen template of the output format, optionally the unsaved Typst source from the inline
 /// editor, and 1–6 sample photos. Writes nothing. PDF comes back inline with `X-Doc-Filename`,
-/// DOCX as an attachment; errors are `{"error"}` with 422, 429 (busy), or 504 (too slow).
+/// DOCX as an attachment; errors are `{"error"}` with 422 (template error, or the render child
+/// died: memory/CPU limit), 429 (busy), or 504 (too slow; the render child was killed).
 pub async fn doc_types_preview(
     Params(id): Params<i64>,
     request: Request,
@@ -1329,9 +1330,11 @@ pub async fn doc_types_preview(
             .into_response(),
         Err(error) => {
             let status = match error {
-                PreviewError::Busy => StatusCode::TOO_MANY_REQUESTS,
+                PreviewError::Busy | PreviewError::Draining | PreviewError::RenderBusy => {
+                    StatusCode::TOO_MANY_REQUESTS
+                }
                 PreviewError::Timeout => StatusCode::GATEWAY_TIMEOUT,
-                PreviewError::Template(_) | PreviewError::Invalid(_) => {
+                PreviewError::Heavy | PreviewError::Template(_) | PreviewError::Invalid(_) => {
                     StatusCode::UNPROCESSABLE_ENTITY
                 }
             };

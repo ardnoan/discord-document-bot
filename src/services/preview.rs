@@ -1,12 +1,22 @@
 //! Preview dokumen dari Web Admin: render PDF/DOCX contoh dengan data contoh dan foto buatan di
-//! memori, tanpa menulis tabel apa pun.
+//! memori, tanpa menulis tabel apa pun. Render berjalan di proses anak (`preview:render`) yang
+//! bisa dibunuh dan, di Linux, dibatasi memori dan waktu CPU-nya.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use chrono::Utc;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use chrono::{DateTime, Utc};
 use image::codecs::jpeg::JpegEncoder;
 use image::{Rgb, RgbImage};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, Command};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::domain::clock::{DocTimestamp, wib_timestamp};
@@ -14,13 +24,15 @@ use crate::domain::schema::{DocSchema, FilenameVars, OutputFormat};
 use crate::services::doc_service::DocTypeRow;
 use crate::services::docx_gen::render_docx;
 use crate::services::image_proc::ProcessedImage;
+use crate::services::render_limit::{self, RenderSlot};
 use crate::services::typst_gen::{
     CreatorInfo, DocumentRenderContext, RenderFieldItem, RenderPhotoItem, RenderSectionItem,
     render_typst_pdf,
 };
 
-/// Hanya satu preview dirender sekaligus (RAM server 512 MB). Permit dipindah ke thread render,
-/// jadi baru lepas saat render benar-benar selesai, juga kalau browser sudah berhenti menunggu.
+/// Hanya satu preview dirender sekaligus (RAM server 512 MB). Kunci ini, bersama satu slot
+/// render bersama ([`render_limit`]), baru lepas saat proses anak preview selesai atau sudah
+/// dibunuh dan berhenti.
 static PREVIEW_LOCK: Semaphore = Semaphore::const_new(1);
 
 /// Paling lama browser menunggu satu preview.
@@ -33,8 +45,11 @@ pub const DEFAULT_PREVIEW_PHOTOS: usize = 3;
 pub const MAX_PREVIEW_TEXT_BYTES: usize = 200 * 1024;
 
 pub const BUSY_MESSAGE: &str = "Preview lain sedang dibuat, coba lagi sebentar.";
+pub const DRAINING_MESSAGE: &str = "Preview sebelumnya masih diselesaikan, coba lagi sebentar.";
+pub const RENDER_BUSY_MESSAGE: &str = "Server sedang membuat dokumen lain, coba lagi sebentar.";
 pub const TIMEOUT_MESSAGE: &str =
     "Preview terlalu lama (lebih dari 20 detik). Kurangi foto contoh atau sederhanakan template.";
+pub const HEAVY_MESSAGE: &str = "Template terlalu berat untuk dirender (batas memori/waktu).";
 
 /// Panjang pesan error template paling panjang yang dikirim ke browser, dalam karakter.
 const MAX_ERROR_CHARS: usize = 1000;
@@ -53,8 +68,14 @@ const PHOTO_HEIGHT: u32 = 500;
 pub enum PreviewError {
     /// Preview lain sedang dirender.
     Busy,
-    /// Render melewati [`PREVIEW_TIMEOUT`].
+    /// Proses anak preview yang waktunya habis belum berhenti.
+    Draining,
+    /// Semua slot render bersama sedang dipakai (bot atau preview).
+    RenderBusy,
+    /// Render melewati [`PREVIEW_TIMEOUT`]; proses anaknya sudah dibunuh.
     Timeout,
+    /// Proses anak mati tanpa hasil: kehabisan memori atau waktu CPU, atau crash.
+    Heavy,
     /// Template gagal dirender; pesannya sudah dipotong.
     Template(String),
     /// Masukan tidak valid.
@@ -65,7 +86,10 @@ impl PreviewError {
     pub fn message(&self) -> String {
         match self {
             Self::Busy => BUSY_MESSAGE.to_string(),
+            Self::Draining => DRAINING_MESSAGE.to_string(),
+            Self::RenderBusy => RENDER_BUSY_MESSAGE.to_string(),
             Self::Timeout => TIMEOUT_MESSAGE.to_string(),
+            Self::Heavy => HEAVY_MESSAGE.to_string(),
             Self::Template(m) | Self::Invalid(m) => m.clone(),
         }
     }
@@ -321,7 +345,7 @@ pub fn sample_context(
 
 /// Nama file seperti alur bot: pola schema, isian contoh, dan placeholder pembuat lama.
 fn preview_filename(
-    request: &PreviewRequest,
+    request: &ChildRequest,
     ctx: &DocumentRenderContext,
     ts: &DocTimestamp,
     format: OutputFormat,
@@ -341,8 +365,8 @@ fn preview_filename(
         .entry("username".into())
         .or_insert_with(|| creator.username.clone());
     let vars = FilenameVars {
-        slug: &request.doc_type.slug,
-        versi: request.doc_type.version,
+        slug: &request.doc_slug,
+        versi: request.doc_version,
         template: &request.template_label,
         ts,
         pembuat: &creator.display_name,
@@ -374,48 +398,446 @@ fn trim_error(message: &str) -> String {
     out
 }
 
-/// Render satu preview. Hanya satu berjalan sekaligus ([`PreviewError::Busy`]); yang lebih lama
-/// dari [`PREVIEW_TIMEOUT`] menjadi [`PreviewError::Timeout`]. Tidak menyentuh database.
-pub async fn render_preview(
-    request: PreviewRequest,
-) -> Result<(Vec<u8>, String, OutputFormat), PreviewError> {
-    render_preview_within(request, PREVIEW_TIMEOUT).await
+// ---------------------------------------------------------------------------------------------
+// Proses anak `preview:render`
+//
+// Preview dirender di proses terpisah (binary yang sama, perintah tersembunyi `preview:render`)
+// supaya template yang terlalu berat bisa dihentikan: proses anak dibunuh saat waktu habis, dan
+// di Linux dibatasi memori (RLIMIT_AS) serta waktu CPU (RLIMIT_CPU). Thread render di dalam
+// proses server tidak bisa dihentikan.
+//
+// Protokol: proses induk menulis satu [`ChildRequest`] JSON ke stdin lalu menutupnya. Proses
+// anak menulis [`RESULT_MARKER`] diikuti satu [`ChildResponse`] JSON dan baris baru ke stdout.
+// Penanda dipakai karena log aplikasi bisa saja diarahkan ke stdout juga. Proses anak yang mati
+// tanpa hasil (kehabisan memori, dibunuh sinyal) menjadi [`PreviewError::Heavy`].
+// ---------------------------------------------------------------------------------------------
+
+/// Nama perintah console proses anak.
+pub const CHILD_COMMAND: &str = "preview:render";
+/// Penanda awal hasil di stdout proses anak.
+pub const RESULT_MARKER: &[u8] = b"\x1eDOCBOT-PREVIEW-RESULT\x1e";
+/// Batas stdin yang dibaca proses anak (source 200 KB, atau template Word dalam base64).
+pub const MAX_CHILD_STDIN_BYTES: u64 = 64 * 1024 * 1024;
+/// Batas stdout proses anak yang disimpan proses induk.
+pub const MAX_CHILD_STDOUT_BYTES: usize = 50 * 1024 * 1024;
+/// Batas stderr proses anak yang disimpan untuk log.
+const MAX_CHILD_STDERR_BYTES: usize = 16 * 1024;
+/// Batas memori virtual proses anak (Linux, RLIMIT_AS), dalam MB. Bisa diubah lewat
+/// `PREVIEW_MEMORY_LIMIT_MB`; `0` mematikan batas ini.
+pub const DEFAULT_CHILD_MEMORY_MB: u64 = 256;
+/// Batas waktu CPU proses anak (Linux, RLIMIT_CPU), dalam detik.
+pub const CHILD_CPU_SECONDS: u64 = 25;
+/// Paling lama menunggu proses anak benar-benar berhenti setelah dibunuh.
+const KILL_WAIT: Duration = Duration::from_secs(5);
+
+/// Permintaan render untuk proses anak.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChildRequest {
+    pub doc_slug: String,
+    pub doc_name: String,
+    pub doc_version: i32,
+    pub schema: DocSchema,
+    pub template_label: String,
+    pub template: ChildTemplate,
+    pub photos: usize,
+    /// Waktu dokumen contoh (UTC), dipilih proses induk.
+    pub generated_at: DateTime<Utc>,
 }
 
-async fn render_preview_within(
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ChildTemplate {
+    Typst { source: String },
+    Docx { bytes_base64: String },
+}
+
+/// Jawaban proses anak.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChildResponse {
+    Ok {
+        bytes_base64: String,
+        filename: String,
+    },
+    Error(String),
+}
+
+impl ChildRequest {
+    fn from_preview(request: PreviewRequest, generated_at: DateTime<Utc>) -> Self {
+        Self {
+            doc_slug: request.doc_type.slug,
+            doc_name: request.doc_type.name,
+            doc_version: request.doc_type.version,
+            schema: request.schema,
+            template_label: request.template_label,
+            template: match request.template {
+                PreviewTemplate::Typst(source) => ChildTemplate::Typst { source },
+                PreviewTemplate::Docx(bytes) => ChildTemplate::Docx {
+                    bytes_base64: BASE64.encode(bytes),
+                },
+            },
+            photos: request.photos,
+            generated_at,
+        }
+    }
+
+    fn output_format(&self) -> OutputFormat {
+        match self.template {
+            ChildTemplate::Typst { .. } => OutputFormat::Pdf,
+            ChildTemplate::Docx { .. } => OutputFormat::Docx,
+        }
+    }
+
+    fn doc_type(&self) -> DocTypeRow {
+        DocTypeRow {
+            id: 0,
+            slug: self.doc_slug.clone(),
+            name: self.doc_name.clone(),
+            description: None,
+            output_format: self.output_format().extension().to_string(),
+            input_mode: "free".into(),
+            schema_json: "{}".into(),
+            is_active: true,
+            family: None,
+            version: self.doc_version,
+        }
+    }
+}
+
+/// Render satu permintaan di proses ini: foto dan isian contoh, lalu Typst atau Word. Dipakai
+/// proses anak; tidak menyentuh database atau berkas.
+pub fn render_child_request(request: &ChildRequest) -> Result<(Vec<u8>, String), String> {
+    if !(1..=MAX_PREVIEW_PHOTOS).contains(&request.photos) {
+        return Err(format!(
+            "Jumlah foto contoh harus 1 sampai {MAX_PREVIEW_PHOTOS}."
+        ));
+    }
+    let format = request.output_format();
+    let ts = wib_timestamp(request.generated_at);
+    let photos = sample_photos(request.photos, &request.schema);
+    let ctx = sample_context(&request.doc_type(), &request.schema, photos, &ts);
+    let bytes = match &request.template {
+        ChildTemplate::Typst { source } => render_typst_pdf(source, &ctx),
+        ChildTemplate::Docx { bytes_base64 } => {
+            let bytes = BASE64
+                .decode(bytes_base64)
+                .map_err(|e| format!("Template Word rusak: {e}"))?;
+            render_docx(&bytes, &ctx)
+        }
+    }
+    .map_err(|e| e.to_string())?;
+    Ok((bytes, preview_filename(request, &ctx, &ts, format)))
+}
+
+/// Isi stdin proses anak menjadi jawabannya. Panic di renderer menjadi error, bukan crash.
+pub fn answer_child_input(input: &[u8]) -> ChildResponse {
+    let request: ChildRequest = match serde_json::from_slice(input) {
+        Ok(request) => request,
+        Err(e) => {
+            return ChildResponse::Error(format!("Permintaan preview tidak valid: {e}"));
+        }
+    };
+    let rendered = std::panic::catch_unwind(|| render_child_request(&request));
+    match rendered {
+        Ok(Ok((bytes, filename))) => ChildResponse::Ok {
+            bytes_base64: BASE64.encode(bytes),
+            filename,
+        },
+        Ok(Err(error)) => ChildResponse::Error(error),
+        Err(_) => {
+            ChildResponse::Error("Renderer berhenti tidak terduga saat membuat preview.".into())
+        }
+    }
+}
+
+/// Isi stdout proses anak untuk satu jawaban.
+pub fn encode_child_output(response: &ChildResponse) -> Vec<u8> {
+    let mut out = RESULT_MARKER.to_vec();
+    out.extend(serde_json::to_vec(response).expect("jawaban preview selalu bisa jadi JSON"));
+    out.push(b'\n');
+    out
+}
+
+/// Jawaban terakhir di stdout proses anak, melewati baris log sebelum penanda.
+pub fn parse_child_output(stdout: &[u8]) -> Option<ChildResponse> {
+    let start = stdout
+        .windows(RESULT_MARKER.len())
+        .rposition(|w| w == RESULT_MARKER)?
+        + RESULT_MARKER.len();
+    let rest = &stdout[start..];
+    let end = rest.iter().position(|b| *b == b'\n').unwrap_or(rest.len());
+    serde_json::from_slice(&rest[..end]).ok()
+}
+
+/// Isi perintah `preview:render`: baca permintaan dari stdin, tulis jawaban ke stdout.
+pub fn run_child_stdio() -> std::io::Result<()> {
+    use std::io::{Read, Write};
+    let mut input = Vec::new();
+    std::io::stdin()
+        .lock()
+        .take(MAX_CHILD_STDIN_BYTES + 1)
+        .read_to_end(&mut input)?;
+    let response = if input.len() as u64 > MAX_CHILD_STDIN_BYTES {
+        ChildResponse::Error("Data preview terlalu besar.".into())
+    } else {
+        answer_child_input(&input)
+    };
+    let mut stdout = std::io::stdout().lock();
+    stdout.write_all(&encode_child_output(&response))?;
+    stdout.flush()
+}
+
+/// Program dan folder kerja proses anak; default binary ini sendiri di folder kerja server.
+static CHILD_PROGRAM: RwLock<Option<(PathBuf, Option<PathBuf>)>> = RwLock::new(None);
+/// Batas waktu pengganti untuk test, dalam milidetik (`0` = [`PREVIEW_TIMEOUT`]).
+static TIMEOUT_OVERRIDE_MS: AtomicU64 = AtomicU64::new(0);
+/// Proses anak yang waktunya habis belum juga berhenti setelah dibunuh.
+static DRAINING: AtomicBool = AtomicBool::new(false);
+
+/// Jalankan proses anak dari `program` di folder `cwd`, bukan binary ini. Untuk test integrasi:
+/// binary test bukan binary aplikasi.
+#[doc(hidden)]
+pub fn set_child_program(program: impl Into<PathBuf>, cwd: Option<PathBuf>) {
+    *CHILD_PROGRAM.write().unwrap_or_else(|e| e.into_inner()) = Some((program.into(), cwd));
+}
+
+/// Ganti batas waktu preview (`None` = [`PREVIEW_TIMEOUT`]). Untuk test.
+#[doc(hidden)]
+pub fn set_timeout_for_tests(timeout: Option<Duration>) {
+    let ms = timeout.map_or(0, |t| t.as_millis().max(1) as u64);
+    TIMEOUT_OVERRIDE_MS.store(ms, Ordering::SeqCst);
+}
+
+/// Tandai proses anak lama "masih diselesaikan". Untuk test.
+#[doc(hidden)]
+pub fn set_draining_for_tests(on: bool) {
+    DRAINING.store(on, Ordering::SeqCst);
+}
+
+fn current_timeout() -> Duration {
+    match TIMEOUT_OVERRIDE_MS.load(Ordering::SeqCst) {
+        0 => PREVIEW_TIMEOUT,
+        ms => Duration::from_millis(ms),
+    }
+}
+
+fn child_program() -> std::io::Result<(PathBuf, Option<PathBuf>)> {
+    if let Some(set) = CHILD_PROGRAM
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        return Ok(set);
+    }
+    Ok((std::env::current_exe()?, None))
+}
+
+/// Batas memori proses anak dalam byte, dari `PREVIEW_MEMORY_LIMIT_MB` (default
+/// [`DEFAULT_CHILD_MEMORY_MB`]); `None` kalau dimatikan dengan `0`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn child_memory_limit() -> Option<u64> {
+    let mb = std::env::var("PREVIEW_MEMORY_LIMIT_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_CHILD_MEMORY_MB);
+    (mb > 0).then(|| mb * 1024 * 1024)
+}
+
+/// Batas memori dan CPU untuk proses anak, dipasang sesudah `fork` dan sebelum `exec`.
+#[cfg(target_os = "linux")]
+fn limit_child(command: &mut Command) {
+    let memory = child_memory_limit();
+    let set = |resource, soft: u64, hard: u64| {
+        let limit = libc::rlimit {
+            rlim_cur: soft as libc::rlim_t,
+            rlim_max: hard as libc::rlim_t,
+        };
+        // SAFETY: setrlimit hanya memanggil sistem dan aman dipanggil di antara fork dan exec.
+        if unsafe { libc::setrlimit(resource, &limit) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    };
+    // SAFETY: closure hanya memanggil setrlimit (async-signal-safe), tanpa alokasi atau kunci.
+    unsafe {
+        command.pre_exec(move || {
+            if let Some(bytes) = memory {
+                set(libc::RLIMIT_AS, bytes, bytes)?;
+            }
+            // SIGXCPU di batas lunak, SIGKILL satu detik sesudahnya.
+            set(libc::RLIMIT_CPU, CHILD_CPU_SECONDS, CHILD_CPU_SECONDS + 1)
+        });
+    }
+}
+
+/// Baca semua isi `reader`, simpan paling banyak `cap` byte. `true` kalau ada yang dibuang.
+async fn read_capped(mut reader: impl AsyncRead + Unpin, cap: usize) -> (Vec<u8>, bool) {
+    let mut kept = Vec::new();
+    let mut overflow = false;
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let room = cap.saturating_sub(kept.len());
+                kept.extend_from_slice(&chunk[..n.min(room)]);
+                overflow |= n > room;
+            }
+        }
+    }
+    (kept, overflow)
+}
+
+struct ChildRun {
+    stdout: Vec<u8>,
+    stdout_overflow: bool,
+    stderr: Vec<u8>,
+    status: std::io::Result<std::process::ExitStatus>,
+}
+
+/// Kirim permintaan, baca stdout dan stderr sampai habis, lalu tunggu proses selesai.
+async fn talk_to_child(child: &mut Child, input: Vec<u8>) -> ChildRun {
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let write = async move {
+        if let Some(mut stdin) = stdin {
+            // Proses anak yang mati lebih dulu menutup pipa; hasilnya tetap dinilai dari stdout.
+            let _ = stdin.write_all(&input).await;
+            let _ = stdin.shutdown().await;
+        }
+    };
+    let read_out = async move {
+        match stdout {
+            Some(out) => read_capped(out, MAX_CHILD_STDOUT_BYTES).await,
+            None => (Vec::new(), false),
+        }
+    };
+    let read_err = async move {
+        match stderr {
+            Some(err) => read_capped(err, MAX_CHILD_STDERR_BYTES).await.0,
+            None => Vec::new(),
+        }
+    };
+    let ((), (stdout, stdout_overflow), stderr) = tokio::join!(write, read_out, read_err);
+    let status = child.wait().await;
+    ChildRun {
+        stdout,
+        stdout_overflow,
+        stderr,
+        status,
+    }
+}
+
+/// Bunuh proses anak dan tunggu sampai berhenti. Kunci preview dan slot render baru lepas
+/// sesudahnya; kalau proses belum berhenti juga, keduanya dilepas di latar belakang dan
+/// permintaan berikutnya mendapat [`PreviewError::Draining`].
+async fn kill_child(mut child: Child, held: (SemaphorePermit<'static>, RenderSlot)) {
+    let _ = child.start_kill();
+    if tokio::time::timeout(KILL_WAIT, child.wait()).await.is_ok() {
+        drop(held);
+        return;
+    }
+    DRAINING.store(true, Ordering::SeqCst);
+    tracing::warn!("Proses preview belum berhenti setelah dibunuh; kunci preview ditahan");
+    tokio::spawn(async move {
+        let _ = child.wait().await;
+        drop(held);
+        DRAINING.store(false, Ordering::SeqCst);
+    });
+}
+
+/// Render satu preview di proses anak. Hanya satu preview berjalan sekaligus
+/// ([`PreviewError::Busy`]), dan hanya kalau ada slot render bersama yang kosong
+/// ([`PreviewError::RenderBusy`]). Yang lebih lama dari [`PREVIEW_TIMEOUT`] dibunuh dan menjadi
+/// [`PreviewError::Timeout`]; proses anak yang mati tanpa hasil menjadi [`PreviewError::Heavy`].
+/// Tidak menyentuh database.
+pub async fn render_preview(
     request: PreviewRequest,
-    timeout: Duration,
 ) -> Result<(Vec<u8>, String, OutputFormat), PreviewError> {
     if !(1..=MAX_PREVIEW_PHOTOS).contains(&request.photos) {
         return Err(PreviewError::Invalid(format!(
             "Jumlah foto contoh harus 1 sampai {MAX_PREVIEW_PHOTOS}."
         )));
     }
-    let permit = PREVIEW_LOCK.try_acquire().map_err(|_| PreviewError::Busy)?;
-    let format = request.template.output_format();
-    let ts = wib_timestamp(Utc::now());
-
-    let render = tokio::task::spawn_blocking(move || {
-        // Dilepas saat closure ini selesai, bukan saat browser berhenti menunggu: thread render
-        // tidak bisa dihentikan, dan dua render sekaligus bisa menghabiskan RAM.
-        let _permit = permit;
-        let photos = sample_photos(request.photos, &request.schema);
-        let ctx = sample_context(&request.doc_type, &request.schema, photos, &ts);
-        let bytes = match &request.template {
-            PreviewTemplate::Typst(source) => render_typst_pdf(source, &ctx),
-            PreviewTemplate::Docx(bytes) => render_docx(bytes, &ctx),
+    let gate = PREVIEW_LOCK.try_acquire().map_err(|_| {
+        if DRAINING.load(Ordering::SeqCst) {
+            PreviewError::Draining
+        } else {
+            PreviewError::Busy
         }
-        .map_err(|e| e.to_string())?;
-        Ok::<_, String>((bytes, preview_filename(&request, &ctx, &ts, format)))
-    });
+    })?;
+    let slot = render_limit::try_acquire().ok_or(PreviewError::RenderBusy)?;
+    let format = request.template.output_format();
+    let input = serde_json::to_vec(&ChildRequest::from_preview(request, Utc::now()))
+        .map_err(|e| PreviewError::Template(format!("Permintaan preview tidak valid: {e}")))?;
 
-    match tokio::time::timeout(timeout, render).await {
-        Err(_) => Err(PreviewError::Timeout),
-        Ok(Err(join)) => Err(PreviewError::Template(trim_error(&format!(
-            "Render preview berhenti tidak terduga: {join}"
-        )))),
-        Ok(Ok(Err(message))) => Err(PreviewError::Template(trim_error(&message))),
-        Ok(Ok(Ok((bytes, filename)))) => Ok((bytes, filename, format)),
+    let (program, cwd) = child_program()
+        .map_err(|e| PreviewError::Template(format!("Preview tidak bisa dijalankan: {e}")))?;
+    let mut command = Command::new(&program);
+    command
+        .arg(CHILD_COMMAND)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        // Proses anak kecil: satu thread runtime, satu thread Typst, sedikit arena malloc.
+        .env("TOKIO_WORKER_THREADS", "1")
+        .env("RAYON_NUM_THREADS", "1")
+        .env("MALLOC_ARENA_MAX", "2")
+        .env("DISCORD_ENABLE_GATEWAY", "false");
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
+    }
+    #[cfg(target_os = "linux")]
+    limit_child(&mut command);
+    let mut child = command.spawn().map_err(|e| {
+        PreviewError::Template(format!(
+            "Preview tidak bisa dijalankan ({}): {e}",
+            program.display()
+        ))
+    })?;
+
+    let run = match tokio::time::timeout(current_timeout(), talk_to_child(&mut child, input)).await
+    {
+        Ok(run) => run,
+        Err(_) => {
+            kill_child(child, (gate, slot)).await;
+            return Err(PreviewError::Timeout);
+        }
+    };
+    drop((gate, slot));
+
+    let response = if run.stdout_overflow {
+        None
+    } else {
+        parse_child_output(&run.stdout)
+    };
+    match response {
+        Some(ChildResponse::Ok {
+            bytes_base64,
+            filename,
+        }) => {
+            let bytes = BASE64
+                .decode(bytes_base64)
+                .map_err(|e| PreviewError::Template(format!("Hasil preview rusak: {e}")))?;
+            Ok((bytes, filename, format))
+        }
+        Some(ChildResponse::Error(error)) => Err(PreviewError::Template(trim_error(&error))),
+        None if run.stdout_overflow => Err(PreviewError::Template(format!(
+            "Hasil preview lebih dari {} MB.",
+            MAX_CHILD_STDOUT_BYTES / (1024 * 1024)
+        ))),
+        None => {
+            let stderr = String::from_utf8_lossy(&run.stderr);
+            tracing::warn!(
+                status = ?run.status,
+                stderr = %stderr.trim(),
+                "Proses preview berhenti tanpa hasil"
+            );
+            Err(PreviewError::Heavy)
+        }
     }
 }
 
@@ -524,58 +946,113 @@ mod tests {
         assert_eq!(trimmed.chars().count(), MAX_ERROR_CHARS + 1);
     }
 
-    fn request(source: &str, photos: usize) -> PreviewRequest {
-        PreviewRequest {
-            doc_type: doc_type(),
-            schema: DocSchema::default(),
-            template_label: "Standar".into(),
-            template: PreviewTemplate::Typst(source.into()),
-            photos,
+    fn child_request(source: &str, photos: usize) -> ChildRequest {
+        ChildRequest::from_preview(
+            PreviewRequest {
+                doc_type: doc_type(),
+                schema: DocSchema::default(),
+                template_label: "Standar".into(),
+                template: PreviewTemplate::Typst(source.into()),
+                photos,
+            },
+            Utc::now(),
+        )
+    }
+
+    /// Request → JSON stdin → answer → stdout with log lines around it → parsed answer.
+    fn through_protocol(request: &ChildRequest) -> ChildResponse {
+        let input = serde_json::to_vec(request).unwrap();
+        let mut stdout = b"2026-12-21T12:00:00Z INFO log line on stdout\n".to_vec();
+        stdout.extend(encode_child_output(&answer_child_input(&input)));
+        stdout.extend(b"INFO shutting down\n");
+        parse_child_output(&stdout).expect("answer after the marker")
+    }
+
+    fn error_of(response: ChildResponse) -> String {
+        match response {
+            ChildResponse::Error(error) => error,
+            ok => panic!("expected an error, got {ok:?}"),
         }
     }
 
-    /// The only lib test that takes the global lock, so it cannot race another test.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn lock_is_released_only_when_render_finishes() {
-        // Slow enough to outlive a 1 ms wait, cheap on memory.
-        let slow = "#let n = 0\n#for i in range(400000) { n += 1 }\n#n";
-        let started = std::time::Instant::now();
-        let result = render_preview_within(request(slow, 1), Duration::from_millis(1)).await;
-        assert_eq!(result, Err(PreviewError::Timeout));
-        // The render thread still holds the lock after the browser stopped waiting.
+    #[test]
+    fn child_renders_pdf_through_the_protocol() {
+        let response = through_protocol(&child_request("Halo", 6));
+        let ChildResponse::Ok {
+            bytes_base64,
+            filename,
+        } = response
+        else {
+            panic!("{response:?}");
+        };
+        assert!(BASE64.decode(bytes_base64).unwrap().starts_with(b"%PDF"));
         assert!(
-            try_hold_lock().is_none(),
-            "lock released before the render finished"
+            filename.starts_with("d2p-") && filename.ends_with(".pdf"),
+            "{filename}"
         );
-        let mut permit = None;
-        while permit.is_none() {
-            assert!(
-                started.elapsed() < Duration::from_secs(60),
-                "render never finished"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            permit = try_hold_lock();
-        }
-        drop(permit);
+    }
 
-        // A failed render gives the lock back too, with Typst's message.
-        let err = render_preview(request("#tidak_ada()", 1))
-            .await
-            .unwrap_err();
-        match &err {
-            PreviewError::Template(m) => assert!(m.contains("tidak_ada"), "{m}"),
-            other => panic!("{other:?}"),
-        }
-        assert!(try_hold_lock().is_some());
+    #[test]
+    fn child_renders_docx_from_base64() {
+        let mut request = child_request("", 2);
+        request.template = ChildTemplate::Docx {
+            bytes_base64: BASE64
+                .encode(crate::services::docx_gen::build_starter_docx().expect("starter docx")),
+        };
+        let ChildResponse::Ok {
+            bytes_base64,
+            filename,
+        } = through_protocol(&request)
+        else {
+            panic!("docx preview failed");
+        };
+        assert!(BASE64.decode(bytes_base64).unwrap().starts_with(b"PK"));
+        assert!(filename.ends_with(".docx"), "{filename}");
+    }
 
-        // Out-of-range photo counts never take the lock.
-        assert!(matches!(
-            render_preview(request("x", 0)).await,
-            Err(PreviewError::Invalid(_))
-        ));
-        let (pdf, name, format) = render_preview(request("Halo", 6)).await.unwrap();
-        assert!(pdf.starts_with(b"%PDF"));
-        assert!(name.starts_with("d2p-") && name.ends_with(".pdf"), "{name}");
-        assert_eq!(format, OutputFormat::Pdf);
+    #[test]
+    fn child_reports_template_errors() {
+        let error = error_of(through_protocol(&child_request("#tidak_ada()", 1)));
+        assert!(error.contains("tidak_ada"), "{error}");
+        // No file access: only the in-memory sample photos exist.
+        let error = error_of(through_protocol(&child_request("#read(\".env\")", 1)));
+        assert!(error.contains(".env"), "{error}");
+        let pages = "#for i in range(61) [#if i > 0 { pagebreak() } x]";
+        let error = error_of(through_protocol(&child_request(pages, 1)));
+        assert!(error.contains("61 halaman"), "{error}");
+        let error = error_of(through_protocol(&child_request("Halo", 7)));
+        assert!(error.contains("1 sampai 6"), "{error}");
+        let error = error_of(answer_child_input(b"{bukan json"));
+        assert!(error.contains("tidak valid"), "{error}");
+    }
+
+    #[test]
+    fn child_output_without_a_complete_answer_is_rejected() {
+        assert_eq!(parse_child_output(b""), None);
+        assert_eq!(parse_child_output(b"INFO only logs\n"), None);
+        let mut cut = encode_child_output(&ChildResponse::Error("x".into()));
+        cut.truncate(cut.len() - 4);
+        assert_eq!(parse_child_output(&cut), None);
+        // The last answer wins.
+        let mut two = encode_child_output(&ChildResponse::Error("a".into()));
+        two.extend(encode_child_output(&ChildResponse::Error("b".into())));
+        assert_eq!(error_of(parse_child_output(&two).unwrap()), "b");
+    }
+
+    #[tokio::test]
+    async fn read_capped_keeps_the_cap_and_drains_the_rest() {
+        let data = vec![7u8; 200 * 1024];
+        let (kept, overflow) = read_capped(data.as_slice(), 1000).await;
+        assert_eq!((kept.len(), overflow), (1000, true));
+        let (kept, overflow) = read_capped(&data[..1000], 1000).await;
+        assert_eq!((kept.len(), overflow), (1000, false));
+    }
+
+    #[test]
+    fn memory_limit_defaults_to_256_mb() {
+        // Not set in tests.
+        if std::env::var_os("PREVIEW_MEMORY_LIMIT_MB").is_none() {
+            assert_eq!(child_memory_limit(), Some(256 * 1024 * 1024));
+        }
     }
 }

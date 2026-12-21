@@ -28,10 +28,12 @@
 
     function setStatus(text) { statusEl.textContent = text; }
     function hideError() { errorBox.hidden = true; }
-    function showError(message) {
+    // Fokus ke isian bermasalah kalau ada (focusId), kalau tidak ke kotak error.
+    function showError(message, focusId) {
       errorBox.querySelector('p').textContent = message;
       errorBox.hidden = false;
-      errorBox.focus();
+      var target = focusId && document.getElementById(focusId);
+      (target || errorBox).focus();
     }
     function scrollToPanel() {
       panel.scrollIntoView({ block: 'start', behavior: reduceMotion ? 'auto' : 'smooth' });
@@ -52,6 +54,15 @@
       if (pdfUrl) { URL.revokeObjectURL(pdfUrl); pdfUrl = null; }
     }
     window.addEventListener('pagehide', revokePdf);
+
+    // Hasil lama dibuang supaya tidak dikira hasil permintaan yang gagal, dan blob-nya dilepas.
+    function clearResult() {
+      result.hidden = true;
+      frame.removeAttribute('src');
+      openLink.setAttribute('href', '#');
+      nameEl.textContent = '';
+      revokePdf();
+    }
 
     function errorText(r) {
       if (r.data && r.data.error) return r.data.error;
@@ -79,7 +90,7 @@
       if (typeof window.docbotCurrentSchemaJson === 'function') {
         var current = window.docbotCurrentSchemaJson();
         if (current.error) {
-          showError('Isian belum lengkap: ' + current.error + ' Perbaiki di panel Isian dan bagian foto, lalu coba lagi.');
+          showError('Isian belum lengkap: ' + current.error + ' Perbaiki di panel Isian dan bagian foto, lalu coba lagi.', current.focusId);
           return;
         }
         body.set('schema_text', current.json);
@@ -111,8 +122,7 @@
       }).then(function (r) {
         setBusy(false);
         if (!r.ok) {
-          // Hasil lama disembunyikan supaya tidak dikira hasil permintaan yang gagal ini.
-          result.hidden = true;
+          clearResult();
           setStatus('');
           showError(errorText(r));
           return;
@@ -139,6 +149,7 @@
         }
       }, function () {
         setBusy(false);
+        clearResult();
         setStatus('');
         showError('Server tidak bisa dihubungi. Periksa koneksi lalu coba lagi.');
       });

@@ -1115,12 +1115,14 @@ name = "discord-doc-bot"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "chrono",
  "ed25519-dalek",
  "futures-util",
  "hex",
  "image",
  "laravel-rust",
+ "libc",
  "quick-xml 0.42.0",
  "regex",
  "reqwest",
