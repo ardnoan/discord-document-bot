@@ -1,4 +1,4 @@
-use laravel::db::{self, col, values};
+use laravel::db::{self, Transaction, col, values};
 
 use crate::config::services::BotSettings;
 use crate::domain::schema::PortableDocConfig;
@@ -54,106 +54,149 @@ pub async fn ensure_seeded() -> laravel::Result<()> {
         }
     }
 
-    let doc_count = db::table("doc_types").count().await?;
-    if doc_count == 0 {
-        let cfg = PortableDocConfig::from_json_or_yaml(STARTER_D2P_SCHEMA_YAML)
-            .map_err(|e| laravel::Error::msg(format!("Starter D2P YAML invalid: {e}")))?;
-        let schema_json = cfg
-            .schema
-            .to_json_pretty()
-            .map_err(|e| laravel::Error::msg(format!("Starter D2P JSON error: {e}")))?;
-        let description = cfg.description.unwrap_or_default();
-        let now = laravel::now();
-
-        let doc_type_id: i64 = db::table("doc_types")
-            .insert_get_id(
-                values! {
-                    slug: cfg.slug,
-                    name: cfg.name,
-                    description: description.clone(),
-                    output_format: cfg.output_format.as_str(),
-                    input_mode: cfg.input_mode.as_str(),
-                    schema_json: schema_json.clone(),
-                    is_active: true,
-                    family: "d2p",
-                    version: 1,
-                    created_at: now.clone(),
-                    updated_at: now.clone(),
-                },
-                "id",
-            )
-            .await?;
-
-        db::table("doc_templates")
-            .insert(values! {
-                doc_type_id: doc_type_id,
-                version: 1,
-                filename: "d2p_starter.typ",
-                format: "typst",
-                content_bytes: STARTER_D2P_TYPST.as_bytes().to_vec(),
-                is_active: true,
-                label: D2P_V1_TYPST_LABEL,
-                created_at: now.clone(),
-                updated_at: now.clone(),
-            })
-            .await?;
-
-        let starter_docx = build_starter_docx()
-            .map_err(|e| laravel::Error::msg(format!("Gagal membuat starter DOCX: {e}")))?;
-        db::table("doc_templates")
-            .insert(values! {
-                doc_type_id: doc_type_id,
-                version: 1,
-                filename: "d2p_starter.docx",
-                format: "docx",
-                content_bytes: starter_docx,
-                is_active: true,
-                label: label_from_filename("d2p_starter.docx"),
-                created_at: now.clone(),
-                updated_at: now.clone(),
-            })
-            .await?;
-
-        let v2_id: i64 = db::table("doc_types")
-            .insert_get_id(
-                values! {
-                    slug: "d2p-v2",
-                    name: "D2P (Document to Production)",
-                    description: description,
-                    output_format: "pdf",
-                    input_mode: "free",
-                    schema_json: schema_json,
-                    is_active: true,
-                    family: "d2p",
-                    version: 2,
-                    created_at: now.clone(),
-                    updated_at: now.clone(),
-                },
-                "id",
-            )
-            .await?;
-        db::table("doc_templates")
-            .insert(values! {
-                doc_type_id: v2_id,
-                version: 1,
-                filename: "d2p_v2.typ",
-                format: "typst",
-                content_bytes: STARTER_D2P_V2_TYPST.as_bytes().to_vec(),
-                is_active: true,
-                label: D2P_V2_TYPST_LABEL,
-                created_at: now.clone(),
-                updated_at: now,
-            })
-            .await?;
-
-        tracing::info!(
-            doc_type_id,
-            v2_id,
-            "Seeded default D2P v1 + v2 document types and starter templates"
-        );
-    }
+    // Fresh install: v1 and v2 commit together, so a failed seed never leaves v1 without v2
+    // (the seeder only seeds an empty table and would not retry).
+    db::transaction(async |tx| seed_fresh_install(tx).await).await?;
 
     fill_missing_template_labels().await
+}
+
+/// Seed D2P v1 (both starter templates) and D2P v2 when `doc_types` is empty. Queries through
+/// [`db::table`] join `tx` while the transaction callback runs.
+async fn seed_fresh_install(tx: &mut Transaction<'_>) -> laravel::Result<()> {
+    let doc_count = db::table("doc_types").count().await?;
+    if doc_count > 0 {
+        return Ok(());
+    }
+    let cfg = PortableDocConfig::from_json_or_yaml(STARTER_D2P_SCHEMA_YAML)
+        .map_err(|e| laravel::Error::msg(format!("Starter D2P YAML invalid: {e}")))?;
+    let schema_json = cfg
+        .schema
+        .to_json_pretty()
+        .map_err(|e| laravel::Error::msg(format!("Starter D2P JSON error: {e}")))?;
+    let description = cfg.description.unwrap_or_default();
+    let now = laravel::now();
+
+    let doc_type_id: i64 = db::table("doc_types")
+        .insert_get_id(
+            values! {
+                slug: cfg.slug,
+                name: cfg.name,
+                description: description,
+                output_format: cfg.output_format.as_str(),
+                input_mode: cfg.input_mode.as_str(),
+                schema_json: schema_json,
+                is_active: true,
+                family: "d2p",
+                version: 1,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            },
+            "id",
+        )
+        .await?;
+
+    db::table("doc_templates")
+        .insert(values! {
+            doc_type_id: doc_type_id,
+            version: 1,
+            filename: "d2p_starter.typ",
+            format: "typst",
+            content_bytes: STARTER_D2P_TYPST.as_bytes().to_vec(),
+            is_active: true,
+            label: D2P_V1_TYPST_LABEL,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .await?;
+
+    let starter_docx = build_starter_docx()
+        .map_err(|e| laravel::Error::msg(format!("Gagal membuat starter DOCX: {e}")))?;
+    db::table("doc_templates")
+        .insert(values! {
+            doc_type_id: doc_type_id,
+            version: 1,
+            filename: "d2p_starter.docx",
+            format: "docx",
+            content_bytes: starter_docx,
+            is_active: true,
+            label: label_from_filename("d2p_starter.docx"),
+            created_at: now.clone(),
+            updated_at: now,
+        })
+        .await?;
+
+    // v1 now exists, so this creates v2 exactly as the migration does on an existing install.
+    create_d2p_v2_if_missing(tx).await?;
+
+    tracing::info!(
+        doc_type_id,
+        "Seeded default D2P v1 + v2 document types and starter templates"
+    );
+    Ok(())
+}
+
+/// Create D2P v2 (slug `d2p-v2`, family `d2p`, version 2, active, `pdf`/`free`, schema from the
+/// bundled `d2p_schema.yaml`, one Typst template "Nama + tanggal") and return whether it did.
+///
+/// Called once by migration `2026_12_21_000001` (inside its transaction) and by the fresh-install
+/// seed. Skipped on an empty `doc_types` table (a fresh install, where the seeder creates v1
+/// first) and when slug `d2p-v2` or (family `d2p`, version 2) already exists. Created even when
+/// v1 was deleted.
+pub async fn create_d2p_v2_if_missing(tx: &mut Transaction<'_>) -> laravel::Result<bool> {
+    let total = laravel::db::query!(tx, "SELECT COUNT(*) FROM doc_types")
+        .scalar::<i64>()
+        .await?
+        .unwrap_or(0);
+    if total == 0 {
+        return Ok(false);
+    }
+    let taken = laravel::db::query!(
+        tx,
+        "SELECT COUNT(*) FROM doc_types WHERE slug = 'd2p-v2' OR (family = 'd2p' AND version = 2)"
+    )
+    .scalar::<i64>()
+    .await?
+    .unwrap_or(0);
+    if taken > 0 {
+        return Ok(false);
+    }
+
+    let cfg = PortableDocConfig::from_json_or_yaml(STARTER_D2P_SCHEMA_YAML)
+        .map_err(|e| laravel::Error::msg(format!("D2P schema YAML invalid: {e}")))?;
+    let schema_json = cfg
+        .schema
+        .to_json_pretty()
+        .map_err(|e| laravel::Error::msg(format!("D2P schema JSON error: {e}")))?;
+    let description = cfg.description.unwrap_or_default();
+    let active = true;
+    let created_at = laravel::now();
+    let updated_at = created_at.clone();
+
+    let doc_type_id = laravel::db::query!(
+        tx,
+        "INSERT INTO doc_types (slug, name, description, output_format, input_mode, schema_json, \
+         is_active, family, version, created_at, updated_at) \
+         VALUES ('d2p-v2', 'D2P (Document to Production)', {description}, 'pdf', 'free', \
+         {schema_json}, {active}, 'd2p', 2, {created_at}, {updated_at}) RETURNING id"
+    )
+    .insert_returning_id()
+    .await?
+    .ok_or_else(|| laravel::Error::msg("Insert D2P v2 tidak mengembalikan id"))?;
+
+    let content = STARTER_D2P_V2_TYPST.as_bytes().to_vec();
+    laravel::db::query!(
+        tx,
+        "INSERT INTO doc_templates (doc_type_id, version, filename, format, content_bytes, \
+         is_active, label, created_at, updated_at) \
+         VALUES ({doc_type_id}, 1, 'd2p_v2.typ', 'typst', {content}, {active}, 'Nama + tanggal', \
+         {created_at}, {updated_at})"
+    )
+    .insert()
+    .await?;
+
+    tracing::info!(doc_type_id, "Created D2P v2 with its starter template");
+    Ok(true)
 }
 
 /// Give every template whose `label` is NULL a label: the latest active Typst template of

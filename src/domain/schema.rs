@@ -193,12 +193,16 @@ fn default_input_mode() -> InputMode {
 }
 
 impl DocSchema {
+    /// Load a stored schema (`doc_types.schema_json`). Only structural rules apply, so a schema
+    /// saved before a save-only rule existed still loads and generates.
     pub fn from_json(s: &str) -> Result<Self, SchemaError> {
         let schema: Self = serde_json::from_str(s)?;
         schema.validate()?;
         Ok(schema)
     }
 
+    /// Parse schema text an admin is about to save (JSON or YAML), with the save-only rules of
+    /// [`Self::validate_for_save`].
     pub fn from_json_or_yaml(s: &str) -> Result<Self, SchemaError> {
         let trimmed = s.trim();
         let schema: Self = if trimmed.starts_with('{') {
@@ -206,7 +210,7 @@ impl DocSchema {
         } else {
             yaml_serde::from_str(trimmed)?
         };
-        schema.validate()?;
+        schema.validate_for_save()?;
         Ok(schema)
     }
 
@@ -218,17 +222,29 @@ impl DocSchema {
         Ok(yaml_serde::to_string(self)?)
     }
 
+    /// Rules for saving a schema: [`Self::validate`] plus no field key may be one of
+    /// [`RESERVED_FIELD_KEYS`].
+    pub fn validate_for_save(&self) -> Result<(), SchemaError> {
+        self.validate()?;
+        if let Some(f) = self
+            .fields
+            .iter()
+            .find(|f| RESERVED_FIELD_KEYS.contains(&f.key.as_str()))
+        {
+            return Err(SchemaError::Invalid(format!(
+                "Kunci isian \"{0}\" dipakai untuk placeholder bawaan nama file. \
+                 Pakai nama lain, misalnya \"{0}_kerja\".",
+                f.key
+            )));
+        }
+        Ok(())
+    }
+
+    /// Structural rules, checked both when saving and when loading a stored schema.
     pub fn validate(&self) -> Result<(), SchemaError> {
         let mut field_keys = HashSet::new();
         for f in &self.fields {
             validate_key(&f.key, "field")?;
-            if RESERVED_FIELD_KEYS.contains(&f.key.as_str()) {
-                return Err(SchemaError::Invalid(format!(
-                    "Kunci isian \"{0}\" dipakai untuk placeholder bawaan nama file. \
-                     Pakai nama lain, misalnya \"{0}_kerja\".",
-                    f.key
-                )));
-            }
             if f.label.trim().is_empty() {
                 return Err(SchemaError::Invalid(format!(
                     "Label untuk field '{}' tidak boleh kosong",
@@ -353,6 +369,8 @@ impl DocSchema {
 }
 
 impl PortableDocConfig {
+    /// Parse a full portable config to save (seeder, admin, `/admin_upload_schema`), with the
+    /// save-only schema rules.
     pub fn from_json_or_yaml(s: &str) -> Result<Self, SchemaError> {
         let trimmed = s.trim();
         let cfg: Self = if trimmed.starts_with('{') {
@@ -364,7 +382,7 @@ impl PortableDocConfig {
         if cfg.name.trim().is_empty() {
             return Err(SchemaError::Invalid("name tidak boleh kosong".into()));
         }
-        cfg.schema.validate()?;
+        cfg.schema.validate_for_save()?;
         Ok(cfg)
     }
 }
@@ -467,7 +485,7 @@ photo_sections:
             "date_only",
         ] {
             let json = format!(r#"{{"fields": [{{"key": "{key}", "label": "X"}}]}}"#);
-            let err = DocSchema::from_json(&json).unwrap_err().to_string();
+            let err = DocSchema::from_json_or_yaml(&json).unwrap_err().to_string();
             assert!(
                 err.contains(&format!(
                     "Kunci isian \"{key}\" dipakai untuk placeholder bawaan"
@@ -476,7 +494,26 @@ photo_sections:
             );
         }
         let ok = r#"{"fields": [{"key": "tanggal_kerja", "label": "Tanggal Kerja"}]}"#;
-        assert!(DocSchema::from_json(ok).is_ok());
+        assert!(DocSchema::from_json_or_yaml(ok).is_ok());
+    }
+
+    #[test]
+    fn reserved_key_only_blocks_saving() {
+        // A schema stored before the rule existed still loads for generation.
+        let stored = r#"{"fields": [{"key": "tanggal", "label": "Tanggal"}]}"#;
+        let schema = DocSchema::from_json(stored).expect("stored schema loads");
+        assert!(schema.validate().is_ok());
+        assert!(schema.validate_for_save().is_err());
+
+        // Every input path that saves a schema rejects it.
+        assert!(DocSchema::from_json_or_yaml(stored).is_err());
+        assert!(DocSchema::from_json_or_yaml("fields:\n  - key: tanggal\n    label: T\n").is_err());
+        let portable = "slug: x\nname: X\nfields:\n  - key: tanggal\n    label: T\n";
+        assert!(PortableDocConfig::from_json_or_yaml(portable).is_err());
+
+        // Structural rules still apply when loading.
+        let dup = r#"{"fields": [{"key": "a", "label": "A"}, {"key": "a", "label": "B"}]}"#;
+        assert!(DocSchema::from_json(dup).is_err());
     }
 
     #[test]

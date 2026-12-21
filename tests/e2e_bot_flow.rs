@@ -619,3 +619,353 @@ async fn upload_replaces_only_same_label(_app: Application) -> laravel::Result<(
     );
     Ok(())
 }
+/// Empty the document tables the boot seeder filled, as on a database before any seed.
+async fn clear_doc_types() -> laravel::Result<()> {
+    db::table("doc_templates")
+        .filter(col("id").gt(0))
+        .delete()
+        .await?;
+    db::table("doc_types")
+        .filter(col("id").gt(0))
+        .delete()
+        .await?;
+    Ok(())
+}
+
+/// Old install before the versions migration ran: only D2P v1 and its template, no v2.
+async fn insert_existing_v1_install() -> laravel::Result<i64> {
+    clear_doc_types().await?;
+    let now = laravel::now();
+    let v1_id: i64 = db::table("doc_types")
+        .insert_get_id(
+            values! {
+                slug: "d2p",
+                name: "D2P (Document to Production)",
+                description: "lama",
+                output_format: "pdf",
+                input_mode: "free",
+                schema_json: "{}",
+                is_active: true,
+                family: "d2p",
+                version: 1,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            },
+            "id",
+        )
+        .await?;
+    db::table("doc_templates")
+        .insert(values! {
+            doc_type_id: v1_id,
+            version: 1,
+            filename: "d2p_starter.typ",
+            format: "typst",
+            content_bytes: seeder::STARTER_D2P_TYPST.as_bytes().to_vec(),
+            is_active: true,
+            label: Option::<String>::None,
+            created_at: now.clone(),
+            updated_at: now,
+        })
+        .await?;
+    Ok(v1_id)
+}
+
+#[laravel::test]
+async fn migration_creates_v2_on_existing_install(_app: Application) -> laravel::Result<()> {
+    // Empty database = fresh install: the migration step leaves it to the seeder.
+    clear_doc_types().await?;
+    let created = db::transaction(async |tx| seeder::create_d2p_v2_if_missing(tx).await).await?;
+    assert!(!created);
+    assert_eq!(db::table("doc_types").count().await?, 0);
+
+    insert_existing_v1_install().await?;
+    let created = db::transaction(async |tx| seeder::create_d2p_v2_if_missing(tx).await).await?;
+    assert!(created);
+
+    #[derive(db::FromRow)]
+    struct V2Row {
+        id: i64,
+        name: String,
+        family: Option<String>,
+        version: i32,
+        is_active: bool,
+        output_format: String,
+        input_mode: String,
+    }
+    let v2: V2Row = db::table("doc_types")
+        .select([
+            "id",
+            "name",
+            "family",
+            "version",
+            "is_active",
+            "output_format",
+            "input_mode",
+        ])
+        .filter(col("slug").eq("d2p-v2"))
+        .first()
+        .await?
+        .expect("d2p-v2 created");
+    assert_eq!(v2.name, "D2P (Document to Production)");
+    assert_eq!(v2.family.as_deref(), Some("d2p"));
+    assert_eq!(v2.version, 2);
+    assert!(v2.is_active);
+    assert_eq!(
+        (v2.output_format.as_str(), v2.input_mode.as_str()),
+        ("pdf", "free")
+    );
+
+    #[derive(db::FromRow)]
+    struct TplRow {
+        version: i32,
+        filename: String,
+        format: String,
+        content_bytes: Vec<u8>,
+        is_active: bool,
+        label: Option<String>,
+    }
+    let tpls: Vec<TplRow> = db::table("doc_templates")
+        .select([
+            "version",
+            "filename",
+            "format",
+            "content_bytes",
+            "is_active",
+            "label",
+        ])
+        .filter(col("doc_type_id").eq(v2.id))
+        .get()
+        .await?;
+    assert_eq!(tpls.len(), 1);
+    let tpl = &tpls[0];
+    assert_eq!(tpl.label.as_deref(), Some("Nama + tanggal"));
+    assert_eq!(
+        (tpl.version, tpl.filename.as_str(), tpl.format.as_str()),
+        (1, "d2p_v2.typ", "typst")
+    );
+    assert!(tpl.is_active);
+    assert_eq!(
+        tpl.content_bytes,
+        include_bytes!("../resources/templates/d2p_v2.typ").to_vec()
+    );
+
+    let types_before = db::table("doc_types").count().await?;
+    let templates_before = db::table("doc_templates").count().await?;
+    let created = db::transaction(async |tx| seeder::create_d2p_v2_if_missing(tx).await).await?;
+    assert!(!created);
+    assert_eq!(db::table("doc_types").count().await?, types_before);
+    assert_eq!(db::table("doc_templates").count().await?, templates_before);
+    Ok(())
+}
+
+#[laravel::test]
+async fn migration_skips_v2_when_family_version_taken(_app: Application) -> laravel::Result<()> {
+    insert_existing_v1_install().await?;
+    // An admin already made (family d2p, version 2) under another slug.
+    let now = laravel::now();
+    db::table("doc_types")
+        .insert(values! {
+            slug: "d2p-kedua",
+            name: "D2P kedua",
+            description: "",
+            output_format: "pdf",
+            input_mode: "free",
+            schema_json: "{}",
+            is_active: true,
+            family: "d2p",
+            version: 2,
+            created_at: now.clone(),
+            updated_at: now,
+        })
+        .await?;
+    let created = db::transaction(async |tx| seeder::create_d2p_v2_if_missing(tx).await).await?;
+    assert!(!created);
+    assert!(
+        !db::table("doc_types")
+            .filter(col("slug").eq("d2p-v2"))
+            .exists()
+            .await?
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn seeder_fills_null_labels_like_production(_app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let v1_id = doc_type_id_by_slug("d2p").await?;
+
+    db::table("doc_templates")
+        .filter(col("doc_type_id").eq(v1_id))
+        .update(values! { label: Option::<String>::None })
+        .await?;
+    let now = laravel::now();
+    let old_id: i64 = db::table("doc_templates")
+        .insert_get_id(
+            values! {
+                doc_type_id: v1_id,
+                version: 0,
+                filename: "foto_lama.typ",
+                format: "typst",
+                content_bytes: b"#import sys: inputs\n".to_vec(),
+                is_active: false,
+                label: Option::<String>::None,
+                created_at: now.clone(),
+                updated_at: now,
+            },
+            "id",
+        )
+        .await?;
+
+    seeder::ensure_seeded().await?;
+
+    assert_eq!(
+        active_labels(v1_id, "typst").await?,
+        vec!["Foto saja (3 per halaman)"]
+    );
+    assert_eq!(active_labels(v1_id, "docx").await?, vec!["d2p_starter"]);
+    let old_label: Option<Option<String>> = db::table("doc_templates")
+        .filter(col("id").eq(old_id))
+        .value("label")
+        .await?;
+    assert_eq!(old_label.flatten().as_deref(), Some("foto_lama"));
+    Ok(())
+}
+
+#[laravel::test]
+async fn discord_upload_reuses_latest_active_label(_app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let v1_id = doc_type_id_by_slug("d2p").await?;
+    let src = b"#import sys: inputs\n".to_vec();
+
+    // One active Typst template: its label is reused.
+    assert_eq!(
+        bot_handler::discord_upload_label(v1_id, "typst", "baru.typ").await?,
+        "Foto saja (3 per halaman)"
+    );
+    // Several active ones: the newest wins; inactive and other formats don't count.
+    bot_handler::save_new_template(v1_id, "lain.typ", "typst", "Lain", src.clone()).await?;
+    assert_eq!(
+        bot_handler::discord_upload_label(v1_id, "typst", "baru.typ").await?,
+        "Lain"
+    );
+    assert_eq!(
+        bot_handler::discord_upload_label(v1_id, "docx", "baru.docx").await?,
+        "d2p_starter"
+    );
+    db::table("doc_templates")
+        .filter(col("doc_type_id").eq(v1_id) & col("format").eq("docx"))
+        .update(values! { is_active: false })
+        .await?;
+    // No active template of this format: the filename stem.
+    assert_eq!(
+        bot_handler::discord_upload_label(v1_id, "docx", "laporan.v3.docx").await?,
+        "laporan.v3"
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn admin_save_rejects_reserved_field_key(app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let v1_id = doc_type_id_by_slug("d2p").await?;
+    let before: Option<String> = db::table("doc_types")
+        .filter(col("id").eq(v1_id))
+        .value("schema_json")
+        .await?;
+    let sess = json!({ "admin_authed": true });
+    let reserved = "fields:\n  - key: tanggal\n    label: Tanggal\n";
+
+    app.post(&format!("/admin/doc-types/{v1_id}"))
+        .with_session(sess.clone())
+        .form(&[
+            ("name", "D2P"),
+            ("description", ""),
+            ("output_format", "pdf"),
+            ("input_mode", "free"),
+            ("schema_text", reserved),
+        ])
+        .await
+        .assert_redirect_to(&format!("/admin/doc-types/{v1_id}"));
+    let after: Option<String> = db::table("doc_types")
+        .filter(col("id").eq(v1_id))
+        .value("schema_json")
+        .await?;
+    assert_eq!(after, before);
+
+    app.post("/admin/doc-types")
+        .with_session(sess)
+        .form(&[
+            ("slug", "kunci-bawaan"),
+            ("name", "Kunci bawaan"),
+            ("description", ""),
+            ("output_format", "pdf"),
+            ("input_mode", "free"),
+            ("schema_text", reserved),
+        ])
+        .await
+        .assert_redirect_to("/admin/doc-types");
+    assert!(
+        !db::table("doc_types")
+            .filter(col("slug").eq("kunci-bawaan"))
+            .exists()
+            .await?
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn stored_schema_with_reserved_key_still_generates(_app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let v1_id = doc_type_id_by_slug("d2p").await?;
+    // Stored before the reserved-key rule existed.
+    let stored = r#"{"fields":[{"key":"tanggal","label":"Tanggal"}]}"#;
+    db::table("doc_types")
+        .filter(col("id").eq(v1_id))
+        .update(values! { schema_json: stored })
+        .await?;
+
+    let doc_type: app::services::doc_service::DocTypeRow = db::table("doc_types")
+        .filter(col("id").eq(v1_id))
+        .first()
+        .await?
+        .expect("v1");
+    let schema = app::domain::schema::DocSchema::from_json(&doc_type.schema_json)
+        .expect("stored schema with a reserved key still loads");
+    let now = laravel::now();
+    let session_id: i64 = db::table("doc_sessions")
+        .insert_get_id(
+            values! {
+                discord_user_id: "809545341077946398",
+                doc_type_id: v1_id,
+                status: "collecting_photos",
+                current_step_key: Option::<String>::None,
+                fields_data: r#"{"tanggal":"kemarin"}"#,
+                created_at: now.clone(),
+                updated_at: now,
+            },
+            "id",
+        )
+        .await?;
+    let session: app::services::doc_service::DocSessionRow = db::table("doc_sessions")
+        .filter(col("id").eq(session_id))
+        .first()
+        .await?
+        .expect("session");
+    let dc = app::services::discord::DiscordClient::new("t".into(), "1".into());
+    let creator = test_creator();
+    let doc = app::services::doc_service::generate_document_for_session(
+        &dc, &session, &doc_type, &schema, &creator,
+    )
+    .await?;
+    assert!(doc.bytes.starts_with(b"%PDF"));
+    Ok(())
+}
+
+fn test_creator() -> app::services::typst_gen::CreatorInfo {
+    app::services::typst_gen::CreatorInfo {
+        discord_id: "809545341077946398".into(),
+        display_name: "Ardi Noan".into(),
+        username: "ardnoan".into(),
+        role: "admin".into(),
+    }
+}

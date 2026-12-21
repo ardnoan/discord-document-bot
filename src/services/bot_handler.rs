@@ -1497,21 +1497,7 @@ async fn exec_admin_upload_template(
         return Ok(format!("Tipe dokumen `{slug}` tidak ditemukan."));
     };
 
-    // No label option on the slash command: replace the latest active template of this format
-    // and keep its label, or derive one from the filename when there is none yet.
-    let latest_label: Option<Option<String>> = db::table("doc_templates")
-        .filter(
-            col("doc_type_id").eq(doc_type.id)
-                & col("format").eq(tpl_format)
-                & col("is_active").eq(true),
-        )
-        .order_by(col("version").desc())
-        .order_by(col("id").desc())
-        .value("label")
-        .await?;
-    let label = latest_label
-        .flatten()
-        .unwrap_or_else(|| label_from_filename(&attachment.filename));
+    let label = discord_upload_label(doc_type.id, tpl_format, &attachment.filename).await?;
 
     let bytes = dc
         .download_attachment(&attachment.url, None, None, None)
@@ -1589,6 +1575,29 @@ async fn exec_admin_upload_schema(
         "Tipe dokumen `{}` ({}) berhasil {action}! Pastikan template aktif sudah diunggah via `/admin_upload_template slug:{}`.",
         cfg.slug, cfg.name, cfg.slug
     ))
+}
+
+/// Label for a template uploaded with `/admin_upload_template`, which has no label option: the
+/// label of the latest active template of this format (so the upload replaces it), or the
+/// filename without extension when there is none yet.
+pub async fn discord_upload_label(
+    doc_type_id: i64,
+    tpl_format: &str,
+    filename: &str,
+) -> Result<String> {
+    let latest_label: Option<Option<String>> = db::table("doc_templates")
+        .filter(
+            col("doc_type_id").eq(doc_type_id)
+                & col("format").eq(tpl_format)
+                & col("is_active").eq(true),
+        )
+        .order_by(col("version").desc())
+        .order_by(col("id").desc())
+        .value("label")
+        .await?;
+    Ok(latest_label
+        .flatten()
+        .unwrap_or_else(|| label_from_filename(filename)))
 }
 
 /// Template label derived from a filename: the name without its last extension.
