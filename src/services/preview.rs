@@ -3,7 +3,7 @@
 //! bisa dibunuh dan, di Linux, dibatasi memori dan waktu CPU-nya.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -403,8 +403,12 @@ fn trim_error(message: &str) -> String {
 //
 // Preview dirender di proses terpisah (binary yang sama, perintah tersembunyi `preview:render`)
 // supaya template yang terlalu berat bisa dihentikan: proses anak dibunuh saat waktu habis, dan
-// di Linux dibatasi memori (RLIMIT_AS) serta waktu CPU (RLIMIT_CPU). Thread render di dalam
+// di Linux dibatasi memori (RLIMIT_DATA) serta waktu CPU (RLIMIT_CPU). Thread render di dalam
 // proses server tidak bisa dihentikan.
+//
+// Proses anak merender template yang ditulis orang, jadi ia tidak menerima rahasia server: hanya
+// variabel di [`CHILD_ENV_ALLOWED`] yang diteruskan, dan folder kerjanya folder kosong yang baru
+// supaya laravel-rust tidak membaca `.env` server.
 //
 // Protokol: proses induk menulis satu [`ChildRequest`] JSON ke stdin lalu menutupnya. Proses
 // anak menulis [`RESULT_MARKER`] diikuti satu [`ChildResponse`] JSON dan baris baru ke stdout.
@@ -418,13 +422,39 @@ pub const CHILD_COMMAND: &str = "preview:render";
 pub const RESULT_MARKER: &[u8] = b"\x1eDOCBOT-PREVIEW-RESULT\x1e";
 /// Batas stdin yang dibaca proses anak (source 200 KB, atau template Word dalam base64).
 pub const MAX_CHILD_STDIN_BYTES: u64 = 64 * 1024 * 1024;
-/// Batas stdout proses anak yang disimpan proses induk.
-pub const MAX_CHILD_STDOUT_BYTES: usize = 50 * 1024 * 1024;
+/// Batas stdout proses anak yang disimpan proses induk. Isinya base64, jadi dokumennya paling
+/// besar tiga perempatnya ([`MAX_PREVIEW_DOC_MB`]).
+pub const MAX_CHILD_STDOUT_BYTES: usize = 16 * 1024 * 1024;
+/// Dokumen preview terbesar yang muat di [`MAX_CHILD_STDOUT_BYTES`], dalam MB.
+const MAX_PREVIEW_DOC_MB: usize = MAX_CHILD_STDOUT_BYTES / 4 * 3 / (1024 * 1024);
 /// Batas stderr proses anak yang disimpan untuk log.
 const MAX_CHILD_STDERR_BYTES: usize = 16 * 1024;
-/// Batas memori virtual proses anak (Linux, RLIMIT_AS), dalam MB. Bisa diubah lewat
-/// `PREVIEW_MEMORY_LIMIT_MB`; `0` mematikan batas ini.
+/// Batas memori data proses anak (Linux, RLIMIT_DATA: heap dan memori anonim yang bisa
+/// ditulis), dalam MB. Preview 6 foto dari template bawaan butuh sekitar 24 MB. Bisa diubah lewat
+/// `PREVIEW_MEMORY_LIMIT_MB`; `0` mematikan batas memori.
 pub const DEFAULT_CHILD_MEMORY_MB: u64 = 256;
+/// Batas ruang alamat (Linux, RLIMIT_AS) paling kecil. RLIMIT_AS ikut menghitung memori yang
+/// baru dipesan (arena glibc, stack) dan binary dengan font di dalamnya, jadi hanya dipakai
+/// sebagai pengaman longgar di belakang RLIMIT_DATA.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const MIN_CHILD_ADDRESS_SPACE: u64 = 1024 * 1024 * 1024;
+/// Kalau diisi `1`, proses anak menulis pemakaian memorinya ke stderr sesudah render (Linux),
+/// dan server mencatatnya di log. Untuk menentukan `PREVIEW_MEMORY_LIMIT_MB`.
+pub const DEBUG_MEM_ENV: &str = "PREVIEW_DEBUG_MEM";
+/// Variabel lingkungan server yang diteruskan ke proses anak; yang lain (token bot, URL
+/// database, password admin, APP_KEY) tidak.
+const CHILD_ENV_ALLOWED: &[&str] = &[
+    "PATH",
+    // Linux: pustaka di lokasi khusus, kalau server sendiri membutuhkannya.
+    "LD_LIBRARY_PATH",
+    // Windows: dibutuhkan pustaka sistem saat proses dimulai.
+    "SystemRoot",
+    "SystemDrive",
+    "windir",
+    "TEMP",
+    "TMP",
+    DEBUG_MEM_ENV,
+];
 /// Batas waktu CPU proses anak (Linux, RLIMIT_CPU), dalam detik.
 pub const CHILD_CPU_SECONDS: u64 = 25;
 /// Paling lama menunggu proses anak benar-benar berhenti setelah dibunuh.
@@ -582,15 +612,36 @@ pub fn run_child_stdio() -> std::io::Result<()> {
     } else {
         answer_child_input(&input)
     };
+    #[cfg(target_os = "linux")]
+    if std::env::var(DEBUG_MEM_ENV).is_ok_and(|v| v == "1") {
+        report_memory_usage();
+    }
     let mut stdout = std::io::stdout().lock();
     stdout.write_all(&encode_child_output(&response))?;
     stdout.flush()
 }
 
-/// Program dan folder kerja proses anak; default binary ini sendiri di folder kerja server.
+/// Tulis puncak ruang alamat (VmPeak), puncak RAM (VmHWM), dan memori data (VmData, yang dibatasi
+/// RLIMIT_DATA) proses ini ke stderr.
+#[cfg(target_os = "linux")]
+fn report_memory_usage() {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    for line in status.lines() {
+        if ["VmPeak:", "VmHWM:", "VmData:"]
+            .iter()
+            .any(|key| line.starts_with(key))
+        {
+            eprintln!("preview {line}");
+        }
+    }
+}
+
+/// Program dan folder kerja proses anak; default binary ini sendiri di folder kosong baru.
 static CHILD_PROGRAM: RwLock<Option<(PathBuf, Option<PathBuf>)>> = RwLock::new(None);
 /// Batas waktu pengganti untuk test, dalam milidetik (`0` = [`PREVIEW_TIMEOUT`]).
 static TIMEOUT_OVERRIDE_MS: AtomicU64 = AtomicU64::new(0);
+/// Batas memori pengganti untuk test, dalam MB (`u64::MAX` = tidak diganti).
+static MEMORY_OVERRIDE_MB: AtomicU64 = AtomicU64::new(u64::MAX);
 /// Proses anak yang waktunya habis belum juga berhenti setelah dibunuh.
 static DRAINING: AtomicBool = AtomicBool::new(false);
 
@@ -606,6 +657,12 @@ pub fn set_child_program(program: impl Into<PathBuf>, cwd: Option<PathBuf>) {
 pub fn set_timeout_for_tests(timeout: Option<Duration>) {
     let ms = timeout.map_or(0, |t| t.as_millis().max(1) as u64);
     TIMEOUT_OVERRIDE_MS.store(ms, Ordering::SeqCst);
+}
+
+/// Ganti batas memori proses anak dalam MB (`None` = ikut `PREVIEW_MEMORY_LIMIT_MB`). Untuk test.
+#[doc(hidden)]
+pub fn set_memory_limit_for_tests(mb: Option<u64>) {
+    MEMORY_OVERRIDE_MB.store(mb.unwrap_or(u64::MAX), Ordering::SeqCst);
 }
 
 /// Tandai proses anak lama "masih diselesaikan". Untuk test.
@@ -632,43 +689,120 @@ fn child_program() -> std::io::Result<(PathBuf, Option<PathBuf>)> {
     Ok((std::env::current_exe()?, None))
 }
 
-/// Batas memori proses anak dalam byte, dari `PREVIEW_MEMORY_LIMIT_MB` (default
-/// [`DEFAULT_CHILD_MEMORY_MB`]); `None` kalau dimatikan dengan `0`.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn child_memory_limit() -> Option<u64> {
-    let mb = std::env::var("PREVIEW_MEMORY_LIMIT_MB")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(DEFAULT_CHILD_MEMORY_MB);
-    (mb > 0).then(|| mb * 1024 * 1024)
+/// Folder kerja kosong untuk satu proses anak; dihapus saat di-drop.
+struct ChildDir(PathBuf);
+
+impl ChildDir {
+    fn create() -> std::io::Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "docbot-preview-{}-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_micros(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        // Gagal kalau foldernya sudah ada, jadi isinya pasti kosong.
+        std::fs::create_dir(&dir)?;
+        Ok(Self(dir))
+    }
 }
 
-/// Batas memori dan CPU untuk proses anak, dipasang sesudah `fork` dan sebelum `exec`.
+impl Drop for ChildDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Batas memori proses anak dalam byte untuk nilai `PREVIEW_MEMORY_LIMIT_MB` (default
+/// [`DEFAULT_CHILD_MEMORY_MB`]): (RLIMIT_DATA, RLIMIT_AS). `None` kalau dimatikan dengan `0`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn memory_limits(setting: Option<&str>) -> Option<(u64, u64)> {
+    let mb = setting
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_CHILD_MEMORY_MB);
+    if mb == 0 {
+        return None;
+    }
+    let data = mb.saturating_mul(1024 * 1024);
+    Some((data, data.saturating_mul(4).max(MIN_CHILD_ADDRESS_SPACE)))
+}
+
+/// Batas memori yang berlaku sekarang: pengganti dari test, atau `PREVIEW_MEMORY_LIMIT_MB`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn child_memory_limits() -> Option<(u64, u64)> {
+    let setting = match MEMORY_OVERRIDE_MB.load(Ordering::SeqCst) {
+        u64::MAX => std::env::var("PREVIEW_MEMORY_LIMIT_MB").ok(),
+        mb => Some(mb.to_string()),
+    };
+    memory_limits(setting.as_deref())
+}
+
+/// Batas memori dan CPU untuk proses anak, dipasang sesudah `fork` dan sebelum `exec`. Semua
+/// nilai dihitung di proses induk; batas keras yang diwarisi (misalnya dari container) tidak bisa
+/// dinaikkan, jadi nilai yang lebih besar diturunkan ke batas itu.
 #[cfg(target_os = "linux")]
 fn limit_child(command: &mut Command) {
-    let memory = child_memory_limit();
-    let set = |resource, soft: u64, hard: u64| {
-        let limit = libc::rlimit {
-            rlim_cur: soft as libc::rlim_t,
-            rlim_max: hard as libc::rlim_t,
+    let limit = |resource, soft: u64, hard: u64| {
+        let mut inherited = libc::rlimit {
+            rlim_cur: libc::RLIM_INFINITY,
+            rlim_max: libc::RLIM_INFINITY,
         };
-        // SAFETY: setrlimit hanya memanggil sistem dan aman dipanggil di antara fork dan exec.
-        if unsafe { libc::setrlimit(resource, &limit) } == 0 {
-            Ok(())
-        } else {
-            Err(std::io::Error::last_os_error())
-        }
+        // SAFETY: getrlimit hanya mengisi `inherited`. Kalau gagal, `inherited` tetap tanpa batas.
+        unsafe { libc::getrlimit(resource, &mut inherited) };
+        let limit = libc::rlimit {
+            rlim_cur: (soft as libc::rlim_t).min(inherited.rlim_max),
+            rlim_max: (hard as libc::rlim_t).min(inherited.rlim_max),
+        };
+        (resource, limit)
     };
-    // SAFETY: closure hanya memanggil setrlimit (async-signal-safe), tanpa alokasi atau kunci.
+    let memory = child_memory_limits().map(|(data, address_space)| {
+        [
+            limit(libc::RLIMIT_DATA, data, data),
+            limit(libc::RLIMIT_AS, address_space, address_space),
+        ]
+    });
+    // SIGXCPU di batas lunak, SIGKILL satu detik sesudahnya.
+    let cpu = limit(libc::RLIMIT_CPU, CHILD_CPU_SECONDS, CHILD_CPU_SECONDS + 1);
+    // SAFETY: closure hanya memanggil setrlimit (async-signal-safe) dengan nilai Copy yang sudah
+    // dihitung, tanpa alokasi atau kunci.
     unsafe {
         command.pre_exec(move || {
-            if let Some(bytes) = memory {
-                set(libc::RLIMIT_AS, bytes, bytes)?;
+            for (resource, limit) in memory.iter().flatten().chain(std::iter::once(&cpu)) {
+                if libc::setrlimit(*resource, limit) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
             }
-            // SIGXCPU di batas lunak, SIGKILL satu detik sesudahnya.
-            set(libc::RLIMIT_CPU, CHILD_CPU_SECONDS, CHILD_CPU_SECONDS + 1)
+            Ok(())
         });
     }
+}
+
+/// Perintah proses anak: `preview:render` di folder `dir`, dengan lingkungan tanpa rahasia dan
+/// (di Linux) batas memori dan CPU.
+#[doc(hidden)]
+pub fn child_command(program: &Path, dir: &Path) -> Command {
+    let mut command = Command::new(program);
+    command
+        .arg(CHILD_COMMAND)
+        .current_dir(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .env_clear()
+        .envs(
+            CHILD_ENV_ALLOWED
+                .iter()
+                .filter_map(|name| Some((name, std::env::var_os(name)?))),
+        )
+        // Proses anak kecil: satu thread runtime, satu thread Typst, sedikit arena malloc.
+        .env("TOKIO_WORKER_THREADS", "1")
+        .env("RAYON_NUM_THREADS", "1")
+        .env("MALLOC_ARENA_MAX", "2")
+        .env("DISCORD_ENABLE_GATEWAY", "false");
+    #[cfg(target_os = "linux")]
+    limit_child(&mut command);
+    command
 }
 
 /// Baca semua isi `reader`, simpan paling banyak `cap` byte. `true` kalau ada yang dibuang.
@@ -730,10 +864,13 @@ async fn talk_to_child(child: &mut Child, input: Vec<u8>) -> ChildRun {
     }
 }
 
-/// Bunuh proses anak dan tunggu sampai berhenti. Kunci preview dan slot render baru lepas
-/// sesudahnya; kalau proses belum berhenti juga, keduanya dilepas di latar belakang dan
-/// permintaan berikutnya mendapat [`PreviewError::Draining`].
-async fn kill_child(mut child: Child, held: (SemaphorePermit<'static>, RenderSlot)) {
+/// Yang ditahan selama proses anak hidup: kunci preview, slot render, dan folder kerjanya.
+type HeldByChild = (SemaphorePermit<'static>, RenderSlot, Option<ChildDir>);
+
+/// Bunuh proses anak dan tunggu sampai berhenti. Yang ditahannya (`held`) baru lepas sesudahnya;
+/// kalau proses belum berhenti juga, semuanya dilepas di latar belakang dan permintaan berikutnya
+/// mendapat [`PreviewError::Draining`].
+async fn kill_child(mut child: Child, held: HeldByChild) {
     let _ = child.start_kill();
     if tokio::time::timeout(KILL_WAIT, child.wait()).await.is_ok() {
         drop(held);
@@ -773,25 +910,16 @@ pub async fn render_preview(
     let input = serde_json::to_vec(&ChildRequest::from_preview(request, Utc::now()))
         .map_err(|e| PreviewError::Template(format!("Permintaan preview tidak valid: {e}")))?;
 
-    let (program, cwd) = child_program()
-        .map_err(|e| PreviewError::Template(format!("Preview tidak bisa dijalankan: {e}")))?;
-    let mut command = Command::new(&program);
-    command
-        .arg(CHILD_COMMAND)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        // Proses anak kecil: satu thread runtime, satu thread Typst, sedikit arena malloc.
-        .env("TOKIO_WORKER_THREADS", "1")
-        .env("RAYON_NUM_THREADS", "1")
-        .env("MALLOC_ARENA_MAX", "2")
-        .env("DISCORD_ENABLE_GATEWAY", "false");
-    if let Some(cwd) = cwd {
-        command.current_dir(cwd);
-    }
-    #[cfg(target_os = "linux")]
-    limit_child(&mut command);
+    let cannot_run = |e| PreviewError::Template(format!("Preview tidak bisa dijalankan: {e}"));
+    let (program, cwd) = child_program().map_err(cannot_run)?;
+    let (cwd, child_dir) = match cwd {
+        Some(cwd) => (cwd, None),
+        None => {
+            let dir = ChildDir::create().map_err(cannot_run)?;
+            (dir.0.clone(), Some(dir))
+        }
+    };
+    let mut command = child_command(&program, &cwd);
     let mut child = command.spawn().map_err(|e| {
         PreviewError::Template(format!(
             "Preview tidak bisa dijalankan ({}): {e}",
@@ -803,11 +931,15 @@ pub async fn render_preview(
     {
         Ok(run) => run,
         Err(_) => {
-            kill_child(child, (gate, slot)).await;
+            kill_child(child, (gate, slot, child_dir)).await;
             return Err(PreviewError::Timeout);
         }
     };
-    drop((gate, slot));
+    drop((gate, slot, child_dir));
+    if std::env::var(DEBUG_MEM_ENV).is_ok_and(|v| v == "1") {
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        tracing::info!(stderr = %stderr.trim(), "Pemakaian memori proses preview");
+    }
 
     let response = if run.stdout_overflow {
         None
@@ -826,8 +958,7 @@ pub async fn render_preview(
         }
         Some(ChildResponse::Error(error)) => Err(PreviewError::Template(trim_error(&error))),
         None if run.stdout_overflow => Err(PreviewError::Template(format!(
-            "Hasil preview lebih dari {} MB.",
-            MAX_CHILD_STDOUT_BYTES / (1024 * 1024)
+            "Hasil preview lebih dari {MAX_PREVIEW_DOC_MB} MB."
         ))),
         None => {
             let stderr = String::from_utf8_lossy(&run.stderr);
@@ -1049,10 +1180,43 @@ mod tests {
     }
 
     #[test]
-    fn memory_limit_defaults_to_256_mb() {
-        // Not set in tests.
-        if std::env::var_os("PREVIEW_MEMORY_LIMIT_MB").is_none() {
-            assert_eq!(child_memory_limit(), Some(256 * 1024 * 1024));
+    fn memory_limits_use_data_with_a_loose_address_space() {
+        const MB: u64 = 1024 * 1024;
+        let default = Some((256 * MB, 1024 * MB));
+        assert_eq!(memory_limits(None), default);
+        assert_eq!(memory_limits(Some("bukan angka")), default);
+        // Small limits keep at least 1 GB of address space, large ones four times the data.
+        assert_eq!(memory_limits(Some(" 64 ")), Some((64 * MB, 1024 * MB)));
+        assert_eq!(memory_limits(Some("512")), Some((512 * MB, 2048 * MB)));
+        assert_eq!(memory_limits(Some("0")), None);
+        // No overflow on absurd values.
+        let max = u64::MAX.to_string();
+        assert_eq!(memory_limits(Some(&max)), Some((u64::MAX, u64::MAX)));
+    }
+
+    #[test]
+    fn largest_normal_preview_fits_the_stdout_cap() {
+        for source in [
+            crate::services::seeder::STARTER_D2P_TYPST,
+            crate::services::seeder::STARTER_D2P_V2_TYPST,
+        ] {
+            let request = child_request(source, MAX_PREVIEW_PHOTOS);
+            let input = serde_json::to_vec(&request).unwrap();
+            let response = answer_child_input(&input);
+            assert!(matches!(response, ChildResponse::Ok { .. }), "{response:?}");
+            let size = encode_child_output(&response).len();
+            println!("6-photo preview on stdout: {} KB", size / 1024);
+            assert!(size < MAX_CHILD_STDOUT_BYTES / 8, "{size} bytes");
         }
+    }
+
+    #[test]
+    fn child_dir_is_new_empty_and_removed() {
+        let (a, b) = (ChildDir::create().unwrap(), ChildDir::create().unwrap());
+        assert_ne!(a.0, b.0);
+        assert_eq!(std::fs::read_dir(&a.0).unwrap().count(), 0);
+        let path = a.0.clone();
+        drop(a);
+        assert!(!path.exists());
     }
 }

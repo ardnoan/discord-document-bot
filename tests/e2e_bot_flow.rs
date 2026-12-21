@@ -3589,7 +3589,7 @@ fn preview_error_of(resp: &TestResponse) -> String {
     resp.json()["error"].as_str().unwrap_or_default().to_string()
 }
 
-/// Empty folder the preview child runs in, so it never reads the project's `.env`.
+/// Fixed folder for preview children that must run next to a known file.
 fn preview_child_dir() -> std::path::PathBuf {
     let dir = std::env::temp_dir().join("docbot-preview-child");
     std::fs::create_dir_all(&dir).expect("preview child folder");
@@ -3600,9 +3600,44 @@ fn preview_child_dir() -> std::path::PathBuf {
 /// process of `current_exe()`, and this test binary is not the app.
 async fn preview_serial() -> tokio::sync::MutexGuard<'static, ()> {
     let guard = PREVIEW_TESTS.lock().await;
-    preview::set_child_program(env!("CARGO_BIN_EXE_discord-doc-bot"), Some(preview_child_dir()));
+    preview::set_child_program(env!("CARGO_BIN_EXE_discord-doc-bot"), None);
     preview::set_timeout_for_tests(None);
+    preview::set_memory_limit_for_tests(None);
     guard
+}
+
+fn typst_preview(source: &str, photos: usize) -> preview::PreviewRequest {
+    preview::PreviewRequest {
+        doc_type: app::services::doc_service::DocTypeRow {
+            id: 1,
+            slug: "d2p-v2".into(),
+            name: "D2P".into(),
+            description: None,
+            output_format: "pdf".into(),
+            input_mode: "free".into(),
+            schema_json: "{}".into(),
+            is_active: true,
+            family: Some("d2p".into()),
+            version: 2,
+        },
+        schema: app::domain::schema::DocSchema::default(),
+        template_label: "Standar".into(),
+        template: preview::PreviewTemplate::Typst(source.into()),
+        photos,
+    }
+}
+
+/// [`preview::render_preview`], waiting while other tests' generations hold every render slot.
+async fn render_typst_preview(source: &str, photos: usize) -> Result<Vec<u8>, preview::PreviewError> {
+    for _ in 0..600 {
+        match preview::render_preview(typst_preview(source, photos)).await {
+            Err(preview::PreviewError::RenderBusy) => {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            other => return other.map(|(bytes, _, _)| bytes),
+        }
+    }
+    panic!("render slots stayed busy");
 }
 
 /// POST a preview. Bot generations in parallel tests can briefly take every shared render slot;
@@ -3893,6 +3928,7 @@ async fn preview_template_cannot_read_files_or_run_long(app: Application) -> lar
     let url = format!("/admin/doc-types/{v1_id}/preview");
     // A file next to the child process: a template still cannot read it.
     std::fs::write(preview_child_dir().join("rahasia.txt"), "ISI-RAHASIA-123").unwrap();
+    preview::set_child_program(env!("CARGO_BIN_EXE_discord-doc-bot"), Some(preview_child_dir()));
     for source in ["#read(\".env\")", "#read(\"rahasia.txt\")", "#image(\"rahasia.txt\")"] {
         let resp = post_preview(&app, &url, preview_form(tpl, &[("template_source", source)])).await;
         resp.assert_status(422);
@@ -3944,9 +3980,9 @@ async fn preview_child_without_result_is_too_heavy(app: Application) -> laravel:
     let url = format!("/admin/doc-types/{v1_id}/preview");
     // This test binary runs zero tests for `preview:render` and exits without an answer, as a
     // child killed by the memory or CPU limit does.
-    preview::set_child_program(std::env::current_exe().unwrap(), Some(preview_child_dir()));
+    preview::set_child_program(std::env::current_exe().unwrap(), None);
     let resp = post_preview(&app, &url, preview_form(tpl, &[])).await;
-    preview::set_child_program(env!("CARGO_BIN_EXE_discord-doc-bot"), Some(preview_child_dir()));
+    preview::set_child_program(env!("CARGO_BIN_EXE_discord-doc-bot"), None);
     resp.assert_status(422);
     assert_eq!(preview_error_of(&resp), preview::HEAVY_MESSAGE);
     assert!(preview::try_hold_lock().is_some());
@@ -4064,4 +4100,160 @@ fn preview_render_command_answers_on_stdout() {
     let left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
     assert!(left.is_empty(), "the child wrote files: {left:?}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The preview child gets neither the server's secrets nor its `.env`. Runs itself again as "the
+/// server", in a folder with a `.env` and with secrets in the environment.
+#[tokio::test]
+async fn preview_child_gets_no_secrets() {
+    const SECRETS: [(&str, &str); 4] = [
+        ("DATABASE_URL", "postgres://rahasia-db"),
+        ("DISCORD_BOT_TOKEN", "rahasia-token"),
+        ("ADMIN_PASSWORD", "rahasia-admin"),
+        ("APP_KEY", "rahasia-kunci"),
+    ];
+    const SERVER_DIR: &str = "DOCBOT_TEST_SERVER_DIR";
+    let Some(dir) = std::env::var_os(SERVER_DIR).map(std::path::PathBuf::from) else {
+        let dir = std::env::temp_dir().join(format!("docbot-preview-env-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // An invalid line: the app refuses to start in a folder with this `.env`.
+        std::fs::write(dir.join(".env"), "ADMIN_PASSWORD=rahasia-berkas\nbukan baris env\n").unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["preview_child_gets_no_secrets", "--exact", "--nocapture"])
+            .current_dir(&dir)
+            .env(SERVER_DIR, &dir)
+            .envs(SECRETS)
+            .output()
+            .unwrap();
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        assert!(out.status.success(), "{}\n{}", text(&out.stdout), text(&out.stderr));
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    };
+
+    // A child that only records its environment and folder.
+    let (name, script) = if cfg!(windows) {
+        (
+            "probe.bat",
+            "@echo off\r\nset > \"%~dp0env.txt\"\r\ncd > \"%~dp0cwd.txt\"\r\ndir /a /b > \"%~dp0files.txt\"\r\n",
+        )
+    } else {
+        (
+            "probe.sh",
+            "#!/bin/sh\nhere=$(dirname \"$0\")\nenv > \"$here/env.txt\"\npwd > \"$here/cwd.txt\"\nls -A > \"$here/files.txt\"\n",
+        )
+    };
+    let probe = dir.join(name);
+    std::fs::write(&probe, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    preview::set_child_program(&probe, None);
+    let result = render_typst_preview("Halo", 1).await;
+    assert_eq!(result.unwrap_err(), preview::PreviewError::Heavy, "the probe answers nothing");
+    let read = |file: &str| std::fs::read_to_string(dir.join(file)).unwrap();
+    let env = read("env.txt");
+    for (name, value) in SECRETS {
+        assert!(std::env::var(name).is_ok_and(|v| v == value), "test setup: {name}");
+        assert!(!env.contains(name) && !env.contains(value), "{name} reached the child:\n{env}");
+    }
+    assert!(!env.contains(SERVER_DIR), "only allowed variables are passed on:\n{env}");
+    assert!(env.contains("RAYON_NUM_THREADS=1"), "{env}");
+    let cwd = std::path::PathBuf::from(read("cwd.txt").trim());
+    assert_ne!(cwd.file_name(), dir.file_name(), "the child ran in the server's folder");
+    assert_eq!(read("files.txt").trim(), "", "the child's folder is not empty");
+    assert!(!cwd.exists(), "the child's folder was left behind: {cwd:?}");
+
+    // The real binary still renders: it needs none of those and never sees the broken `.env`.
+    preview::set_child_program(env!("CARGO_BIN_EXE_discord-doc-bot"), None);
+    let pdf = render_typst_preview("Halo", 1).await.expect("preview");
+    assert!(pdf.starts_with(b"%PDF"));
+}
+
+/// Memory limits of the preview child, through the real binary. Linux only: production runs there.
+#[cfg(target_os = "linux")]
+mod preview_limits {
+    use super::*;
+    use app::services::seeder::{STARTER_D2P_TYPST, STARTER_D2P_V2_TYPST};
+    use preview::PreviewError;
+
+    #[tokio::test]
+    async fn six_photos_fit_the_default_limit() {
+        let _serial = preview_serial().await;
+        for source in [STARTER_D2P_V2_TYPST, STARTER_D2P_TYPST] {
+            let pdf = render_typst_preview(source, preview::MAX_PREVIEW_PHOTOS).await;
+            assert!(pdf.expect("normal preview").starts_with(b"%PDF"));
+        }
+    }
+
+    #[tokio::test]
+    async fn tiny_limit_is_too_heavy() {
+        let _serial = preview_serial().await;
+        // Not even enough to start: a normal preview needs about 24 MB.
+        preview::set_memory_limit_for_tests(Some(4));
+        let result = render_typst_preview(STARTER_D2P_V2_TYPST, preview::MAX_PREVIEW_PHOTOS).await;
+        preview::set_memory_limit_for_tests(None);
+        assert_eq!(result.unwrap_err(), PreviewError::Heavy);
+    }
+
+    #[tokio::test]
+    async fn memory_bombs_stop_in_the_child() {
+        let _serial = preview_serial().await;
+        for bomb in [
+            // 200 million values: several GB as an array.
+            "#let a = range(200000000)\n#a.len()",
+            // Doubles a string 40 times: 1 TB.
+            "#let s = \"x\"\n#for i in range(40) { s = s + s }\n#s.len()",
+        ] {
+            let started = std::time::Instant::now();
+            let error = render_typst_preview(bomb, 1).await.unwrap_err();
+            println!("{error:?} after {:?}: {bomb:?}", started.elapsed());
+            assert!(matches!(error, PreviewError::Heavy | PreviewError::Template(_)), "{error:?}");
+        }
+        // This process, the server's part, is still fine.
+        assert!(render_typst_preview("Halo", 1).await.expect("preview").starts_with(b"%PDF"));
+    }
+
+    /// Prints what a normal preview uses, to choose `PREVIEW_MEMORY_LIMIT_MB`:
+    /// `cargo test --test e2e_bot_flow preview_limits::memory_usage -- --exact --nocapture`.
+    #[tokio::test]
+    async fn memory_usage() {
+        use tokio::io::AsyncWriteExt;
+        let _serial = preview_serial().await;
+        for (name, source, photos) in [
+            ("D2P v2, 6 photos", STARTER_D2P_V2_TYPST, 6),
+            ("D2P v1, 6 photos", STARTER_D2P_TYPST, 6),
+            ("one word, 1 photo", "Halo", 1),
+        ] {
+            let request = preview::ChildRequest {
+                doc_slug: "d2p-v2".into(),
+                doc_name: "D2P".into(),
+                doc_version: 2,
+                schema: app::domain::schema::DocSchema::default(),
+                template_label: "Standar".into(),
+                template: preview::ChildTemplate::Typst { source: source.into() },
+                photos,
+                generated_at: chrono::Utc::now(),
+            };
+            let program = std::path::Path::new(env!("CARGO_BIN_EXE_discord-doc-bot"));
+            let mut child = preview::child_command(program, &preview_child_dir())
+                .env(preview::DEBUG_MEM_ENV, "1")
+                .spawn()
+                .expect("app binary");
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(&serde_json::to_vec(&request).unwrap()).await.unwrap();
+            drop(stdin);
+            let out = child.wait_with_output().await.unwrap();
+            let usage = String::from_utf8_lossy(&out.stderr).into_owned();
+            println!("{name} (limit {} MB):\n{}", preview::DEFAULT_CHILD_MEMORY_MB, usage.trim());
+            let answer = preview::parse_child_output(&out.stdout);
+            assert!(matches!(answer, Some(preview::ChildResponse::Ok { .. })), "{:?}: {usage}", out.status);
+            for key in ["VmPeak:", "VmHWM:", "VmData:"] {
+                assert!(usage.contains(key), "{key} missing: {usage}");
+            }
+        }
+    }
 }

@@ -13,7 +13,7 @@ use crate::services::typst_gen::{DocumentRenderContext, RenderPhotoItem};
 /// Batas isi satu berkas di dalam template `.docx` setelah dibuka (bukan ukuran terkompresi).
 pub const MAX_ENTRY_BYTES: u64 = 20 * 1024 * 1024;
 /// Batas isi seluruh berkas di dalam template `.docx` setelah dibuka.
-pub const MAX_TOTAL_BYTES: u64 = 50 * 1024 * 1024;
+pub const MAX_TOTAL_BYTES: u64 = 30 * 1024 * 1024;
 
 /// Isi semua berkas (bukan folder) di arsip. Berkas yang setelah dibuka lebih dari `max_entry`
 /// byte, atau semua berkas yang bersama-sama lebih dari `max_total` byte, ditolak: arsip kecil

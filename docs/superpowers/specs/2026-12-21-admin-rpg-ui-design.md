@@ -210,19 +210,29 @@ menambah jenis balasan, bukan mengubah route.
     data versi, jumlah foto, waktu, label template) dikirim sebagai JSON lewat stdin; hasilnya
     (dokumen base64 dan nama file, atau error) ditulis ke stdout setelah penanda khusus.
     Proses anak tidak menyalakan server atau Gateway dan tidak menyentuh database (`booted`
-    melewatkan seed untuk perintah ini). Stdin dibatasi 64 MB, stdout yang dibaca 50 MB;
+    melewatkan seed untuk perintah ini). Stdin dibatasi 64 MB, stdout yang dibaca
+    16 MB (dokumen sampai 12 MB; preview 6 foto biasa sekitar 0,2 MB);
+  - **proses anak tidak menerima rahasia**: lingkungannya dikosongkan lalu diisi daftar izin saja
+    (`PATH`, `LD_LIBRARY_PATH`, variabel sistem Windows, `PREVIEW_DEBUG_MEM`, dan pengaturan
+    thread/malloc). `DATABASE_URL`, `DISCORD_BOT_TOKEN`, `ADMIN_PASSWORD`, dan `APP_KEY` tidak
+    diteruskan. laravel-rust membaca `.env` dari folder kerja, jadi proses anak berjalan di folder
+    kosong baru yang dihapus setelah selesai;
   - browser menunggu paling lama 20 detik. Lewat dari itu proses anak **dibunuh**, lalu browser
     mendapat 504 "Preview terlalu lama". Kunci preview dan slot render baru dilepas setelah
     proses anak benar-benar berhenti, jadi preview berikutnya bisa langsung jalan. Kalau proses
     itu belum berhenti juga dalam 5 detik, kuncinya dilepas di latar belakang dan permintaan
     berikutnya mendapat 429 "Preview sebelumnya masih diselesaikan, coba lagi sebentar";
-  - di Linux proses anak dibatasi memori virtual (RLIMIT_AS, default 256 MB, diatur dengan
-    `PREVIEW_MEMORY_LIMIT_MB`, `0` = tanpa batas) dan waktu CPU (RLIMIT_CPU 25 detik). Proses anak
+  - di Linux proses anak dibatasi memori datanya (RLIMIT_DATA, default 256 MB, diatur dengan
+    `PREVIEW_MEMORY_LIMIT_MB`, `0` = tanpa batas memori) dan waktu CPU (RLIMIT_CPU 25 detik).
+    RLIMIT_AS hanya pengaman longgar, 4 kali batas data dan paling kecil 1 GB, karena ikut
+    menghitung alamat yang baru dipesan dan binary beserta font. Semua nilai diturunkan ke batas
+    keras yang diwarisi dari container. Dengan `PREVIEW_DEBUG_MEM=1` proses anak melaporkan
+    VmPeak, VmHWM, dan VmData sesudah render, dan server mencatatnya di log. Proses anak
     yang mati tanpa hasil (kehabisan memori, sinyal, crash) menjadi 422 "Template terlalu berat
     untuk dirender (batas memori/waktu)". Di Windows dan sistem lain hanya ada batas waktu;
   - dokumen Typst lebih dari 60 halaman ditolak setelah kompilasi, sebelum ekspor PDF (bot dan
     preview);
-  - template Word: tiap berkas di dalam ZIP paling besar 20 MB setelah dibuka, semuanya 50 MB;
+  - template Word: tiap berkas di dalam ZIP paling besar 20 MB setelah dibuka, semuanya 30 MB;
   - maksimal 6 foto;
   - schema dan source maksimal 200 KB.
 - Preview tidak menyimpan apa pun dan tidak menulis `generation_logs`.
