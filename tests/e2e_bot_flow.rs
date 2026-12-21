@@ -437,6 +437,26 @@ async fn admin_login_is_throttled_per_ip(app: Application) {
 }
 
 #[laravel::test]
+async fn concurrent_login_burst_is_limited(app: Application) {
+    let responses = futures_util::future::join_all((0..8).map(|_| post_login(&app, "wrong"))).await;
+
+    let (compared, refused): (Vec<_>, Vec<_>) = responses.iter().partition(|response| {
+        response.session("flash_error").and_then(Value::as_str) == Some("Password admin salah.")
+    });
+    assert!(
+        compared.len() <= 5,
+        "{} of 8 concurrent attempts had their password compared",
+        compared.len()
+    );
+    for response in compared {
+        assert_wrong_password(response);
+    }
+    for response in refused {
+        assert_login_throttled(response);
+    }
+}
+
+#[laravel::test]
 async fn successful_login_clears_attempts(app: Application) {
     for _ in 0..4 {
         assert_wrong_password(&post_login(&app, "wrong").await);
