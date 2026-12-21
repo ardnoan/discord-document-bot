@@ -1,4 +1,5 @@
 pub mod bot_handler;
+pub mod catalog;
 pub mod discord;
 pub mod discord_gateway;
 pub mod doc_service;

@@ -1,5 +1,6 @@
 use app::config::services::WEAK_ADMIN_PASSWORD_MESSAGE;
 use app::services::bot_handler;
+use app::services::catalog;
 use app::services::discord::{
     CALLBACK_CHANNEL_MESSAGE, CALLBACK_DEFERRED_CHANNEL_MESSAGE, CALLBACK_MODAL, CALLBACK_PONG,
     DiscordInteraction,
@@ -968,4 +969,253 @@ fn test_creator() -> app::services::typst_gen::CreatorInfo {
         username: "ardnoan".into(),
         role: "admin".into(),
     }
+}
+
+const ADMIN_KEY: &str = "809545341077946398";
+
+async fn active_template_id(doc_type_id: i64, format: &str) -> laravel::Result<i64> {
+    let id: Option<i64> = db::table("doc_templates")
+        .filter(
+            col("doc_type_id").eq(doc_type_id)
+                & col("format").eq(format)
+                & col("is_active").eq(true),
+        )
+        .order_by(col("version").desc())
+        .order_by(col("id").desc())
+        .value("id")
+        .await?;
+    Ok(id.unwrap_or_else(|| panic!("no active {format} template for {doc_type_id}")))
+}
+
+/// Latest session of the admin user: (id, status, template_id).
+async fn latest_session() -> laravel::Result<app::services::doc_service::DocSessionRow> {
+    Ok(db::table("doc_sessions")
+        .filter(col("discord_user_id").eq(ADMIN_KEY))
+        .order_by(col("id").desc())
+        .first()
+        .await?
+        .expect("session"))
+}
+
+async fn generate_latest_session() -> laravel::Result<app::services::doc_service::GeneratedDocument>
+{
+    let session = latest_session().await?;
+    let doc_type: app::services::doc_service::DocTypeRow = db::table("doc_types")
+        .filter(col("id").eq(session.doc_type_id))
+        .first()
+        .await?
+        .expect("doc type");
+    let schema = app::domain::schema::DocSchema::from_json(&doc_type.schema_json).unwrap();
+    let dc = app::services::discord::DiscordClient::new("t".into(), "1".into());
+    app::services::doc_service::generate_document_for_session(
+        &dc,
+        &session,
+        &doc_type,
+        &schema,
+        &test_creator(),
+    )
+    .await
+}
+
+#[laravel::test]
+async fn catalog_lists_active_version_template_pairs(_app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let v1_id = doc_type_id_by_slug("d2p").await?;
+    let v2_id = doc_type_id_by_slug("d2p-v2").await?;
+    let v1_tpl = active_template_id(v1_id, "typst").await?;
+    let v2_tpl = active_template_id(v2_id, "typst").await?;
+
+    // v1 is PDF, so its active DOCX starter is not offered.
+    let choices = catalog::list_choices().await?;
+    let pairs: Vec<(&str, &str)> = choices
+        .iter()
+        .map(|c| (c.id.as_str(), c.label.as_str()))
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![
+            (
+                catalog::choice_id(v1_id, v1_tpl).as_str(),
+                "D2P (Document to Production) v1 · Foto saja (3 per halaman)"
+            ),
+            (
+                catalog::choice_id(v2_id, v2_tpl).as_str(),
+                "D2P (Document to Production) v2 · Nama + tanggal"
+            ),
+        ]
+    );
+
+    db::table("doc_types")
+        .filter(col("id").eq(v2_id))
+        .update(values! { is_active: false })
+        .await?;
+    assert_eq!(catalog::list_choices().await?.len(), 1);
+
+    // A DOCX version whose only active template is Typst is not offered.
+    let now = laravel::now();
+    let docx_id: i64 = db::table("doc_types")
+        .insert_get_id(
+            values! {
+                slug: "laporan",
+                name: "Laporan",
+                description: "",
+                output_format: "docx",
+                input_mode: "free",
+                schema_json: "{}",
+                is_active: true,
+                family: "laporan",
+                version: 1,
+                created_at: now.clone(),
+                updated_at: now,
+            },
+            "id",
+        )
+        .await?;
+    let src = b"#import sys: inputs\n".to_vec();
+    bot_handler::save_new_template(docx_id, "laporan.typ", "typst", "Typst saja", src.clone())
+        .await?;
+    assert_eq!(catalog::list_choices().await?.len(), 1);
+
+    // 26 active pairs: only the first 25 (ordered by family, version, label) are offered.
+    for n in 1..=25 {
+        let label = format!("L{n:02}");
+        bot_handler::save_new_template(
+            v1_id,
+            &format!("{label}.typ"),
+            "typst",
+            &label,
+            src.clone(),
+        )
+        .await?;
+    }
+    let choices = catalog::list_choices().await?;
+    assert_eq!(choices.len(), 25);
+    assert_eq!(
+        choices[0].label,
+        "D2P (Document to Production) v1 · Foto saja (3 per halaman)"
+    );
+    assert_eq!(choices[24].label, "D2P (Document to Production) v1 · L24");
+    Ok(())
+}
+
+#[laravel::test]
+async fn start_session_rejects_unavailable_choice(_app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let v1_id = doc_type_id_by_slug("d2p").await?;
+    let v2_id = doc_type_id_by_slug("d2p-v2").await?;
+    let v1_docx = active_template_id(v1_id, "docx").await?;
+    let v2_tpl = active_template_id(v2_id, "typst").await?;
+
+    let unavailable = |o: &catalog::StartOutcome| matches!(o, catalog::StartOutcome::Unavailable);
+    // Template of another version.
+    assert!(unavailable(
+        &catalog::start_session(ADMIN_KEY, v1_id, Some(v2_tpl)).await?
+    ));
+    // Template whose format doesn't match the version's output format.
+    assert!(unavailable(
+        &catalog::start_session(ADMIN_KEY, v1_id, Some(v1_docx)).await?
+    ));
+    // Unknown template and unknown version.
+    assert!(unavailable(
+        &catalog::start_session(ADMIN_KEY, v1_id, Some(999_999)).await?
+    ));
+    assert!(unavailable(
+        &catalog::start_session(ADMIN_KEY, 999_999, None).await?
+    ));
+    // Inactive template.
+    db::table("doc_templates")
+        .filter(col("id").eq(v2_tpl))
+        .update(values! { is_active: false })
+        .await?;
+    assert!(unavailable(
+        &catalog::start_session(ADMIN_KEY, v2_id, Some(v2_tpl)).await?
+    ));
+    // Inactive version.
+    db::table("doc_types")
+        .filter(col("id").eq(v1_id))
+        .update(values! { is_active: false })
+        .await?;
+    assert!(unavailable(
+        &catalog::start_session(ADMIN_KEY, v1_id, None).await?
+    ));
+    assert_eq!(db::table("doc_sessions").count().await?, 0);
+    Ok(())
+}
+
+#[laravel::test]
+async fn session_keeps_chosen_template(_app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let v1_id = doc_type_id_by_slug("d2p").await?;
+    let v2_id = doc_type_id_by_slug("d2p-v2").await?;
+    let v2_tpl = active_template_id(v2_id, "typst").await?;
+
+    // An older draft is cancelled when a new choice starts.
+    let first = catalog::start_session(ADMIN_KEY, v1_id, None).await?;
+    assert!(matches!(first, catalog::StartOutcome::Started { .. }));
+    let first_id = latest_session().await?.id;
+
+    let outcome = catalog::start_session(ADMIN_KEY, v2_id, Some(v2_tpl)).await?;
+    let catalog::StartOutcome::Started {
+        doc_type,
+        status,
+        step_key,
+        ..
+    } = outcome
+    else {
+        panic!("v2 choice should start a session");
+    };
+    assert_eq!(doc_type.id, v2_id);
+    assert_eq!(status, "collecting_photos");
+    assert_eq!(step_key, None);
+
+    let session = latest_session().await?;
+    assert_ne!(session.id, first_id);
+    assert_eq!(session.doc_type_id, v2_id);
+    assert_eq!(session.template_id, Some(v2_tpl));
+    let first_status: Option<String> = db::table("doc_sessions")
+        .filter(col("id").eq(first_id))
+        .value("status")
+        .await?;
+    assert_eq!(first_status.as_deref(), Some("cancelled"));
+
+    // A newer active template exists and the chosen one is deactivated: still the chosen one.
+    let src = seeder::STARTER_D2P_TYPST.as_bytes().to_vec();
+    bot_handler::save_new_template(v2_id, "lain.typ", "typst", "Lain", src).await?;
+    db::table("doc_templates")
+        .filter(col("id").eq(v2_tpl))
+        .update(values! { is_active: false })
+        .await?;
+
+    let doc = generate_latest_session().await?;
+    assert_eq!(doc.template_id, v2_tpl);
+    assert!(doc.bytes.starts_with(b"%PDF"));
+    assert!(doc.filename.starts_with("d2p-v2-"), "{}", doc.filename);
+    Ok(())
+}
+
+#[laravel::test]
+async fn deleted_template_falls_back_to_newest_active(_app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let v1_id = doc_type_id_by_slug("d2p").await?;
+    let v2_id = doc_type_id_by_slug("d2p-v2").await?;
+    let v2_tpl = active_template_id(v2_id, "typst").await?;
+
+    catalog::start_session(ADMIN_KEY, v2_id, Some(v2_tpl)).await?;
+    let src = seeder::STARTER_D2P_TYPST.as_bytes().to_vec();
+    let (lain_id, _) =
+        bot_handler::save_new_template(v2_id, "lain.typ", "typst", "Lain", src).await?;
+    db::table("doc_templates")
+        .filter(col("id").eq(v2_tpl))
+        .delete()
+        .await?;
+
+    let doc = generate_latest_session().await?;
+    assert_eq!(doc.template_id, lain_id);
+
+    // Old session from before the migration: no template_id, newest active template.
+    catalog::start_session(ADMIN_KEY, v1_id, None).await?;
+    assert_eq!(latest_session().await?.template_id, None);
+    let doc = generate_latest_session().await?;
+    assert_eq!(doc.template_id, active_template_id(v1_id, "typst").await?);
+    Ok(())
 }

@@ -10,6 +10,7 @@ use crate::domain::session_machine::{
     self, STATUS_CANCELLED, STATUS_COLLECTING_FIELDS, STATUS_COLLECTING_PHOTOS, STATUS_COMPLETED,
     STATUS_GENERATING,
 };
+use crate::services::catalog::{self, StartOutcome};
 use crate::services::discord::{
     self, ButtonDef, CALLBACK_PONG, DiscordAttachment, DiscordClient, DiscordInteraction,
     DiscordMessage, DiscordUser, INTERACTION_APP_COMMAND, INTERACTION_MESSAGE_COMPONENT,
@@ -766,48 +767,39 @@ fn build_help_text(is_admin: bool) -> String {
     text
 }
 
+/// Old `start_doc:<slug>` button: start a draft on that version without pinning a template, so
+/// generation uses the newest active one.
 async fn start_session_for_slug(
     discord_user_id: &str,
     slug: &str,
 ) -> Result<(String, Vec<Vec<ButtonDef>>)> {
-    let Some(doc_type): Option<DocTypeRow> = db::table("doc_types")
-        .filter(col("slug").eq(slug) & col("is_active").eq(true))
-        .first()
-        .await?
-    else {
-        return Ok(("Tipe dokumen tidak ditemukan atau nonaktif.".into(), Vec::new()));
-    };
-
-    let schema = DocSchema::from_json(&doc_type.schema_json).map_err(lerr)?;
-    let input_mode = InputMode::from_str_loose(&doc_type.input_mode);
-    let (status, step_key) = session_machine::initial_step(input_mode, &schema);
-
-    let now = laravel::now();
-    let statuses = [STATUS_COLLECTING_FIELDS, STATUS_COLLECTING_PHOTOS];
-    db::table("doc_sessions")
-        .filter(
-            col("discord_user_id").eq(discord_user_id)
-                & col("status").is_in(statuses),
+    let unavailable = || {
+        (
+            "Tipe dokumen tidak ditemukan atau nonaktif.".into(),
+            Vec::new(),
         )
-        .update(values! {
-            status: STATUS_CANCELLED,
-            updated_at: now.clone(),
-        })
+    };
+    let doc_type_id: Option<i64> = db::table("doc_types")
+        .filter(col("slug").eq(slug) & col("is_active").eq(true))
+        .value("id")
         .await?;
-
-    db::table("doc_sessions")
-        .insert(values! {
-            discord_user_id: discord_user_id,
-            doc_type_id: doc_type.id,
-            status: status,
-            current_step_key: step_key.clone(),
-            fields_data: "{}",
-            created_at: now.clone(),
-            updated_at: now,
-        })
-        .await?;
-
-    Ok(render_step_prompt(&doc_type, &schema, status, step_key.as_deref()))
+    let Some(doc_type_id) = doc_type_id else {
+        return Ok(unavailable());
+    };
+    match catalog::start_session(discord_user_id, doc_type_id, None).await? {
+        StartOutcome::Started {
+            doc_type,
+            schema,
+            status,
+            step_key,
+        } => Ok(render_step_prompt(
+            &doc_type,
+            &schema,
+            status,
+            step_key.as_deref(),
+        )),
+        StartOutcome::Unavailable => Ok(unavailable()),
+    }
 }
 
 fn render_step_prompt(
@@ -1600,14 +1592,8 @@ pub async fn discord_upload_label(
         .unwrap_or_else(|| label_from_filename(filename)))
 }
 
-/// Template label derived from a filename: the name without its last extension.
-pub fn label_from_filename(filename: &str) -> String {
-    let name = filename.trim();
-    match name.rsplit_once('.') {
-        Some((stem, _)) if !stem.is_empty() => stem.to_string(),
-        _ => name.to_string(),
-    }
-}
+/// Template label derived from a filename (moved to the platform-neutral catalog).
+pub use crate::services::catalog::label_from_filename;
 
 /// Store a new active template and return `(template_id, version)`. Only active templates with
 /// the same doc type, format, and label are deactivated, so templates with other labels stay

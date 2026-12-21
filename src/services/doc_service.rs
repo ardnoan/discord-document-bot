@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::domain::clock::wib_timestamp;
 use crate::domain::schema::{DocSchema, FilenameVars, OutputFormat};
+use crate::services::catalog;
 use crate::services::discord::DiscordClient;
 use crate::services::docx_gen::render_docx;
 use crate::services::image_proc::process_image;
@@ -131,6 +132,8 @@ impl GenerationMetrics {
 
 pub struct GeneratedDocument {
     pub log_id: Option<i64>,
+    /// Template the document was rendered with.
+    pub template_id: i64,
     pub filename: String,
     pub mime_type: String,
     pub bytes: Vec<u8>,
@@ -162,21 +165,17 @@ pub async fn generate_document_for_session(
 
     // 1. DB Load (template + photo metadata)
     let t_db = Instant::now();
-    let template: DocTemplateRow = db::table("doc_templates")
-        .filter(
-            col("doc_type_id").eq(doc_type.id)
-                & col("format").eq(tpl_format)
-                & col("is_active").eq(true),
-        )
-        .order_by(col("version").desc())
-        .first()
-        .await?
-        .ok_or_else(|| {
-            laravel::Error::msg(format!(
-                "Template aktif ({}) untuk dokumen '{}' belum diunggah. Upload lewat Web Admin atau /admin_upload_template {}",
-                tpl_format, doc_type.name, doc_type.slug
-            ))
-        })?;
+    // The session's chosen template (even if deactivated since), else the newest active one.
+    let template: DocTemplateRow =
+        catalog::template_for_session(doc_type.id, tpl_format, session.template_id)
+            .await?
+            .ok_or_else(|| {
+                laravel::Error::msg(format!(
+                    "Template aktif ({}) untuk dokumen '{}' belum diunggah. Upload lewat Web Admin atau /admin_upload_template {}",
+                    tpl_format, doc_type.name, doc_type.slug
+                ))
+            })?;
+    let template_id = template.id;
 
     let photo_rows: Vec<SessionPhotoRow> = db::table("session_photos")
         .filter(col("session_id").eq(session.id))
@@ -426,6 +425,7 @@ pub async fn generate_document_for_session(
 
     Ok(GeneratedDocument {
         log_id,
+        template_id,
         filename,
         mime_type: format.mime_type().to_string(),
         bytes: doc_bytes,
