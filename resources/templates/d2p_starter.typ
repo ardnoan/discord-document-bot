@@ -2,7 +2,9 @@
 // Customize freely in Web Admin (/admin) — edit inline or upload a new .typ / .docx template.
 //
 // Available `sys.inputs`:
-//   - inputs.doc_name, inputs.doc_slug, inputs.generated_at, inputs.generated_date
+//   - inputs.doc_name, inputs.doc_slug
+//   - inputs.generated_at ("21/12/2026 14:19 WIB"), inputs.generated_date ("21/12/2026"),
+//     inputs.generated_time ("14:19") — semua dalam WIB (UTC+7)
 //   - inputs.generated_by (= inputs.generated_by_name / inputs.creator.name) — otomatis dari whitelist Discord ID!
 //   - inputs.generated_by_id (= inputs.creator.id), inputs.generated_by_username, inputs.generated_by_role
 //   - inputs.fields      (Dict of metadata key -> value, if configured in Web Admin)

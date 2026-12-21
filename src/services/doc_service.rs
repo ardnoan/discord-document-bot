@@ -30,6 +30,8 @@ pub struct DocTypeRow {
     pub input_mode: String,
     pub schema_json: String,
     pub is_active: bool,
+    pub family: Option<String>,
+    pub version: i32,
 }
 
 #[derive(Debug, Clone, db::FromRow)]
@@ -41,6 +43,7 @@ pub struct DocTemplateRow {
     pub format: String,
     pub content_bytes: Vec<u8>,
     pub is_active: bool,
+    pub label: Option<String>,
 }
 
 #[derive(Debug, Clone, db::FromRow)]
@@ -51,6 +54,7 @@ pub struct DocSessionRow {
     pub status: String,
     pub current_step_key: Option<String>,
     pub fields_data: String,
+    pub template_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, db::FromRow)]
@@ -327,8 +331,10 @@ pub async fn generate_document_for_session(
         sections,
     };
 
-    // Sampai kolom versi/label ada (Task 2): versi = 1, template = nama file template.
-    let template_name = template.filename.clone();
+    let template_name = template
+        .label
+        .clone()
+        .unwrap_or_else(|| template.filename.clone());
 
     // 4. Document render (PDF Typst or DOCX XML ZIP)
     let t_render = Instant::now();
@@ -371,7 +377,7 @@ pub async fn generate_document_for_session(
         .or_insert_with(|| creator.username.clone());
     let filename_vars = FilenameVars {
         slug: &doc_type.slug,
-        versi: 1,
+        versi: doc_type.version,
         template: &template_name,
         ts: &ts,
         pembuat: &creator.display_name,

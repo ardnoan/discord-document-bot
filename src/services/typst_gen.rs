@@ -172,15 +172,13 @@ mod tests {
     use super::*;
     use crate::services::image_proc::make_placeholder_jpeg;
 
-    #[test]
-    fn renders_starter_d2p_typst_template_with_photo() {
-        let tpl = include_str!("../../resources/templates/d2p_starter.typ");
+    fn sample_ctx() -> DocumentRenderContext {
         let jpeg = make_placeholder_jpeg(400, 250).unwrap();
         let mut fields = BTreeMap::new();
         fields.insert("project_name".into(), "Billing API".into());
         fields.insert("release_version".into(), "v2.4.0".into());
 
-        let ctx = DocumentRenderContext {
+        DocumentRenderContext {
             doc_name: "D2P (Document to Production)".into(),
             doc_slug: "d2p".into(),
             generated_at: "19/12/2026 14:00 WIB".into(),
@@ -222,9 +220,23 @@ mod tests {
                 label: "Pre-Check".into(),
                 photo_indices: vec![0],
             }],
-        };
+        }
+    }
 
-        let pdf = render_typst_pdf(tpl, &ctx).unwrap();
+    #[test]
+    fn renders_starter_d2p_typst_template_with_photo() {
+        let tpl = include_str!("../../resources/templates/d2p_starter.typ");
+        let pdf = render_typst_pdf(tpl, &sample_ctx()).unwrap();
+        assert!(pdf.starts_with(b"%PDF-"));
+        assert!(pdf.len() > 1000);
+    }
+
+    #[test]
+    fn renders_d2p_v2_template_with_creator_and_date() {
+        let tpl = include_str!("../../resources/templates/d2p_v2.typ");
+        assert!(tpl.contains("Dibuat oleh: #inputs.generated_by"));
+        assert!(tpl.contains("Tanggal: #inputs.generated_date #inputs.generated_time WIB"));
+        let pdf = render_typst_pdf(tpl, &sample_ctx()).unwrap();
         assert!(pdf.starts_with(b"%PDF-"));
         assert!(pdf.len() > 1000);
     }

@@ -1497,10 +1497,27 @@ async fn exec_admin_upload_template(
         return Ok(format!("Tipe dokumen `{slug}` tidak ditemukan."));
     };
 
+    // No label option on the slash command: replace the latest active template of this format
+    // and keep its label, or derive one from the filename when there is none yet.
+    let latest_label: Option<Option<String>> = db::table("doc_templates")
+        .filter(
+            col("doc_type_id").eq(doc_type.id)
+                & col("format").eq(tpl_format)
+                & col("is_active").eq(true),
+        )
+        .order_by(col("version").desc())
+        .order_by(col("id").desc())
+        .value("label")
+        .await?;
+    let label = latest_label
+        .flatten()
+        .unwrap_or_else(|| label_from_filename(&attachment.filename));
+
     let bytes = dc
         .download_attachment(&attachment.url, None, None, None)
         .await?;
-    let version = save_new_template(doc_type.id, &attachment.filename, tpl_format, bytes).await?;
+    let (_, version) =
+        save_new_template(doc_type.id, &attachment.filename, tpl_format, &label, bytes).await?;
     let out_fmt = if tpl_format == "docx" {
         OutputFormat::Docx
     } else {
@@ -1559,6 +1576,8 @@ async fn exec_admin_upload_schema(
                 input_mode: cfg.input_mode.as_str(),
                 schema_json: schema_json,
                 is_active: true,
+                family: cfg.slug.clone(),
+                version: 1,
                 created_at: now.clone(),
                 updated_at: now,
             })
@@ -1572,12 +1591,25 @@ async fn exec_admin_upload_schema(
     ))
 }
 
+/// Template label derived from a filename: the name without its last extension.
+pub fn label_from_filename(filename: &str) -> String {
+    let name = filename.trim();
+    match name.rsplit_once('.') {
+        Some((stem, _)) if !stem.is_empty() => stem.to_string(),
+        _ => name.to_string(),
+    }
+}
+
+/// Store a new active template and return `(template_id, version)`. Only active templates with
+/// the same doc type, format, and label are deactivated, so templates with other labels stay
+/// selectable.
 pub async fn save_new_template(
     doc_type_id: i64,
     filename: &str,
     tpl_format: &str,
+    label: &str,
     bytes: Vec<u8>,
-) -> Result<i32> {
+) -> Result<(i64, i32)> {
     let latest_ver: Option<i32> = db::table("doc_templates")
         .filter(col("doc_type_id").eq(doc_type_id) & col("format").eq(tpl_format))
         .order_by(col("version").desc())
@@ -1587,22 +1619,30 @@ pub async fn save_new_template(
     let now = laravel::now();
 
     db::table("doc_templates")
-        .filter(col("doc_type_id").eq(doc_type_id) & col("format").eq(tpl_format))
+        .filter(
+            col("doc_type_id").eq(doc_type_id)
+                & col("format").eq(tpl_format)
+                & col("label").eq(label),
+        )
         .update(values! { is_active: false, updated_at: now.clone() })
         .await?;
 
-    db::table("doc_templates")
-        .insert(values! {
-            doc_type_id: doc_type_id,
-            version: next_ver,
-            filename: filename,
-            format: tpl_format,
-            content_bytes: bytes,
-            is_active: true,
-            created_at: now.clone(),
-            updated_at: now,
-        })
+    let template_id: i64 = db::table("doc_templates")
+        .insert_get_id(
+            values! {
+                doc_type_id: doc_type_id,
+                version: next_ver,
+                filename: filename,
+                format: tpl_format,
+                content_bytes: bytes,
+                is_active: true,
+                label: label,
+                created_at: now.clone(),
+                updated_at: now,
+            },
+            "id",
+        )
         .await?;
 
-    Ok(next_ver)
+    Ok((template_id, next_ver))
 }

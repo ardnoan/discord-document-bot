@@ -12,10 +12,13 @@ use subtle::ConstantTimeEq;
 
 use crate::config::services::{BotSettings, WEAK_ADMIN_PASSWORD_MESSAGE, admin_password_is_weak};
 use crate::domain::schema::{DocSchema, InputMode, OutputFormat, PortableDocConfig, validate_key};
-use crate::services::bot_handler::save_new_template;
+use crate::services::bot_handler::{label_from_filename, save_new_template};
 use crate::services::doc_service::{GenerationMetrics, PhotoTiming};
 use crate::services::docx_gen::build_starter_docx;
 use crate::services::seeder::{STARTER_D2P_SCHEMA_YAML, STARTER_D2P_TYPST};
+
+/// Label of the starter template created together with a new document type.
+const STARTER_LABEL: &str = "Standar";
 
 #[derive(Debug, Clone, db::FromRow, Serialize)]
 pub struct AdminDocTypeView {
@@ -498,6 +501,8 @@ pub async fn doc_types_store(session: Session, request: Request) -> laravel::Res
                 input_mode: input_mode.as_str(),
                 schema_json: schema_json,
                 is_active: true,
+                family: slug.clone(),
+                version: 1,
                 created_at: now.clone(),
                 updated_at: now.clone(),
             },
@@ -512,13 +517,16 @@ pub async fn doc_types_store(session: Session, request: Request) -> laravel::Res
                 id,
                 &format!("{slug}.typ"),
                 "typst",
+                STARTER_LABEL,
                 STARTER_D2P_TYPST.as_bytes().to_vec(),
             )
             .await;
         }
         OutputFormat::Docx => {
             if let Ok(bytes) = build_starter_docx() {
-                let _ = save_new_template(id, &format!("{slug}.docx"), "docx", bytes).await;
+                let _ =
+                    save_new_template(id, &format!("{slug}.docx"), "docx", STARTER_LABEL, bytes)
+                        .await;
             }
         }
     }
@@ -678,9 +686,11 @@ pub async fn templates_upload(
         return Ok(Redirect::to(format!("/admin/doc-types/{doc_type_id}")));
     }
 
-    let version = save_new_template(doc_type_id, &filename, tpl_format, bytes.to_vec())
-        .await
-        .map_err(|e| laravel::Error::msg(e.to_string()))?;
+    let label = label_from_filename(&filename);
+    let (_, version) =
+        save_new_template(doc_type_id, &filename, tpl_format, &label, bytes.to_vec())
+            .await
+            .map_err(|e| laravel::Error::msg(e.to_string()))?;
 
     let should_sync = form
         .sync_format
@@ -730,9 +740,11 @@ pub async fn templates_save_typst(
         format!("{raw_name}.typ")
     };
 
-    let version = save_new_template(doc_type_id, &filename, "typst", source.as_bytes().to_vec())
-        .await
-        .map_err(|e| laravel::Error::msg(e.to_string()))?;
+    let label = label_from_filename(&filename);
+    let (_, version) =
+        save_new_template(doc_type_id, &filename, "typst", &label, source.as_bytes().to_vec())
+            .await
+            .map_err(|e| laravel::Error::msg(e.to_string()))?;
 
     session.flash(
         "flash_ok",

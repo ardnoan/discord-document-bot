@@ -67,7 +67,7 @@ async fn default_minimal_free_d2p_flow(app: Application) -> laravel::Result<()> 
     let spawned_count = laravel::task::spawn(async { db::table("doc_types").count().await })
         .await
         .expect("spawn join")?;
-    assert_eq!(spawned_count, 1);
+    assert_eq!(spawned_count, 2); // D2P v1 + v2
 
     // Unauthorized user rejected with their ID
     let unauth = json!({
@@ -252,7 +252,7 @@ async fn web_admin_pages_and_inline_typst_editor_work(app: Application) -> larav
             ("schema_text", ""),
         ])
         .await
-        .assert_redirect_to("/admin/doc-types/2");
+        .assert_redirect_to("/admin/doc-types/3"); // ids 1 and 2 = D2P v1 and v2
 
     // Update whitelist creator name and ensure bot interaction preserves it
     app.post("/admin/users/1/name")
@@ -477,4 +477,145 @@ async fn successful_login_clears_attempts(app: Application) {
     for _ in 0..5 {
         assert_wrong_password(&post_login(&app, "wrong").await);
     }
+}
+
+async fn doc_type_id_by_slug(slug: &str) -> laravel::Result<i64> {
+    let id: Option<i64> = db::table("doc_types")
+        .filter(col("slug").eq(slug))
+        .value("id")
+        .await?;
+    Ok(id.unwrap_or_else(|| panic!("doc type `{slug}` missing")))
+}
+
+async fn active_labels(doc_type_id: i64, format: &str) -> laravel::Result<Vec<String>> {
+    #[derive(db::FromRow)]
+    struct LabelRow {
+        label: Option<String>,
+    }
+    let rows: Vec<LabelRow> = db::table("doc_templates")
+        .select(["label"])
+        .filter(
+            col("doc_type_id").eq(doc_type_id)
+                & col("format").eq(format)
+                & col("is_active").eq(true),
+        )
+        .order_by(col("id").asc())
+        .get()
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| r.label.unwrap_or_default())
+        .collect())
+}
+
+#[laravel::test]
+async fn fresh_install_seeds_d2p_v1_and_v2(_app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+
+    #[derive(db::FromRow)]
+    struct VersionRow {
+        family: Option<String>,
+        version: i32,
+        is_active: bool,
+        output_format: String,
+    }
+    let v1: VersionRow = db::table("doc_types")
+        .select(["family", "version", "is_active", "output_format"])
+        .filter(col("slug").eq("d2p"))
+        .first()
+        .await?
+        .expect("d2p v1");
+    assert_eq!(v1.family.as_deref(), Some("d2p"));
+    assert_eq!(v1.version, 1);
+
+    let v2: VersionRow = db::table("doc_types")
+        .select(["family", "version", "is_active", "output_format"])
+        .filter(col("slug").eq("d2p-v2"))
+        .first()
+        .await?
+        .expect("d2p v2");
+    assert_eq!(v2.family.as_deref(), Some("d2p"));
+    assert_eq!(v2.version, 2);
+    assert!(v2.is_active);
+    assert_eq!(v2.output_format, "pdf");
+
+    let v1_id = doc_type_id_by_slug("d2p").await?;
+    let v2_id = doc_type_id_by_slug("d2p-v2").await?;
+    assert_eq!(
+        active_labels(v1_id, "typst").await?,
+        vec!["Foto saja (3 per halaman)"]
+    );
+    assert_eq!(active_labels(v2_id, "typst").await?, vec!["Nama + tanggal"]);
+
+    let types_before = db::table("doc_types").count().await?;
+    let templates_before = db::table("doc_templates").count().await?;
+    seeder::ensure_seeded().await?;
+    assert_eq!(db::table("doc_types").count().await?, types_before);
+    assert_eq!(db::table("doc_templates").count().await?, templates_before);
+    assert_eq!(types_before, 2);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn seeder_keeps_admin_labels(_app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let v1_id = doc_type_id_by_slug("d2p").await?;
+
+    db::table("doc_templates")
+        .filter(col("doc_type_id").eq(v1_id) & col("format").eq("typst"))
+        .update(values! { label: "Custom" })
+        .await?;
+    seeder::ensure_seeded().await?;
+
+    assert_eq!(active_labels(v1_id, "typst").await?, vec!["Custom"]);
+    Ok(())
+}
+
+#[laravel::test]
+async fn upload_replaces_only_same_label(_app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let v1_id = doc_type_id_by_slug("d2p").await?;
+    let src = b"#import sys: inputs\n".to_vec();
+
+    let (same_id, same_ver) = bot_handler::save_new_template(
+        v1_id,
+        "foto.typ",
+        "typst",
+        "Foto saja (3 per halaman)",
+        src.clone(),
+    )
+    .await?;
+    assert_eq!(same_ver, 2);
+    assert_eq!(
+        active_labels(v1_id, "typst").await?,
+        vec!["Foto saja (3 per halaman)"]
+    );
+    let active_id: Option<i64> = db::table("doc_templates")
+        .filter(
+            col("doc_type_id").eq(v1_id) & col("format").eq("typst") & col("is_active").eq(true),
+        )
+        .value("id")
+        .await?;
+    assert_eq!(active_id, Some(same_id));
+
+    bot_handler::save_new_template(v1_id, "lain.typ", "typst", "Lain", src).await?;
+    assert_eq!(
+        active_labels(v1_id, "typst").await?,
+        vec!["Foto saja (3 per halaman)", "Lain"]
+    );
+
+    assert_eq!(
+        bot_handler::label_from_filename("d2p_starter.typ"),
+        "d2p_starter"
+    );
+    assert_eq!(
+        bot_handler::label_from_filename("laporan.v2.docx"),
+        "laporan.v2"
+    );
+    assert_eq!(
+        bot_handler::label_from_filename("tanpa-ekstensi"),
+        "tanpa-ekstensi"
+    );
+    Ok(())
 }
