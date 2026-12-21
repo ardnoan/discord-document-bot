@@ -315,11 +315,11 @@ async fn web_admin_pages_and_inline_typst_editor_work(app: Application) -> larav
         .await?;
     let dash = app.get("/admin").with_session(sess.clone()).await;
     dash.assert_ok();
-    assert!(dash.text().contains("Rata-rata Breakdown Waktu Proses"));
+    assert!(dash.text().contains("Rata-rata waktu per tahap"));
     let logs = app.get("/admin/logs").with_session(sess.clone()).await;
     logs.assert_ok();
-    assert!(logs.text().contains("Bottleneck: download"));
-    assert!(logs.text().contains("dl 2100ms"));
+    assert!(logs.text().contains("Terlama: unduh"));
+    assert!(logs.text().contains("unduh 2100 ms"));
 
     // Save edited Typst template inline -> creates version 2
     app.post("/admin/doc-types/1/templates/typst")
@@ -352,7 +352,7 @@ async fn weak_admin_password_locks_login(app: Application) {
         .await
         .assert_ok()
         .assert_see(WEAK_ADMIN_PASSWORD_MESSAGE)
-        .assert_dont_see("Masuk ke Dashboard");
+        .assert_dont_see_html("name=\"password\"");
 
     app.post("/admin/login")
         .form(&[("password", "admin123")])

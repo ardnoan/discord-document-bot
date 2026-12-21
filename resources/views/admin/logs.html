@@ -1,92 +1,82 @@
 {% extends "layouts.admin" %}
-{% block title %}Riwayat Log{% endblock %}
+{% block title %}Log{% endblock %}
 {% block content %}
+  {% set stage_names = {"download": "unduh", "process": "proses", "render": "render", "upload": "kirim", "none": "-"} %}
   <div class="page-head">
     <div>
-      <h1 class="page-title">Riwayat Generate &amp; Breakdown Performa</h1>
-      <p class="page-sub">Analisis lengkap waktu tiap tahap: download dari Discord CDN, proses/kompres gambar, render dokumen, hingga kirim balik ke Discord.</p>
+      <h1 class="page-title">Log</h1>
+      <p class="page-sub">100 dokumen terakhir beserta waktu tiap tahap, supaya tahap yang paling lama mudah ditemukan.</p>
     </div>
   </div>
 
-  <div class="card" style="padding:14px 20px;">
-    <div class="timing-legend" style="font-size:12.5px; gap:18px;">
-      <span><span class="legend-dot seg-dl"></span><strong>download</strong> = Unduh gambar dari CDN Discord</span>
-      <span><span class="legend-dot seg-proc"></span><strong>process</strong> = Decode, resize, kompres JPEG</span>
-      <span><span class="legend-dot seg-render"></span><strong>render</strong> = Compile PDF Typst / ZIP DOCX</span>
-      <span><span class="legend-dot seg-upload"></span><strong>upload</strong> = Kirim file jadi ke Discord</span>
-    </div>
-  </div>
+  <section class="box">
+    <h2>Arti warna</h2>
+    <ul class="legend" style="margin-top: 0;">
+      <li><span class="sw dl"></span><span><strong>unduh</strong>: ambil foto dari CDN Discord</span></li>
+      <li><span class="sw proc"></span><span><strong>proses</strong>: decode, ubah ukuran, kompres JPEG</span></li>
+      <li><span class="sw render"></span><span><strong>render</strong>: compile PDF Typst atau susun DOCX</span></li>
+      <li><span class="sw up"></span><span><strong>kirim</strong>: unggah dokumen jadi ke Discord</span></li>
+    </ul>
+  </section>
 
-  <div class="card">
+  <section class="box">
+    <h2>Riwayat dokumen ({{ logs | length }})</h2>
     {% if logs %}
       <div class="table-wrap">
         <table>
           <thead>
             <tr>
               <th>ID</th>
-              <th>Dibuat Oleh</th>
+              <th>Dibuat oleh</th>
               <th>Dokumen</th>
               <th>Format</th>
-              <th>Total &amp; Breakdown Tahap</th>
+              <th>Waktu per tahap</th>
               <th>Status</th>
             </tr>
           </thead>
           <tbody>
             {% for log in logs %}
               <tr>
-                <td><span class="code-chip">#{{ log.id }}</span></td>
+                <td class="mono">#{{ log.id }}</td>
                 <td>
-                  <div class="user-cell">
-                    <div class="avatar">{{ (log.creator_name or log.creator_username or "U")[:1] | upper }}</div>
-                    <div>
-                      <div class="user-name">
-                        {{ log.creator_name or log.creator_username or "Unknown" }}
-                        {% if log.creator_username %}<span class="muted" style="font-weight:400;">(@{{ log.creator_username }})</span>{% endif %}
-                      </div>
-                      <div class="user-sub">{{ log.discord_user_id }}</div>
-                    </div>
-                  </div>
+                  <span class="who">{{ log.creator_name or log.creator_username or "Tanpa nama" }}</span>
+                  {% if log.creator_name and log.creator_username %}<span class="muted">@{{ log.creator_username }}</span>{% endif %}
+                  <span class="who-sub">{{ log.discord_user_id }}</span>
                 </td>
                 <td>
-                  <span class="code-chip">{{ log.doc_type_slug }}</span>
-                  <div class="muted" style="font-size:11.5px; margin-top:4px;">{{ log.photo_count }} foto</div>
+                  <code>{{ log.doc_type_slug }}</code>
+                  <span class="who-sub" style="font-family: inherit;">{{ log.photo_count }} foto</span>
                 </td>
-                <td>
-                  {% if log.output_format == 'pdf' %}
-                    <span class="badge badge-pdf">PDF</span>
-                  {% else %}
-                    <span class="badge badge-docx">DOCX</span>
-                  {% endif %}
-                </td>
-                <td style="min-width:320px;">
-                  <div class="row" style="justify-content:space-between; margin-bottom:4px;">
-                    <span class="mono" style="font-weight:700;">{{ log.duration_ms }} ms</span>
+                <td><span class="tag line">{{ log.output_format }}</span></td>
+                <td style="min-width: 320px;">
+                  <div class="row" style="justify-content: space-between; margin-bottom: 6px;">
+                    <span class="mono"><strong>{{ log.duration_ms }} ms</strong></span>
                     {% if log.metrics %}
-                      <span class="badge badge-warn">Bottleneck: {{ log.metrics.bottleneck }}</span>
+                      <span class="tag warn">Terlama: {{ stage_names[log.metrics.bottleneck] | default(log.metrics.bottleneck) }}</span>
                     {% endif %}
                   </div>
                   {% if log.metrics %}
-                    <div class="timing-bar">
-                      <div class="seg-dl" style="width: {{ log.metrics.pct_download }}%;" title="Download: {{ log.metrics.download_ms }} ms"></div>
-                      <div class="seg-proc" style="width: {{ log.metrics.pct_process }}%;" title="Process: {{ log.metrics.process_ms }} ms"></div>
-                      <div class="seg-render" style="width: {{ log.metrics.pct_render }}%;" title="Render: {{ log.metrics.render_ms }} ms"></div>
-                      <div class="seg-upload" style="width: {{ log.metrics.pct_upload }}%;" title="Upload: {{ log.metrics.upload_ms }} ms"></div>
+                    <div class="bar thin" aria-hidden="true">
+                      <i class="dl" style="width: {{ log.metrics.pct_download }}%;" title="Unduh: {{ log.metrics.download_ms }} ms"></i>
+                      <i class="proc" style="width: {{ log.metrics.pct_process }}%;" title="Proses: {{ log.metrics.process_ms }} ms"></i>
+                      <i class="render" style="width: {{ log.metrics.pct_render }}%;" title="Render: {{ log.metrics.render_ms }} ms"></i>
+                      <i class="up" style="width: {{ log.metrics.pct_upload }}%;" title="Kirim: {{ log.metrics.upload_ms }} ms"></i>
                     </div>
-                    <div class="timing-legend">
-                      <span><span class="legend-dot seg-dl"></span>dl {{ log.metrics.download_ms }}ms ({{ log.metrics.raw_total_kb }}KB)</span>
-                      <span><span class="legend-dot seg-proc"></span>img {{ log.metrics.process_ms }}ms ({{ log.metrics.processed_total_kb }}KB)</span>
-                      <span><span class="legend-dot seg-render"></span>render {{ log.metrics.render_ms }}ms ({{ log.metrics.output_kb }}KB)</span>
-                      <span><span class="legend-dot seg-upload"></span>send {{ log.metrics.upload_ms }}ms</span>
-                    </div>
-                    <div class="muted" style="font-size:11px; margin-top:2px;">db load: {{ log.metrics.db_load_ms }} ms</div>
+                    <ul class="legend small">
+                      <li><span class="sw dl"></span>unduh {{ log.metrics.download_ms }} ms ({{ log.metrics.raw_total_kb }} KB)</li>
+                      <li><span class="sw proc"></span>proses {{ log.metrics.process_ms }} ms ({{ log.metrics.processed_total_kb }} KB)</li>
+                      <li><span class="sw render"></span>render {{ log.metrics.render_ms }} ms ({{ log.metrics.output_kb }} KB)</li>
+                      <li><span class="sw up"></span>kirim {{ log.metrics.upload_ms }} ms</li>
+                      <li>baca DB {{ log.metrics.db_load_ms }} ms</li>
+                    </ul>
                     {% if log.metrics.photos %}
-                      <details class="timing-detail">
-                        <summary>▸ Lihat detail {{ log.metrics.photos | length }} foto</summary>
-                        <table class="photo-mini-table">
+                      <details style="margin-top: 6px;">
+                        <summary>Lihat rincian {{ log.metrics.photos | length }} foto</summary>
+                        <table class="mini">
                           <thead>
                             <tr>
                               <th>#</th>
-                              <th>Download</th>
+                              <th>Unduh</th>
                               <th>Proses</th>
                               <th>Ukuran</th>
                               <th>Resolusi</th>
@@ -98,7 +88,7 @@
                                 <td>{{ p.index }}</td>
                                 <td>{{ p.download_ms }} ms</td>
                                 <td>{{ p.process_ms }} ms</td>
-                                <td>{{ p.raw_kb }}KB → {{ p.out_kb }}KB</td>
+                                <td>{{ p.raw_kb }} KB → {{ p.out_kb }} KB</td>
                                 <td>{{ p.width }}×{{ p.height }}</td>
                               </tr>
                             {% endfor %}
@@ -107,17 +97,17 @@
                       </details>
                     {% endif %}
                   {% else %}
-                    <span class="muted" style="font-size:12px;">Log lama (sebelum fitur breakdown aktif)</span>
+                    <span class="muted">Log lama, dibuat sebelum rincian waktu dicatat.</span>
                   {% endif %}
                   {% if log.error_message %}
-                    <div style="color:var(--err-fg); font-size:12px; margin-top:6px;">{{ log.error_message }}</div>
+                    <p class="err-text">{{ log.error_message }}</p>
                   {% endif %}
                 </td>
                 <td>
                   {% if log.status == 'success' %}
-                    <span class="badge badge-ok">Sukses</span>
+                    <span class="tag on">Sukses</span>
                   {% else %}
-                    <span class="badge badge-err">Error</span>
+                    <span class="tag err">Error</span>
                   {% endif %}
                 </td>
               </tr>
@@ -126,7 +116,7 @@
         </table>
       </div>
     {% else %}
-      <div class="empty"><p>Belum ada riwayat generate.</p></div>
+      <p class="empty">Belum ada dokumen yang dibuat.</p>
     {% endif %}
-  </div>
+  </section>
 {% endblock %}
