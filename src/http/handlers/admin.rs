@@ -4,6 +4,8 @@ use laravel::config::Section;
 use laravel::db::{self, col, values};
 use laravel::http::{Download, UploadedFile};
 use laravel::prelude::*;
+use laravel::rate_limit::{self, Limit};
+use laravel::time::ToSpan;
 use laravel::view::View;
 use serde::Serialize;
 use subtle::ConstantTimeEq;
@@ -248,16 +250,35 @@ pub async fn login_submit(
         session.flash("flash_error", WEAK_ADMIN_PASSWORD_MESSAGE);
         return Ok(Redirect::to("/admin/login"));
     }
+    // While this client IP is over the limit, refuse without checking the password.
+    let limiter_key = format!("admin-login:{}", request.ip());
+    if let Err(too_many) = rate_limit::check(&limiter_key, login_limit()).await? {
+        let wait = too_many.retry_after();
+        let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+        let minutes = seconds.div_ceil(60).max(1);
+        session.flash(
+            "flash_error",
+            format!("Terlalu banyak percobaan login. Coba lagi dalam {minutes} menit."),
+        );
+        return Ok(Redirect::to("/admin/login"));
+    }
     let form = request.parse::<LoginInput>()?;
     let expected = settings.admin_password.trim().as_bytes();
     let provided = form.password.trim().as_bytes();
     if expected.len() == provided.len() && expected.ct_eq(provided).unwrap_u8() == 1 {
+        rate_limit::clear(&limiter_key).await?;
         session.put("admin_authed", true);
         session.regenerate()?;
         return Ok(Redirect::to("/admin"));
     }
+    rate_limit::hit(&limiter_key, login_limit()).await?;
     session.flash("flash_error", "Password admin salah.");
     Ok(Redirect::to("/admin/login"))
+}
+
+/// Failed admin logins allowed per client IP: 5 every 15 minutes.
+fn login_limit() -> Limit {
+    Limit::per(5, 15.minutes())
 }
 
 pub async fn logout(session: Session) -> laravel::Result<Redirect> {

@@ -7,6 +7,7 @@ use app::services::discord::{
 use app::services::seeder;
 use ed25519_dalek::{Signer, SigningKey};
 use laravel::db::{self, col, values};
+use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use serde_json::{Value, json};
 
@@ -392,4 +393,61 @@ async fn admin_password_with_surrounding_spaces_logs_in(app: Application) {
         .await
         .assert_redirect_to("/admin")
         .assert_session_has("admin_authed", true);
+}
+
+// 5 attempts per 15 minutes gives one attempt back every 3 minutes.
+const LOGIN_THROTTLED_MESSAGE: &str = "Terlalu banyak percobaan login. Coba lagi dalam 3 menit.";
+
+async fn post_login(app: &Application, password: &str) -> TestResponse {
+    app.post("/admin/login")
+        .form(&[("password", password)])
+        .await
+}
+
+fn assert_wrong_password(response: &TestResponse) {
+    response
+        .assert_redirect_to("/admin/login")
+        .assert_session_has("flash_error", "Password admin salah.")
+        .assert_session_missing("admin_authed");
+}
+
+fn assert_login_throttled(response: &TestResponse) {
+    response
+        .assert_redirect_to("/admin/login")
+        .assert_session_has("flash_error", LOGIN_THROTTLED_MESSAGE)
+        .assert_session_missing("admin_authed");
+}
+
+#[laravel::test]
+async fn admin_login_is_throttled_per_ip(app: Application) {
+    for _ in 0..5 {
+        assert_wrong_password(&post_login(&app, "wrong").await);
+    }
+
+    // Locked: even the correct password is not checked.
+    assert_login_throttled(&post_login(&app, "test-admin-pw").await);
+
+    // A spoofed X-Forwarded-For does not change the client IP, because no proxy is trusted.
+    let spoofed = app
+        .post("/admin/login")
+        .header("x-forwarded-for", "1.2.3.4")
+        .form(&[("password", "test-admin-pw")])
+        .await;
+    assert_login_throttled(&spoofed);
+}
+
+#[laravel::test]
+async fn successful_login_clears_attempts(app: Application) {
+    for _ in 0..4 {
+        assert_wrong_password(&post_login(&app, "wrong").await);
+    }
+
+    post_login(&app, "test-admin-pw")
+        .await
+        .assert_redirect_to("/admin")
+        .assert_session_has("admin_authed", true);
+
+    for _ in 0..5 {
+        assert_wrong_password(&post_login(&app, "wrong").await);
+    }
 }
