@@ -9,6 +9,19 @@ use crate::domain::clock::DocTimestamp;
 /// Pola nama file bawaan kalau schema tidak menentukan `filename_template`.
 pub const DEFAULT_FILENAME_TEMPLATE: &str = "{slug}-{tanggal}-{jam}";
 
+/// Placeholder bawaan nama file; tidak boleh dipakai sebagai kunci isian.
+pub const RESERVED_FIELD_KEYS: &[&str] = &[
+    "slug",
+    "versi",
+    "template",
+    "tanggal",
+    "jam",
+    "pembuat",
+    "username",
+    "date",
+    "date_only",
+];
+
 /// Nilai placeholder nama file yang tidak berasal dari isian dokumen.
 #[derive(Debug, Clone, Copy)]
 pub struct FilenameVars<'a> {
@@ -209,6 +222,13 @@ impl DocSchema {
         let mut field_keys = HashSet::new();
         for f in &self.fields {
             validate_key(&f.key, "field")?;
+            if RESERVED_FIELD_KEYS.contains(&f.key.as_str()) {
+                return Err(SchemaError::Invalid(format!(
+                    "Kunci isian \"{0}\" dipakai untuk placeholder bawaan nama file. \
+                     Pakai nama lain, misalnya \"{0}_kerja\".",
+                    f.key
+                )));
+            }
             if f.label.trim().is_empty() {
                 return Err(SchemaError::Invalid(format!(
                     "Label untuk field '{}' tidak boleh kosong",
@@ -270,7 +290,8 @@ impl DocSchema {
     /// Build a safe output filename from `filename_template` (default `{slug}-{tanggal}-{jam}`).
     ///
     /// Placeholder: `{slug}` `{versi}` `{template}` `{tanggal}` `{jam}` `{pembuat}`
-    /// `{username}`, `{date}` lama (= `{tanggal}-{jam}`), plus kunci isian dokumen.
+    /// `{username}`, `{date}` lama (= `{tanggal}-{jam}`), `{date_only}` lama (= `{tanggal}`),
+    /// plus kunci isian dokumen. Diganti sekali jalan: nilai hasil substitusi tidak diekspansi lagi.
     pub fn render_filename(
         &self,
         vars: &FilenameVars,
@@ -282,20 +303,26 @@ impl DocSchema {
             .as_deref()
             .unwrap_or(DEFAULT_FILENAME_TEMPLATE);
         let date_str = format!("{}-{}", vars.ts.date_file, vars.ts.time_file);
-        let mut out = tpl
-            .replace("{slug}", vars.slug)
-            .replace("{versi}", &vars.versi.to_string())
-            .replace("{template}", vars.template)
-            .replace("{tanggal}", &vars.ts.date_file)
-            .replace("{jam}", &vars.ts.time_file)
-            .replace("{pembuat}", vars.pembuat)
-            .replace("{username}", vars.username)
-            .replace("{date}", &date_str);
-        for (k, v) in fields {
-            out = out.replace(&format!("{{{k}}}"), v);
-        }
-        let re_unused = Regex::new(r"\{[a-zA-Z0-9_-]+\}").expect("valid regex");
-        out = re_unused.replace_all(&out, "").to_string();
+        let versi = vars.versi.to_string();
+        let re_placeholder = Regex::new(r"\{([a-zA-Z0-9_-]+)\}").expect("valid regex");
+        let out = re_placeholder.replace_all(tpl, |caps: &regex::Captures| {
+            let name = &caps[1];
+            let builtin = match name {
+                "slug" => Some(vars.slug),
+                "versi" => Some(versi.as_str()),
+                "template" => Some(vars.template),
+                "tanggal" | "date_only" => Some(vars.ts.date_file.as_str()),
+                "jam" => Some(vars.ts.time_file.as_str()),
+                "pembuat" => Some(vars.pembuat),
+                "username" => Some(vars.username),
+                "date" => Some(date_str.as_str()),
+                _ => None,
+            };
+            builtin
+                .or_else(|| fields.get(name).map(String::as_str))
+                .unwrap_or("")
+                .to_string()
+        });
 
         let sanitized: String = out
             .chars()
@@ -308,17 +335,20 @@ impl DocSchema {
             })
             .collect();
         let re_dash = Regex::new(r"-+").expect("valid regex");
-        let base = re_dash
-            .replace_all(&sanitized, "-")
-            .trim_matches('-')
-            .to_string();
+        let collapsed = re_dash.replace_all(&sanitized, "-");
+        // Semua karakter ASCII di sini, jadi potong per byte aman.
+        let cut = |s: &str| {
+            s[..s.len().min(80)]
+                .trim_end_matches(['-', '_'])
+                .to_string()
+        };
+        let base = cut(collapsed.trim_matches('-'));
         let final_base = if base.is_empty() {
-            format!("{}-{date_str}", vars.slug)
+            cut(&format!("{}-{date_str}", vars.slug))
         } else {
             base
         };
-        let max_len = final_base.len().min(80);
-        format!("{}.{}", &final_base[..max_len], ext)
+        format!("{final_base}.{ext}")
     }
 }
 
@@ -408,6 +438,64 @@ photo_sections:
         let ts = sample_ts();
         let name = schema.render_filename(&sample_vars("d2p", &ts), &fields, "pdf");
         assert_eq!(name, "d2p-Billing-API-v2-1.pdf");
+
+        let long = DocSchema {
+            filename_template: Some("{project_name}".into()),
+            ..Default::default()
+        };
+        let mut fields = BTreeMap::new();
+        fields.insert("project_name".into(), format!("{}_-x", "a".repeat(78)));
+        let name = long.render_filename(&sample_vars("d2p", &ts), &fields, "pdf");
+        assert_eq!(name, format!("{}.pdf", "a".repeat(78)));
+
+        fields.insert("project_name".into(), "___".into());
+        let name = long.render_filename(&sample_vars("d2p", &ts), &fields, "pdf");
+        assert_eq!(name, "d2p-21-12-2026-14-19.pdf");
+    }
+
+    #[test]
+    fn reserved_field_keys_are_rejected() {
+        for key in [
+            "slug",
+            "versi",
+            "template",
+            "tanggal",
+            "jam",
+            "pembuat",
+            "username",
+            "date",
+            "date_only",
+        ] {
+            let json = format!(r#"{{"fields": [{{"key": "{key}", "label": "X"}}]}}"#);
+            let err = DocSchema::from_json(&json).unwrap_err().to_string();
+            assert!(
+                err.contains(&format!(
+                    "Kunci isian \"{key}\" dipakai untuk placeholder bawaan"
+                )),
+                "{key}: {err}"
+            );
+        }
+        let ok = r#"{"fields": [{"key": "tanggal_kerja", "label": "Tanggal Kerja"}]}"#;
+        assert!(DocSchema::from_json(ok).is_ok());
+    }
+
+    #[test]
+    fn placeholder_values_are_not_reexpanded() {
+        let ts = sample_ts();
+        let schema = DocSchema {
+            filename_template: Some("{pembuat}-{catatan}".into()),
+            ..Default::default()
+        };
+        let mut fields = BTreeMap::new();
+        fields.insert("catatan".into(), "{jam}".into());
+        let vars = FilenameVars {
+            pembuat: "{date}",
+            ..sample_vars("d2p", &ts)
+        };
+        assert_eq!(
+            schema.render_filename(&vars, &fields, "pdf"),
+            "date-jam.pdf"
+        );
     }
 
     fn sample_ts() -> DocTimestamp {
@@ -456,6 +544,15 @@ photo_sections:
         assert_eq!(
             legacy.render_filename(&sample_vars("d2p", &ts), &fields, "pdf"),
             "21-12-2026-14-19.pdf"
+        );
+
+        let date_only = DocSchema {
+            filename_template: Some("{slug}-{date_only}".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            date_only.render_filename(&sample_vars("d2p", &ts), &fields, "pdf"),
+            "d2p-21-12-2026.pdf"
         );
 
         let user = DocSchema {
