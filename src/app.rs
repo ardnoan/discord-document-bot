@@ -2,7 +2,8 @@ use laravel::foundation::ApplicationBuilder;
 use laravel::prelude::*;
 
 use crate::config::services::{
-    BotSettings, WEAK_ADMIN_PASSWORD_MESSAGE, admin_password_is_weak, parse_trusted_proxies,
+    BotSettings, WEAK_ADMIN_PASSWORD_MESSAGE, admin_password_is_weak, invalid_trusted_proxy,
+    parse_trusted_proxies,
 };
 use crate::routes;
 use crate::services::{discord_gateway, seeder};
@@ -16,10 +17,10 @@ pub fn configure() -> ApplicationBuilder {
             // Only trust `X-Forwarded-*` from the proxies in TRUSTED_PROXIES (`*` on Render / Koyeb).
             // Empty = trust none, so clients can't spoof their IP on direct hosting (Wispbyte).
             let proxies = parse_trusted_proxies(&config.section::<BotSettings>().trusted_proxies);
-            if !proxies.is_empty()
-                && let Err(error) = middleware.try_trust_proxies(&proxies)
-            {
-                tracing::warn!("TRUSTED_PROXIES tidak valid, tidak ada proxy yang dipercaya: {error}");
+            // On an invalid entry nothing is trusted. This runs before logging starts, so the
+            // warning is logged in `booted` instead (see `invalid_trusted_proxy`).
+            if !proxies.is_empty() {
+                let _ = middleware.try_trust_proxies(&proxies);
             }
         })
         .with_routing(|routing, _| {
@@ -40,6 +41,14 @@ pub fn configure() -> ApplicationBuilder {
             if is_serve_process() && admin_password_is_weak(&settings.admin_password) {
                 // The bot keeps running; only /admin login is locked (see admin::login_submit).
                 tracing::warn!("{WEAK_ADMIN_PASSWORD_MESSAGE}");
+            }
+            if is_serve_process()
+                && let Some(entry) =
+                    invalid_trusted_proxy(&parse_trusted_proxies(&settings.trusted_proxies))
+            {
+                tracing::warn!(
+                    "TRUSTED_PROXIES tidak valid (\"{entry}\"), tidak ada proxy yang dipercaya. Pisahkan dengan koma, contoh: 10.0.0.0/8,*"
+                );
             }
             if settings.enable_gateway && !settings.token.trim().is_empty() && is_serve_process() {
                 tracing::info!("DISCORD_ENABLE_GATEWAY=true — starting background Gateway listener");

@@ -26,6 +26,7 @@ pub fn configure() -> ApplicationBuilder {
             ("BOT_OPEN_ACCESS", "false"),
             ("BOOTSTRAP_ADMIN_DISCORD_ID", "809545341077946398"),
             ("ADMIN_PASSWORD", "test-admin-pw"),
+            ("TRUSTED_PROXIES", ""),
         ])
         .refresh_database()
 }

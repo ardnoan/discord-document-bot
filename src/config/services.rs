@@ -1,4 +1,5 @@
 use laravel::config::Section;
+use laravel::http::MiddlewareConfig;
 
 #[derive(Clone, Section)]
 pub struct BotSettings {
@@ -65,9 +66,27 @@ pub fn parse_trusted_proxies(raw: &str) -> Vec<String> {
         .collect()
 }
 
+/// The first entry of `TRUSTED_PROXIES` that laravel-rust rejects (not `*`, an IP address,
+/// or a network such as `10.0.0.0/8`), or `None` when the whole list is accepted.
+/// Uses the framework's own parser, so it accepts exactly what `try_trust_proxies` accepts.
+pub fn invalid_trusted_proxy(proxies: &[String]) -> Option<String> {
+    let accepts = |proxies: &[String]| {
+        MiddlewareConfig::default()
+            .try_trust_proxies(proxies)
+            .is_ok()
+    };
+    if accepts(proxies) {
+        return None;
+    }
+    proxies
+        .iter()
+        .find(|proxy| !accepts(std::slice::from_ref(proxy)))
+        .cloned()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{admin_password_is_weak, parse_trusted_proxies};
+    use super::{admin_password_is_weak, invalid_trusted_proxy, parse_trusted_proxies};
 
     #[test]
     fn weak_admin_passwords_are_rejected() {
@@ -89,5 +108,20 @@ mod tests {
             parse_trusted_proxies(" 10.0.0.0/8 , ,*"),
             ["10.0.0.0/8", "*"]
         );
+    }
+
+    #[test]
+    fn invalid_trusted_proxies_are_detected() {
+        let check = |proxies: &[&str]| {
+            invalid_trusted_proxy(&proxies.iter().map(|p| p.to_string()).collect::<Vec<_>>())
+        };
+        assert_eq!(check(&["10.0.0.0/8", "*"]), None);
+        assert_eq!(check(&["192.168.1.1"]), None);
+        assert_eq!(
+            check(&["10.0.0.0/8;10.1.0.0/16"]).as_deref(),
+            Some("10.0.0.0/8;10.1.0.0/16")
+        );
+        assert_eq!(check(&["bad", "*"]).as_deref(), Some("bad"));
+        assert_eq!(check(&[]), None);
     }
 }
