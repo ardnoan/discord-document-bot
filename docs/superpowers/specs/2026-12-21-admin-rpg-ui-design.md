@@ -204,7 +204,12 @@ menambah jenis balasan, bukan mengubah route.
     mendapat 429 dengan pesan "Preview lain sedang dibuat, coba lagi sebentar";
   - **batas render bersama**: bot dan preview berbagi 2 slot render (`services::render_limit`).
     Pembuatan dokumen oleh bot menunggu slot kosong; preview langsung mendapat 429 "Server
-    sedang membuat dokumen lain, coba lagi sebentar" kalau kedua slot terpakai;
+    sedang membuat dokumen lain, coba lagi sebentar" kalau kedua slot terpakai.
+    Bot menunggu slot paling lama 60 detik ("Server sedang sibuk membuat dokumen lain. Coba lagi
+    sebentar.") dan menunggu render paling lama 120 detik ("Dokumen terlalu lama disusun. Periksa
+    template lewat Preview di admin."); draft lalu kembali bisa dibuat lewat "Coba lagi". Thread
+    render bot tidak bisa dibunuh, jadi render yang macet tetap memegang slotnya sampai selesai
+    atau server di-restart, dan dicatat sebagai error dengan slug dokumen dan id template;
   - **preview dirender di proses terpisah**: server menjalankan binary yang sama dengan perintah
     tersembunyi `preview:render`. Permintaan (template Typst atau Word dalam base64, schema,
     data versi, jumlah foto, waktu, label template) dikirim sebagai JSON lewat stdin; hasilnya

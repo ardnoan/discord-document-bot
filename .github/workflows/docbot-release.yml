@@ -35,6 +35,16 @@ jobs:
       - name: Build
         run: cargo build --release --locked --bin discord-doc-bot
 
+      # Laptop pengembang memakai Windows, sedangkan batas memori dan CPU proses preview hanya
+      # aktif di Linux. Mode release supaya pemakaian memorinya sama dengan produksi. Kalau
+      # gagal, release tidak terbit dan server tetap memakai build lama.
+      - name: Test
+        run: cargo test --release --locked
+
+      # Angka VmPeak/VmHWM/VmData preview biasa, untuk menilai PREVIEW_MEMORY_LIMIT_MB.
+      - name: Preview memory usage
+        run: cargo test --release --locked --test e2e_bot_flow preview_limits::memory_usage -- --exact --nocapture
+
       - name: Package
         run: |
           mkdir -p dist/docbot/resources dist/docbot/storage/app

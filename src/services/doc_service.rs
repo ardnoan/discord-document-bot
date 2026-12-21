@@ -336,37 +336,28 @@ pub async fn generate_document_for_session(
         .clone()
         .unwrap_or_else(|| template.filename.clone());
 
-    // 4. Document render (PDF Typst or DOCX XML ZIP). Waits for a shared render slot (also used
-    // by admin previews); the slot moves into the render thread, so it is released only when the
-    // render really finishes.
+    // 4. Document render (PDF Typst or DOCX XML ZIP), in a render slot shared with admin previews.
+    // Waiting for the slot and for the render are both time-limited (see `render_limit`).
     let t_render = Instant::now();
+    let ctx_clone = ctx.clone();
     let doc_bytes = match format {
         OutputFormat::Pdf => {
             let tpl_str = String::from_utf8(template.content_bytes)
                 .map_err(|e| lerr(format!("Template Typst (.typ) bukan teks UTF-8 valid: {e}")))?;
-            let ctx_clone = ctx.clone();
-            let slot = render_limit::acquire().await;
-            tokio::task::spawn_blocking(move || {
-                let _slot = slot;
+            render_limit::run_render(&doc_type.slug, template_id, move || {
                 render_typst_pdf(&tpl_str, &ctx_clone)
             })
-                .await
-                .map_err(|e| lerr(format!("Task PDF render panik: {e}")))?
-                .map_err(lerr)?
+            .await
         }
         OutputFormat::Docx => {
             let tpl_bytes = template.content_bytes;
-            let ctx_clone = ctx.clone();
-            let slot = render_limit::acquire().await;
-            tokio::task::spawn_blocking(move || {
-                let _slot = slot;
+            render_limit::run_render(&doc_type.slug, template_id, move || {
                 render_docx(&tpl_bytes, &ctx_clone)
             })
-                .await
-                .map_err(|e| lerr(format!("Task DOCX render panik: {e}")))?
-                .map_err(lerr)?
+            .await
         }
-    };
+    }
+    .map_err(lerr)?;
     metrics.render_ms = t_render.elapsed().as_millis() as i64;
     metrics.output_kb = to_kb(doc_bytes.len());
     metrics.total_ms = started.elapsed().as_millis() as i64;

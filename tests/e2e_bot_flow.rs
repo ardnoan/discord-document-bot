@@ -3643,13 +3643,23 @@ async fn render_typst_preview(source: &str, photos: usize) -> Result<Vec<u8>, pr
 /// POST a preview. Bot generations in parallel tests can briefly take every shared render slot;
 /// wait for one instead of failing on that 429.
 async fn post_preview(app: &Application, url: &str, form: Vec<(&'static str, String)>) -> TestResponse {
-    for _ in 0..200 {
+    post_preview_timed(app, url, form).await.0
+}
+
+/// [`post_preview`], with how long the answered request took. Waiting for a slot is not counted.
+async fn post_preview_timed(
+    app: &Application,
+    url: &str,
+    form: Vec<(&'static str, String)>,
+) -> (TestResponse, std::time::Duration) {
+    for _ in 0..600 {
+        let started = std::time::Instant::now();
         let resp = app.post(url).with_session(admin_session()).form(&form).await;
         if resp.status() == 429 && preview_error_of(&resp) == preview::RENDER_BUSY_MESSAGE {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             continue;
         }
-        return resp;
+        return (resp, started.elapsed());
     }
     panic!("render slots stayed busy");
 }
@@ -3954,15 +3964,15 @@ async fn preview_child_is_killed_on_timeout(app: Application) -> laravel::Result
     let url = format!("/admin/doc-types/{v1_id}/preview");
     let timeout = std::time::Duration::from_secs(3);
     preview::set_timeout_for_tests(Some(timeout));
-    // CPU-heavy, memory-light: 100 million loop steps.
-    let heavy = "#let n = 0\n#for i in range(10000) { for j in range(10000) { n += 1 } }\n#n";
-    let started = std::time::Instant::now();
-    let resp = post_preview(&app, &url, preview_form(tpl, &[("template_source", heavy)])).await;
-    let took = started.elapsed();
+    // CPU-heavy, memory-light: 10^12 loop steps, so it never ends by itself on any machine.
+    let heavy = "#let n = 0\n#for i in range(10000) { for j in range(10000) { for k in range(10000) { n += 1 } } }\n#n";
+    let (resp, took) =
+        post_preview_timed(&app, &url, preview_form(tpl, &[("template_source", heavy)])).await;
     preview::set_timeout_for_tests(None);
     resp.assert_status(504);
     assert_eq!(preview_error_of(&resp), preview::TIMEOUT_MESSAGE);
-    assert!(took < timeout + std::time::Duration::from_secs(5), "{took:?}");
+    // Stopped at the 3 s set here, not at the default 20 s; wide margin for slow CI runners.
+    assert!(took >= timeout && took < timeout + std::time::Duration::from_secs(12), "{took:?}");
     // The child was killed and reaped before the 504: the preview gate is free right away.
     assert!(preview::try_hold_lock().is_some(), "preview gate still held after the kill");
     post_preview(&app, &url, preview_form(tpl, &[("template_source", "Halo")]))

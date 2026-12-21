@@ -2053,4 +2053,86 @@ mod tests {
         assert!(!content.contains("tetap tersimpan"), "{content}");
         assert!(rows.is_empty());
     }
+
+    /// Busy slots and a render that takes too long both end like any other failure: the draft is
+    /// collecting again and the message offers "Coba lagi".
+    #[laravel::test(app = crate::testing::create)]
+    async fn render_timeouts_release_the_draft_for_a_retry(_app: laravel::Application) -> Result<()> {
+        use crate::services::render_limit::{self, RenderTimeouts};
+        use std::time::Duration;
+        let _serial = render_limit::SLOT_TESTS.lock().await;
+        crate::services::seeder::ensure_seeded().await?;
+        let doc_type_id: Option<i64> = db::table("doc_types")
+            .filter(col("slug").eq("d2p"))
+            .value("id")
+            .await?;
+        let user: DiscordUser = serde_json::from_value(
+            serde_json::json!({ "id": "809545341077946398", "username": "ardnoan" }),
+        )
+        .unwrap();
+        let now = laravel::now();
+        let session_id: i64 = db::table("doc_sessions")
+            .insert_get_id(
+                values! {
+                    discord_user_id: user.id.clone(),
+                    doc_type_id: doc_type_id.expect("seeded d2p"),
+                    status: STATUS_GENERATING,
+                    current_step_key: Option::<String>::None,
+                    fields_data: "{}",
+                    created_at: now.clone(),
+                    updated_at: now,
+                },
+                "id",
+            )
+            .await?;
+        let claim = CreateDocClaim {
+            session_id,
+            resume_status: STATUS_COLLECTING_PHOTOS.into(),
+        };
+        // Without photos nothing is downloaded, so Discord is never contacted.
+        let dc = DiscordClient::new("t".into(), "1".into());
+        let long = Duration::from_secs(60);
+
+        for (busy, timeouts, expected) in [
+            (
+                true,
+                RenderTimeouts { slot: Duration::from_millis(50), render: long },
+                render_limit::SLOT_TIMEOUT_MESSAGE,
+            ),
+            (
+                false,
+                RenderTimeouts { slot: long, render: Duration::from_millis(1) },
+                render_limit::RENDER_TIMEOUT_MESSAGE,
+            ),
+        ] {
+            let slots: Vec<_> = std::iter::from_fn(|| busy.then(render_limit::try_acquire)?).collect();
+            let result =
+                render_limit::with_timeouts_for_tests(timeouts, generate_claimed(&dc, &user, &claim))
+                    .await;
+            drop(slots);
+            let failure = result.err().expect("the render must time out");
+            assert_eq!(failure.message, expected);
+            assert!(failure.retryable, "{expected}");
+            let status: Option<String> = db::table("doc_sessions")
+                .filter(col("id").eq(session_id))
+                .value("status")
+                .await?;
+            assert_eq!(status.as_deref(), Some(STATUS_COLLECTING_PHOTOS));
+            let (content, rows) =
+                create_doc_failure_reply(&failure.message, true, failure.retryable, session_id);
+            assert!(content.contains(expected) && content.contains("Coba lagi"), "{content}");
+            assert_eq!(rows[0][0].custom_id, format!("create_doc:{session_id}"));
+
+            db::table("doc_sessions")
+                .filter(col("id").eq(session_id))
+                .update(values! { status: STATUS_GENERATING })
+                .await?;
+        }
+        render_limit::wait_until_idle().await;
+
+        // The same draft renders once there is time and a slot.
+        let (doc, _) = generate_claimed(&dc, &user, &claim).await.map_err(|f| lerr(f.message))?;
+        assert!(doc.bytes.starts_with(b"%PDF"));
+        Ok(())
+    }
 }
