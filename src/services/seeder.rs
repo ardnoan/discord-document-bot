@@ -143,6 +143,12 @@ async fn seed_fresh_install(tx: &mut Transaction<'_>) -> laravel::Result<()> {
 /// seed. Skipped on an empty `doc_types` table (a fresh install, where the seeder creates v1
 /// first) and when slug `d2p-v2` or (family `d2p`, version 2) already exists. Created even when
 /// v1 was deleted.
+///
+/// **Frozen migration data:** this function, `resources/templates/d2p_v2.typ` and
+/// `resources/templates/d2p_schema.yaml` (with [`D2P_V2_TYPST_LABEL`]) are what migration
+/// `2026_12_21_000001` writes. Treat them as frozen: a change alters what installs that have not
+/// run that migration yet receive, while installs that already ran it keep the old data. Ship a
+/// new migration for a deliberate change instead.
 pub async fn create_d2p_v2_if_missing(tx: &mut Transaction<'_>) -> laravel::Result<bool> {
     let total = laravel::db::query!(tx, "SELECT COUNT(*) FROM doc_types")
         .scalar::<i64>()
@@ -185,11 +191,12 @@ pub async fn create_d2p_v2_if_missing(tx: &mut Transaction<'_>) -> laravel::Resu
     .ok_or_else(|| laravel::Error::msg("Insert D2P v2 tidak mengembalikan id"))?;
 
     let content = STARTER_D2P_V2_TYPST.as_bytes().to_vec();
+    let label = D2P_V2_TYPST_LABEL;
     laravel::db::query!(
         tx,
         "INSERT INTO doc_templates (doc_type_id, version, filename, format, content_bytes, \
          is_active, label, created_at, updated_at) \
-         VALUES ({doc_type_id}, 1, 'd2p_v2.typ', 'typst', {content}, {active}, 'Nama + tanggal', \
+         VALUES ({doc_type_id}, 1, 'd2p_v2.typ', 'typst', {content}, {active}, {label}, \
          {created_at}, {updated_at})"
     )
     .insert()

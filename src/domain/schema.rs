@@ -355,27 +355,30 @@ impl DocSchema {
                 .to_string()
         });
 
-        let sanitized: String = out
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                    c
-                } else {
-                    '-'
-                }
-            })
-            .collect();
+        // Nama utama dan nama cadangan lewat sanitasi yang sama: slug bisa belum tervalidasi
+        // (misalnya dari adaptor platform lain).
         let re_dash = Regex::new(r"-+").expect("valid regex");
-        let collapsed = re_dash.replace_all(&sanitized, "-");
-        // Semua karakter ASCII di sini, jadi potong per byte aman.
-        let cut = |s: &str| {
-            s[..s.len().min(80)]
+        let clean = |raw: &str| -> String {
+            let sanitized: String = raw
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '-'
+                    }
+                })
+                .collect();
+            let collapsed = re_dash.replace_all(&sanitized, "-");
+            let trimmed = collapsed.trim_matches('-');
+            // Semua karakter ASCII di sini, jadi potong per byte aman.
+            trimmed[..trimmed.len().min(80)]
                 .trim_end_matches(['-', '_'])
                 .to_string()
         };
-        let base = cut(collapsed.trim_matches('-'));
+        let base = clean(&out);
         let final_base = if base.is_empty() {
-            cut(&format!("{}-{date_str}", vars.slug))
+            clean(&format!("{}-{date_str}", vars.slug))
         } else {
             base
         };
@@ -645,5 +648,18 @@ photo_sections:
             schema.unknown_filename_placeholders("{slug}-{tangal}-{x}-{tangal}"),
             vec!["tangal".to_string(), "x".to_string()]
         );
+    }
+
+    #[test]
+    fn empty_filename_fallback_is_sanitised() {
+        let ts = sample_ts();
+        let schema = DocSchema {
+            filename_template: Some("{project_name}".into()),
+            ..Default::default()
+        };
+        // An unvalidated slug (e.g. from another platform adapter) in the fallback name.
+        let name = schema.render_filename(&sample_vars("a/b c", &ts), &BTreeMap::new(), "pdf");
+        assert_eq!(name, "a-b-c-21-12-2026-14-19.pdf");
+        assert!(!name.contains('/') && !name.contains(' '), "{name}");
     }
 }
