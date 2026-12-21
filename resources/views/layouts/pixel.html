@@ -268,6 +268,28 @@
     details.advanced[open] > summary { margin-bottom: 14px; }
     textarea.mono { resize: vertical; }
 
+    /* ---- Editor baris isian & bagian foto ---- */
+    [hidden] { display: none !important; }
+    .rows { list-style: none; margin: 0 0 12px; padding: 0; }
+    .erow { padding: 12px 0 14px; border-top: 2px dashed var(--abu-tua); }
+    .erow:first-child { border-top: 0; padding-top: 2px; }
+    .erow-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+    .erow-no { font: 10px/1.4 var(--f-pixel); color: var(--kuning); }
+    .erow-tools { display: flex; gap: 6px; }
+    .btn.icon { min-width: 38px; min-height: 36px; padding: 8px 10px; font-size: 12px; }
+    .erow-fields { display: grid; gap: 0 14px; align-items: end; }
+    .erow-fields.fields { grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr) minmax(0, 1.3fr) auto; }
+    .erow-fields.photo_sections { grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr) minmax(0, .7fr) minmax(0, 1.6fr); }
+    .erow-fields label { margin: 8px 0 6px; }
+    .erow-check label.check { margin: 0; padding: 0 4px 10px 0; white-space: nowrap; }
+    .rows-empty { padding: 0 0 12px; }
+    #fields-editor details.advanced { margin-top: 24px; }
+    .field-hint { margin: 4px 0 0; font-size: 15px; }
+    .sr-only {
+      position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+      overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
+    }
+
     /* ---- Layar sempit ---- */
     @media (max-width: 960px) {
       .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 22px; }
@@ -287,6 +309,8 @@
       .list > li { grid-template-columns: minmax(0, 1fr); }
       .ver-actions { justify-content: flex-start; max-width: none; }
       .btn { white-space: normal; max-width: 100%; }
+      .erow-fields.fields, .erow-fields.photo_sections { grid-template-columns: minmax(0, 1fr); }
+      .erow-check label.check { padding: 12px 0 0; }
     }
     @media (prefers-reduced-motion: reduce) {
       *, *::before, *::after { animation: none !important; transition: none !important; }

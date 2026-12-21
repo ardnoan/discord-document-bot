@@ -37,7 +37,7 @@
       Upload dengan label yang sama mengganti template aktif berlabel itu, label lain menambah template baru.
       Label kosong berarti nama file tanpa ekstensi.
     </p>
-    <form class="upload" method="POST" action="/admin/doc-types/{{ doc.id }}/templates" enctype="multipart/form-data">
+    <form class="upload" method="POST" action="/admin/doc-types/{{ doc.id }}/templates" enctype="multipart/form-data" data-upload-labels="{{ upload_labels }}">
       {{ csrf_field() }}
       <div class="form-grid">
         <div>
@@ -148,7 +148,43 @@
 
   <section class="box" id="fields-editor" aria-labelledby="fields-h">
     <h2 id="fields-h">Isian dan bagian foto</h2>
-    <p class="hint">Isian, bagian foto, dan aturan gambar untuk sementara diubah lewat <a href="#advanced">Mode lanjutan: YAML/JSON</a> di bagian bawah.</p>
+    <p class="hint">Info dokumen, isian yang ditanyakan bot, bagian foto, dan aturan gambar. Pola nama file diatur di panelnya sendiri. Lebih suka teks? Pakai <a href="#advanced">Mode lanjutan: YAML/JSON</a>.</p>
+    <noscript><p class="hint">Editor ini butuh JavaScript. Tanpa JavaScript, ubah isian lewat Mode lanjutan di bagian bawah.</p></noscript>
+    <p class="err-text" id="fields-unreadable" hidden>Schema tersimpan tidak bisa dibaca editor ini. Perbaiki lewat Mode lanjutan di bagian bawah.</p>
+    <div class="dialog err" id="fields-error" role="alert" tabindex="-1" hidden><p></p></div>
+    <form id="fields-form" method="POST" action="/admin/doc-types/{{ doc.id }}" data-fields-editor data-needs-js hidden>
+      {{ csrf_field() }}
+      <div class="form-grid">
+        <div>
+          <label for="fe_name">Nama dokumen</label>
+          <input id="fe_name" name="name" type="text" required value="{{ doc.name }}">
+        </div>
+        <div>
+          <label for="fe_output_format">Format output</label>
+          <select id="fe_output_format" name="output_format" aria-describedby="fe_output_format_h">
+            <option value="pdf" {% if doc.output_format == 'pdf' %}selected{% endif %}>PDF (template Typst)</option>
+            <option value="docx" {% if doc.output_format == 'docx' %}selected{% endif %}>DOCX (template Word)</option>
+          </select>
+          <p class="hint field-hint" id="fe_output_format_h">Versi hanya muncul di /start kalau punya template aktif untuk format ini.</p>
+        </div>
+        <div>
+          <label for="fe_input_mode">Mode input bot</label>
+          <select id="fe_input_mode" name="input_mode">
+            <option value="free" {% if doc.input_mode == 'free' %}selected{% endif %}>Free: langsung upload foto</option>
+            <option value="guided" {% if doc.input_mode == 'guided' %}selected{% endif %}>Guided: isian dan foto per bagian</option>
+          </select>
+        </div>
+        <div>
+          <label for="fe_description">Deskripsi</label>
+          <input id="fe_description" name="description" type="text" value="{{ doc.description or '' }}">
+        </div>
+      </div>
+      {% include "admin.partials.fields_rows" %}
+      <div class="form-actions">
+        <button class="btn" type="submit">Simpan isian</button>
+      </div>
+    </form>
+    <script type="application/json" id="schema-data">{{ schema_data | safe }}</script>
   </section>
 
   <section class="box" id="filename" aria-labelledby="filename-h">
@@ -229,6 +265,24 @@
   </section>
 {% endblock %}
 {% block scripts %}
+{% include "admin.partials.fields_editor_js" %}
+<script>
+  // Upload: label diisi dengan label template aktif terbaru berformat sama dengan file yang dipilih,
+  // atau dikosongkan kalau format itu belum punya template aktif.
+  (function () {
+    var form = document.querySelector('form[data-upload-labels]');
+    if (!form) return;
+    var labels = {};
+    try { labels = JSON.parse(form.dataset.uploadLabels) || {}; } catch (e) { labels = {}; }
+    var file = form.querySelector('input[type="file"]');
+    var label = form.querySelector('input[name="label"]');
+    file.addEventListener('change', function () {
+      var name = file.files && file.files[0] ? file.files[0].name.toLowerCase() : '';
+      var format = /\.typ$/.test(name) ? 'typst' : /\.docx$/.test(name) ? 'docx' : null;
+      label.value = format && labels[format] ? labels[format] : '';
+    });
+  })();
+</script>
 <script>
   // "Mode lanjutan" terbuka saat halaman dibuka dengan #advanced atau tautannya diklik.
   (function () {

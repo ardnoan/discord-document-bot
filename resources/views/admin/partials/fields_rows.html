@@ -1,0 +1,32 @@
+{# Editor baris: isian, bagian foto, aturan gambar. Baris dibuat oleh admin.partials.fields_editor_js
+   dari <script id="schema-data">; tanpa JavaScript bagian ini tetap tersembunyi. #}
+<h3 class="sub-title" id="fe-fields-h">Isian</h3>
+<p class="hint">Kunci hanya huruf kecil, angka, <code>_</code>, atau <code>-</code>, dan tidak boleh sama dengan placeholder bawaan nama file seperti <code>tanggal</code> atau <code>jam</code>.</p>
+<ol class="rows" data-rows="fields" aria-labelledby="fe-fields-h"></ol>
+<p class="empty rows-empty" data-empty="fields">Belum ada isian.</p>
+<button class="btn small secondary" type="button" data-add="fields">+ Tambah isian</button>
+
+<h3 class="sub-title" id="fe-sections-h">Bagian foto</h3>
+<ol class="rows" data-rows="photo_sections" aria-labelledby="fe-sections-h"></ol>
+<p class="empty rows-empty" data-empty="photo_sections">Belum ada bagian foto.</p>
+<button class="btn small secondary" type="button" data-add="photo_sections">+ Tambah bagian foto</button>
+
+<h3 class="sub-title">Aturan gambar</h3>
+<div class="form-grid three">
+  <div>
+    <label for="fe_max_width_px">Lebar maksimal (px)</label>
+    <input id="fe_max_width_px" type="number" inputmode="numeric" min="200" max="4096" step="1" data-rule="max_width_px" aria-describedby="fe_max_width_px_h">
+    <p class="hint field-hint" id="fe_max_width_px_h">200 sampai 4096</p>
+  </div>
+  <div>
+    <label for="fe_jpeg_quality">Kualitas JPEG</label>
+    <input id="fe_jpeg_quality" type="number" inputmode="numeric" min="30" max="100" step="1" data-rule="jpeg_quality" aria-describedby="fe_jpeg_quality_h">
+    <p class="hint field-hint" id="fe_jpeg_quality_h">30 sampai 100</p>
+  </div>
+  <div>
+    <label for="fe_max_photos_per_doc">Maksimal foto per dokumen</label>
+    <input id="fe_max_photos_per_doc" type="number" inputmode="numeric" min="1" max="100" step="1" data-rule="max_photos_per_doc" aria-describedby="fe_max_photos_per_doc_h">
+    <p class="hint field-hint" id="fe_max_photos_per_doc_h">1 sampai 100</p>
+  </div>
+</div>
+<p class="sr-only" id="fields-status" aria-live="polite"></p>

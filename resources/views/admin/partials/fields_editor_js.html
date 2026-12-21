@@ -1,0 +1,288 @@
+<script>
+  // Editor baris isian & bagian foto. Membaca schema dari <script id="schema-data">, menyusun
+  // schema JSON dari baris saat disimpan, lalu mengirim formulir dengan fetch + Accept JSON.
+  // Pemeriksaan di sini hanya membantu; server tetap yang memutuskan (balasan 422 {"error"}).
+  (function () {
+    var form = document.querySelector('form[data-fields-editor]');
+    var dataEl = document.getElementById('schema-data');
+    if (!form || !dataEl) return;
+    var schema = null;
+    try { schema = JSON.parse(dataEl.textContent); } catch (e) { schema = null; }
+    if (!schema || typeof schema !== 'object') {
+      var note = document.getElementById('fields-unreadable');
+      if (note) note.hidden = false;
+      return;
+    }
+    document.querySelectorAll('[data-needs-js]').forEach(function (el) { el.hidden = false; });
+
+    var errorBox = document.getElementById('fields-error');
+    var statusEl = document.getElementById('fields-status');
+    var yamlSource = form.dataset.yamlSource ? document.querySelector(form.dataset.yamlSource) : null;
+    var submitBtn = form.querySelector('button[type="submit"]');
+
+    var KINDS = {
+      fields: {
+        name: 'isian',
+        cols: [
+          { key: 'key', label: 'Kunci', type: 'text', mono: true, placeholder: 'lokasi' },
+          { key: 'label', label: 'Label', type: 'text', placeholder: 'Lokasi kerja' },
+          { key: 'placeholder', label: 'Placeholder', type: 'text', placeholder: 'Opsional' },
+          { key: 'required', label: 'Wajib', type: 'checkbox' }
+        ],
+        blank: function () { return { key: '', label: '', required: false, placeholder: '' }; }
+      },
+      photo_sections: {
+        name: 'bagian foto',
+        cols: [
+          { key: 'key', label: 'Kunci', type: 'text', mono: true, placeholder: 'sebelum' },
+          { key: 'label', label: 'Label', type: 'text', placeholder: 'Foto sebelum' },
+          { key: 'min_photos', label: 'Minimal foto', type: 'number', min: 0, max: 100 },
+          { key: 'description', label: 'Deskripsi', type: 'text', placeholder: 'Opsional' }
+        ],
+        blank: function () { return { key: '', label: '', min_photos: 0, description: '' }; }
+      }
+    };
+    var state = {
+      fields: (schema.fields || []).map(function (f) {
+        return { key: f.key || '', label: f.label || '', required: !!f.required, placeholder: f.placeholder || '' };
+      }),
+      photo_sections: (schema.photo_sections || []).map(function (s) {
+        return { key: s.key || '', label: s.label || '', min_photos: s.min_photos || 0, description: s.description || '' };
+      })
+    };
+    var rules = schema.image_rules || {};
+    form.querySelectorAll('[data-rule]').forEach(function (input) {
+      var v = rules[input.dataset.rule];
+      input.value = v == null ? '' : v;
+    });
+
+    function cap(s) { return s.charAt(0).toUpperCase() + s.slice(1); }
+    function rowId(kind, i, part) { return 'fe-' + kind + '-' + i + '-' + part; }
+    function announce(text) { if (statusEl) statusEl.textContent = text; }
+
+    function toolButton(kind, i, part, glyph, label, disabled, cls, onClick) {
+      var b = document.createElement('button');
+      b.type = 'button';
+      b.id = rowId(kind, i, part);
+      b.className = 'btn small icon ' + cls;
+      b.textContent = glyph;
+      b.setAttribute('aria-label', label);
+      b.title = label;
+      b.disabled = disabled;
+      b.addEventListener('click', onClick);
+      return b;
+    }
+
+    function render(kind, focusId) {
+      var spec = KINDS[kind];
+      var rows = state[kind];
+      var list = form.querySelector('[data-rows="' + kind + '"]');
+      list.textContent = '';
+      rows.forEach(function (row, i) {
+        var n = i + 1;
+        var name = spec.name + ' ' + n;
+        var li = document.createElement('li');
+        li.className = 'erow';
+        var head = document.createElement('div');
+        head.className = 'erow-head';
+        var no = document.createElement('span');
+        no.className = 'erow-no';
+        no.textContent = cap(name);
+        head.appendChild(no);
+        var tools = document.createElement('div');
+        tools.className = 'erow-tools';
+        tools.appendChild(toolButton(kind, i, 'up', '▲', 'Naikkan ' + name, i === 0, 'line',
+          function () { move(kind, i, -1); }));
+        tools.appendChild(toolButton(kind, i, 'down', '▼', 'Turunkan ' + name, i === rows.length - 1, 'line',
+          function () { move(kind, i, 1); }));
+        tools.appendChild(toolButton(kind, i, 'remove', '✕', 'Hapus ' + name, false, 'danger',
+          function () { remove(kind, i); }));
+        head.appendChild(tools);
+        li.appendChild(head);
+
+        var grid = document.createElement('div');
+        grid.className = 'erow-fields ' + kind;
+        spec.cols.forEach(function (c) {
+          var id = rowId(kind, i, c.key);
+          var cell = document.createElement('div');
+          var input = document.createElement('input');
+          input.id = id;
+          input.type = c.type;
+          input.setAttribute('aria-label', c.label + ' ' + name);
+          var label = document.createElement('label');
+          label.htmlFor = id;
+          if (c.type === 'checkbox') {
+            cell.className = 'erow-check';
+            label.className = 'check';
+            input.checked = !!row[c.key];
+            input.addEventListener('change', function () { row[c.key] = input.checked; });
+            label.appendChild(input);
+            label.appendChild(document.createTextNode(' ' + c.label));
+            cell.appendChild(label);
+          } else {
+            label.textContent = c.label;
+            input.value = row[c.key] == null ? '' : row[c.key];
+            if (c.placeholder) input.placeholder = c.placeholder;
+            if (c.mono) { input.className = 'mono'; input.spellcheck = false; input.autocapitalize = 'off'; }
+            if (c.type === 'number') { input.min = c.min; input.max = c.max; input.step = 1; input.inputMode = 'numeric'; }
+            input.addEventListener('input', function () { row[c.key] = input.value; });
+            cell.appendChild(label);
+            cell.appendChild(input);
+          }
+          grid.appendChild(cell);
+        });
+        li.appendChild(grid);
+        list.appendChild(li);
+      });
+      var empty = form.querySelector('[data-empty="' + kind + '"]');
+      if (empty) empty.hidden = rows.length > 0;
+      if (focusId) {
+        var target = document.getElementById(focusId);
+        if (target) target.focus();
+      }
+    }
+
+    function add(kind) {
+      state[kind].push(KINDS[kind].blank());
+      var i = state[kind].length - 1;
+      render(kind, rowId(kind, i, 'key'));
+      announce(cap(KINDS[kind].name) + ' ' + (i + 1) + ' ditambahkan.');
+    }
+
+    function remove(kind, i) {
+      state[kind].splice(i, 1);
+      var left = state[kind].length;
+      var focusId = left
+        ? rowId(kind, Math.min(i, left - 1), 'key')
+        : null;
+      render(kind, focusId);
+      if (!left) form.querySelector('[data-add="' + kind + '"]').focus();
+      announce(cap(KINDS[kind].name) + ' ' + (i + 1) + ' dihapus.');
+    }
+
+    function move(kind, i, delta) {
+      var rows = state[kind];
+      var j = i + delta;
+      if (j < 0 || j >= rows.length) return;
+      var row = rows.splice(i, 1)[0];
+      rows.splice(j, 0, row);
+      // Fokus tetap di tombol yang sama pada baris yang dipindah; kalau tombol itu kini nonaktif
+      // (baris sudah di ujung), pindah ke tombol arah sebaliknya.
+      var same = delta < 0 ? 'up' : 'down';
+      var other = delta < 0 ? 'down' : 'up';
+      var atEdge = delta < 0 ? j === 0 : j === rows.length - 1;
+      render(kind, rowId(kind, j, atEdge ? other : same));
+      announce(cap(KINDS[kind].name) + ' dipindah ke urutan ' + (j + 1) + '.');
+    }
+
+    form.querySelectorAll('[data-add]').forEach(function (b) {
+      b.addEventListener('click', function () { add(b.dataset.add); });
+    });
+    render('fields');
+    render('photo_sections');
+
+    function showError(message, focusId) {
+      if (!errorBox) { alert(message); return; }
+      errorBox.querySelector('p').textContent = message;
+      errorBox.hidden = false;
+      var target = focusId && document.getElementById(focusId);
+      (target || errorBox).focus();
+      if (!target) errorBox.scrollIntoView({ block: 'center' });
+    }
+    function hideError() { if (errorBox) errorBox.hidden = true; }
+
+    function whole(value) {
+      var s = String(value).trim();
+      return /^\d+$/.test(s) ? parseInt(s, 10) : null;
+    }
+    function textOrNull(value) {
+      var s = (value || '').trim();
+      return s ? s : null;
+    }
+
+    // Pemeriksaan ringan sebelum kirim: baris kosong dan angka yang bukan bilangan bulat.
+    function firstProblem() {
+      var kinds = ['fields', 'photo_sections'];
+      for (var k = 0; k < kinds.length; k++) {
+        var kind = kinds[k];
+        var rows = state[kind];
+        for (var i = 0; i < rows.length; i++) {
+          var name = cap(KINDS[kind].name) + ' ' + (i + 1);
+          if (!rows[i].key.trim()) return { msg: name + ': kunci wajib diisi.', id: rowId(kind, i, 'key') };
+          if (!rows[i].label.trim()) return { msg: name + ': label wajib diisi.', id: rowId(kind, i, 'label') };
+          if (kind === 'photo_sections' && whole(rows[i].min_photos) === null) {
+            return { msg: name + ': minimal foto harus bilangan bulat 0 atau lebih.', id: rowId(kind, i, 'min_photos') };
+          }
+        }
+      }
+      var ruleInputs = form.querySelectorAll('[data-rule]');
+      for (var r = 0; r < ruleInputs.length; r++) {
+        if (whole(ruleInputs[r].value) === null) {
+          var lbl = form.querySelector('label[for="' + ruleInputs[r].id + '"]');
+          return { msg: (lbl ? lbl.textContent : 'Aturan gambar') + ' harus bilangan bulat.', id: ruleInputs[r].id };
+        }
+      }
+      return null;
+    }
+
+    function buildSchema() {
+      var image = {};
+      form.querySelectorAll('[data-rule]').forEach(function (input) {
+        image[input.dataset.rule] = whole(input.value);
+      });
+      return {
+        fields: state.fields.map(function (f) {
+          return { key: f.key.trim(), label: f.label.trim(), required: !!f.required, placeholder: textOrNull(f.placeholder) };
+        }),
+        photo_sections: state.photo_sections.map(function (s) {
+          return { key: s.key.trim(), label: s.label.trim(), min_photos: whole(s.min_photos), description: textOrNull(s.description) };
+        }),
+        image_rules: image
+      };
+    }
+
+    function errorText(data, status) {
+      if (data && data.error) return data.error;
+      if (data && data.errors) {
+        var all = [];
+        Object.keys(data.errors).forEach(function (k) { all = all.concat(data.errors[k]); });
+        if (all.length) return all.join(' ');
+      }
+      if (data && data.message) return data.message;
+      return 'Gagal menyimpan (status ' + status + '). Muat ulang halaman lalu coba lagi.';
+    }
+
+    form.addEventListener('submit', function (ev) {
+      ev.preventDefault();
+      hideError();
+      var yaml = yamlSource ? yamlSource.value.trim() : '';
+      if (!yaml) {
+        var problem = firstProblem();
+        if (problem) { showError(problem.msg, problem.id); return; }
+      }
+      var body = new FormData(form);
+      body.set('schema_text', yaml ? yamlSource.value : JSON.stringify(buildSchema()));
+      var label = submitBtn ? submitBtn.textContent : '';
+      if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = 'Menyimpan…'; }
+      function done() { if (submitBtn) { submitBtn.disabled = false; submitBtn.textContent = label; } }
+      fetch(form.action, {
+        method: 'POST',
+        headers: { 'Accept': 'application/json' },
+        body: new URLSearchParams(body),
+        credentials: 'same-origin'
+      }).then(function (res) {
+        return res.json().then(
+          function (data) { return { ok: res.ok, status: res.status, data: data }; },
+          function () { return { ok: false, status: res.status, data: null }; }
+        );
+      }).then(function (r) {
+        if (r.ok && r.data && r.data.redirect) { location.assign(r.data.redirect); return; }
+        done();
+        showError(errorText(r.data, r.status));
+      }, function () {
+        done();
+        showError('Server tidak bisa dihubungi. Periksa koneksi lalu coba lagi. Isian di formulir tidak hilang.');
+      });
+    });
+  })();
+</script>

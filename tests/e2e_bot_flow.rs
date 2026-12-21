@@ -3233,3 +3233,310 @@ async fn advanced_link_opens_details(app: Application) -> laravel::Result<()> {
     assert!(html.contains("hashchange"), "hash script");
     Ok(())
 }
+
+// ==================== Admin RPG UI: field editor + JSON replies ====================
+
+const NO_ACTIVE_TEMPLATE_WARNING: &str =
+    "Versi ini tidak lagi muncul di /start karena tidak punya template aktif.";
+
+/// Schema as the editor script sends it: JSON built from the rows.
+fn editor_schema_json() -> String {
+    json!({
+        "fields": [
+            { "key": "lokasi", "label": "Lokasi", "required": true, "placeholder": "Gedung A" },
+            { "key": "catatan", "label": "Catatan", "required": false, "placeholder": null }
+        ],
+        "photo_sections": [
+            { "key": "sebelum", "label": "Sebelum", "min_photos": 1, "description": null }
+        ],
+        "image_rules": { "max_width_px": 1600, "jpeg_quality": 80, "max_photos_per_doc": 20 }
+    })
+    .to_string()
+}
+
+#[laravel::test]
+async fn json_update_returns_422_with_message(app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let v1_id = doc_type_id_by_slug("d2p").await?;
+    let before = stored_schema_value(v1_id).await?;
+    let reserved = json!({ "fields": [{ "key": "tanggal", "label": "Tanggal" }] }).to_string();
+
+    let resp = app
+        .post(&format!("/admin/doc-types/{v1_id}"))
+        .with_session(admin_session())
+        .header("Accept", "application/json")
+        .form(&update_form(&reserved))
+        .await;
+    resp.assert_status(422);
+    let error = resp.json()["error"].as_str().unwrap_or_default().to_string();
+    assert!(error.contains("tanggal_kerja"), "{error}");
+    // The page stays as it is: nothing flashed for a later page.
+    assert!(flash_error_of(&resp).is_empty(), "{}", flash_error_of(&resp));
+    assert_eq!(stored_schema_value(v1_id).await?, before);
+    Ok(())
+}
+
+#[laravel::test]
+async fn json_update_saves_fields_and_sections(app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let v1_id = doc_type_id_by_slug("d2p").await?;
+    app.post(&format!("/admin/doc-types/{v1_id}/filename"))
+        .with_session(admin_session())
+        .form(&[("filename_template", "{slug}-{pembuat}-{tanggal}")])
+        .await;
+
+    let resp = app
+        .post(&format!("/admin/doc-types/{v1_id}"))
+        .with_session(admin_session())
+        .header("Accept", "application/json")
+        .form(&update_form(&editor_schema_json()))
+        .await;
+    resp.assert_status(200);
+    assert_eq!(
+        resp.json()["redirect"],
+        json!(format!("/admin/doc-types/{v1_id}"))
+    );
+    assert!(flash_ok_of(&resp).contains("Isian tersimpan"), "{}", flash_ok_of(&resp));
+    let schema = stored_schema(v1_id).await?;
+    let keys: Vec<&str> = schema.fields.iter().map(|f| f.key.as_str()).collect();
+    assert_eq!(keys, ["lokasi", "catatan"]);
+    assert!(schema.fields[0].required);
+    assert_eq!(schema.fields[0].placeholder.as_deref(), Some("Gedung A"));
+    assert_eq!(schema.photo_sections.len(), 1);
+    assert_eq!(schema.photo_sections[0].min_photos, 1);
+    assert_eq!(schema.image_rules.max_width_px, 1600);
+    assert_eq!(
+        schema.filename_template.as_deref(),
+        Some("{slug}-{pembuat}-{tanggal}")
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn json_create_returns_redirect(app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let form = |slug: &str, schema: &str| {
+        vec![
+            ("slug", slug.to_string()),
+            ("name", "Berita Acara".to_string()),
+            ("description", String::new()),
+            ("output_format", "pdf".to_string()),
+            ("input_mode", "guided".to_string()),
+            ("schema_text", schema.to_string()),
+        ]
+    };
+
+    let resp = app
+        .post("/admin/doc-types")
+        .with_session(admin_session())
+        .header("Accept", "application/json")
+        .form(&form("berita-json", &editor_schema_json()))
+        .await;
+    resp.assert_status(200);
+    let id = doc_type_id_by_slug("berita-json").await?;
+    assert_eq!(resp.json()["redirect"], json!(format!("/admin/doc-types/{id}")));
+    assert_eq!(stored_schema(id).await?.fields.len(), 2);
+
+    // Taken slug and reserved key: 422 with the message, nothing created.
+    let resp = app
+        .post("/admin/doc-types")
+        .with_session(admin_session())
+        .header("Accept", "application/json")
+        .form(&form("d2p", ""))
+        .await;
+    resp.assert_status(422);
+    assert!(resp.json()["error"].as_str().unwrap_or_default().contains("sudah terdaftar"));
+    let reserved = json!({ "fields": [{ "key": "jam", "label": "Jam" }] }).to_string();
+    let resp = app
+        .post("/admin/doc-types")
+        .with_session(admin_session())
+        .header("Accept", "application/json")
+        .form(&form("kunci-jam", &reserved))
+        .await;
+    resp.assert_status(422);
+    assert!(resp.json()["error"].as_str().unwrap_or_default().contains("jam_kerja"));
+    assert!(flash_error_of(&resp).is_empty());
+    assert!(
+        !db::table("doc_types")
+            .filter(col("slug").eq("kunci-jam"))
+            .exists()
+            .await?
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn form_update_without_json_still_redirects(app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let v1_id = doc_type_id_by_slug("d2p").await?;
+    let resp = app
+        .post(&format!("/admin/doc-types/{v1_id}"))
+        .with_session(admin_session())
+        .form(&update_form(&editor_schema_json()))
+        .await;
+    resp.assert_redirect_to(&format!("/admin/doc-types/{v1_id}"));
+    assert!(flash_ok_of(&resp).contains("Isian tersimpan"), "{}", flash_ok_of(&resp));
+    assert_eq!(stored_schema(v1_id).await?.fields.len(), 2);
+
+    let resp = app
+        .post("/admin/doc-types")
+        .with_session(admin_session())
+        .form(&[
+            ("slug", "d2p"),
+            ("name", "D2P"),
+            ("description", ""),
+            ("output_format", "pdf"),
+            ("input_mode", "free"),
+            ("schema_text", ""),
+        ])
+        .await;
+    resp.assert_redirect_to("/admin/doc-types/new");
+    assert!(flash_error_of(&resp).contains("sudah terdaftar"));
+    Ok(())
+}
+
+#[laravel::test]
+async fn changing_format_without_matching_template_warns(app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let v2_id = doc_type_id_by_slug("d2p-v2").await?;
+    db::table("doc_types")
+        .filter(col("id").eq(v2_id))
+        .update(values! { is_active: true })
+        .await?;
+    let mut form = update_form("fields: []\n");
+
+    // Same format: no warning.
+    let resp = app
+        .post(&format!("/admin/doc-types/{v2_id}"))
+        .with_session(admin_session())
+        .form(&form)
+        .await;
+    assert!(!flash_ok_of(&resp).contains(NO_ACTIVE_TEMPLATE_WARNING), "{}", flash_ok_of(&resp));
+
+    // v2 only has a Typst template: switching to DOCX saves, with the /start warning.
+    form[2].1 = "docx".to_string();
+    let resp = app
+        .post(&format!("/admin/doc-types/{v2_id}"))
+        .with_session(admin_session())
+        .form(&form)
+        .await;
+    resp.assert_redirect_to(&format!("/admin/doc-types/{v2_id}"));
+    let ok = flash_ok_of(&resp);
+    assert!(ok.contains("Isian tersimpan") && ok.contains(NO_ACTIVE_TEMPLATE_WARNING), "{ok}");
+    let format: Option<String> = db::table("doc_types")
+        .filter(col("id").eq(v2_id))
+        .value("output_format")
+        .await?;
+    assert_eq!(format.as_deref(), Some("docx"));
+
+    // Back to PDF, where the Typst template is: no warning.
+    form[2].1 = "pdf".to_string();
+    let resp = app
+        .post(&format!("/admin/doc-types/{v2_id}"))
+        .with_session(admin_session())
+        .form(&form)
+        .await;
+    assert!(!flash_ok_of(&resp).contains(NO_ACTIVE_TEMPLATE_WARNING), "{}", flash_ok_of(&resp));
+    Ok(())
+}
+
+/// Text between the end of the opening tag that contains `marker` and the next `close`.
+fn element_text<'a>(html: &'a str, marker: &str, close: &str) -> &'a str {
+    let start = html.find(marker).unwrap_or_else(|| panic!("{marker} missing"));
+    let open_end = start + html[start..].find('>').expect("tag end") + 1;
+    let end = open_end + html[open_end..].find(close).expect("close tag");
+    &html[open_end..end]
+}
+
+/// Value of attribute `name="…"` in `html`, with the HTML entities autoescape writes decoded.
+fn attribute_value(html: &str, name: &str) -> String {
+    let marker = format!("{name}=\"");
+    let start = html.find(&marker).unwrap_or_else(|| panic!("{name} missing")) + marker.len();
+    let end = start + html[start..].find('"').expect("attribute end");
+    html[start..end]
+        .replace("&quot;", "\"")
+        .replace("&#x27;", "'")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+#[laravel::test]
+async fn edit_page_embeds_editor_data_safely(app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let v1_id = doc_type_id_by_slug("d2p").await?;
+    let nasty = "</script><b>tebal</b> & 'kutip'";
+    let schema = json!({
+        "fields": [{ "key": "judul", "label": nasty, "required": true, "placeholder": "<i>" }],
+        "photo_sections": [{ "key": "foto", "label": "Foto", "min_photos": 2, "description": "a&b" }],
+        "image_rules": { "max_width_px": 1500, "jpeg_quality": 75, "max_photos_per_doc": 10 },
+        "filename_template": "{slug}-{tanggal}"
+    });
+    set_schema_json(v1_id, &schema.to_string()).await?;
+
+    let page = app
+        .get(&format!("/admin/doc-types/{v1_id}"))
+        .with_session(admin_session())
+        .await;
+    page.assert_ok();
+    let html = page.text();
+    assert!(!html.contains("</script><b>"), "label broke out of the script element");
+    let data: Value = serde_json::from_str(element_text(
+        &html,
+        "<script type=\"application/json\" id=\"schema-data\"",
+        "</script>",
+    ))
+    .expect("schema-data is JSON");
+    assert_eq!(data["fields"][0]["label"], json!(nasty));
+    assert_eq!(data["fields"][0]["placeholder"], json!("<i>"));
+    assert_eq!(data["photo_sections"][0]["min_photos"], json!(2));
+    assert_eq!(data["image_rules"]["jpeg_quality"], json!(75));
+    assert!(data.get("filename_template").is_none(), "{data}");
+    // The row editor holds name, format, mode, and description too.
+    let editor = element_text(&html, "id=\"fields-form\"", "</form>");
+    for name in ["name", "output_format", "input_mode", "description"] {
+        assert!(editor.contains(&format!("name=\"{name}\"")), "{name} missing in editor");
+    }
+
+    // Upload labels per template format.
+    let labels: Value = serde_json::from_str(&attribute_value(&html, "data-upload-labels"))
+        .expect("upload labels JSON");
+    assert!(labels["typst"].is_string() && labels["docx"].is_string(), "{labels}");
+    Ok(())
+}
+
+#[laravel::test]
+async fn editor_data_is_null_for_unreadable_schema(app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let v1_id = doc_type_id_by_slug("d2p").await?;
+    set_schema_json(v1_id, r#"{"fields":[{"key":"Kunci Rusak","label":"X"}]}"#).await?;
+    let page = app
+        .get(&format!("/admin/doc-types/{v1_id}"))
+        .with_session(admin_session())
+        .await;
+    page.assert_ok();
+    let html = page.text();
+    let data = element_text(
+        &html,
+        "<script type=\"application/json\" id=\"schema-data\"",
+        "</script>",
+    );
+    assert_eq!(data.trim(), "null");
+
+    // The new page starts the editor from an empty schema with default image rules.
+    let html = app
+        .get("/admin/doc-types/new")
+        .with_session(admin_session())
+        .await
+        .text();
+    let data: Value = serde_json::from_str(element_text(
+        &html,
+        "<script type=\"application/json\" id=\"schema-data\"",
+        "</script>",
+    ))
+    .expect("schema-data is JSON");
+    assert_eq!(data["fields"], json!([]));
+    assert_eq!(data["image_rules"]["max_width_px"], json!(1280));
+    Ok(())
+}

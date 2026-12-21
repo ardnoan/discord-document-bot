@@ -638,6 +638,33 @@ pub async fn doc_types_new_version(
     }
 }
 
+/// What the row editor edits: the schema without `filename_template` (it has its own panel).
+#[derive(Serialize)]
+struct EditorSchema<'a> {
+    fields: &'a [crate::domain::schema::FieldDef],
+    photo_sections: &'a [crate::domain::schema::PhotoSectionDef],
+    image_rules: &'a crate::domain::schema::ImageRules,
+}
+
+/// JSON for a `<script type="application/json">` element, printed with `|safe`. `<`, `>`, and `&`
+/// only occur inside JSON strings, where `\u003c`… mean the same, so text such as `</script>` in
+/// a label cannot end the element. `null` when there is no schema the editor can read.
+fn editor_schema_json(schema: Option<&DocSchema>) -> String {
+    let json = schema
+        .map(|s| {
+            serde_json::to_string(&EditorSchema {
+                fields: &s.fields,
+                photo_sections: &s.photo_sections,
+                image_rules: &s.image_rules,
+            })
+            .unwrap_or_else(|_| "null".into())
+        })
+        .unwrap_or_else(|| "null".into());
+    json.replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026")
+}
+
 pub async fn doc_types_new(session: Session) -> View {
     let flash_ok: Option<String> = session.get("flash_ok");
     let flash_error: Option<String> = session.get("flash_error");
@@ -645,18 +672,46 @@ pub async fn doc_types_new(session: Session) -> View {
         "admin.doc_type_new",
         data! {
             active_nav => "doc_types",
+            schema_data => editor_schema_json(Some(&DocSchema::default())),
             flash_ok,
             flash_error,
         },
     )
 }
 
-pub async fn doc_types_store(session: Session, request: Request) -> laravel::Result<Redirect> {
+/// Whether the request comes from the editor script (`Accept: application/json`), which wants
+/// [`form_failed`] / [`form_saved`] as JSON instead of a redirect with a flash.
+fn wants_json(request: &Request) -> bool {
+    request.wants_json()
+}
+
+/// A refused doc type form: `422 {"error"}` for the editor script, which keeps the rows on the
+/// page, else a redirect to `back` with the error flashed.
+fn form_failed(json: bool, session: &Session, back: &str, error: String) -> Response {
+    if json {
+        return Response::new(Json(serde_json::json!({ "error": error })))
+            .with_status(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    session.flash("flash_error", error);
+    Redirect::to(back.to_string()).into_response()
+}
+
+/// A saved doc type form: the message is flashed either way; the editor script gets
+/// `200 {"redirect"}` and goes there itself.
+fn form_saved(json: bool, session: &Session, to: String, message: String) -> Response {
+    session.flash("flash_ok", message);
+    if json {
+        return Json(serde_json::json!({ "redirect": to })).into_response();
+    }
+    Redirect::to(to).into_response()
+}
+
+pub async fn doc_types_store(session: Session, request: Request) -> laravel::Result<Response> {
+    let json = wants_json(&request);
     let form = request.parse::<CreateDocTypeInput>()?;
     let slug = form.slug.trim().to_ascii_lowercase();
     if let Err(e) = validate_key(&slug, "slug") {
-        session.flash("flash_error", e.to_string());
-        return Ok(Redirect::to("/admin/doc-types/new"));
+        return Ok(form_failed(json, &session, "/admin/doc-types/new", e.to_string()));
     }
 
     let exists = db::table("doc_types")
@@ -664,8 +719,12 @@ pub async fn doc_types_store(session: Session, request: Request) -> laravel::Res
         .exists()
         .await?;
     if exists {
-        session.flash("flash_error", format!("Slug '{slug}' sudah terdaftar."));
-        return Ok(Redirect::to("/admin/doc-types/new"));
+        return Ok(form_failed(
+            json,
+            &session,
+            "/admin/doc-types/new",
+            format!("Slug '{slug}' sudah terdaftar."),
+        ));
     }
 
     let schema_text = form.schema_text.as_deref().unwrap_or("").trim();
@@ -679,8 +738,12 @@ pub async fn doc_types_store(session: Session, request: Request) -> laravel::Res
                 match PortableDocConfig::from_json_or_yaml(schema_text) {
                     Ok(cfg) => cfg.schema,
                     Err(_) => {
-                        session.flash("flash_error", schema_error_message(&e));
-                        return Ok(Redirect::to("/admin/doc-types"));
+                        return Ok(form_failed(
+                            json,
+                            &session,
+                            "/admin/doc-types",
+                            schema_error_message(&e),
+                        ));
                     }
                 }
             }
@@ -688,8 +751,7 @@ pub async fn doc_types_store(session: Session, request: Request) -> laravel::Res
     };
 
     if let Some(error) = schema_filename_error(&schema) {
-        session.flash("flash_error", error);
-        return Ok(Redirect::to("/admin/doc-types"));
+        return Ok(form_failed(json, &session, "/admin/doc-types", error));
     }
 
     let output_format = OutputFormat::from_str_loose(&form.output_format);
@@ -737,11 +799,14 @@ pub async fn doc_types_store(session: Session, request: Request) -> laravel::Res
         }
     }
 
-    session.flash(
-        "flash_ok",
-        "Tipe dokumen baru berhasil dibuat beserta template minimal siap pakai. Anda bisa langsung upload/edit template di bawah.",
-    );
-    Ok(Redirect::to(format!("/admin/doc-types/{id}")))
+    Ok(form_saved(
+        json,
+        &session,
+        format!("/admin/doc-types/{id}"),
+        "Tipe dokumen baru berhasil dibuat beserta template minimal siap pakai. Anda bisa \
+         langsung upload/edit template di bawah."
+            .to_string(),
+    ))
 }
 
 /// YAML for the "Mode lanjutan" textarea: the whole schema without `filename_template`, which
@@ -790,6 +855,7 @@ pub async fn doc_types_edit(
 
     let schema = DocSchema::from_json(&doc.schema_json).ok();
     let schema_yaml = schema_yaml_for_form(schema.as_ref(), &doc.schema_json);
+    let schema_data = editor_schema_json(schema.as_ref());
 
     let mut templates: Vec<AdminTemplateMetaView> = db::table("doc_templates")
         .select(TEMPLATE_META_COLUMNS)
@@ -810,12 +876,21 @@ pub async fn doc_types_edit(
 
     // Upload form: prefilled with the newest active template of the output format, so uploading a
     // fixed file replaces it unless the admin types another label.
-    let upload_label = templates
-        .iter()
-        .filter(|t| t.is_active && t.format == tpl_format)
-        .max_by_key(|t| (t.version, t.id))
-        .map(label_of)
-        .unwrap_or_default();
+    let newest_active_label = |format: &str| {
+        templates
+            .iter()
+            .filter(|t| t.is_active && t.format == format)
+            .max_by_key(|t| (t.version, t.id))
+            .map(label_of)
+            .unwrap_or_default()
+    };
+    let upload_label = newest_active_label(tpl_format);
+    // The script swaps in the label for the chosen file's format (empty when it has none yet).
+    let upload_labels = serde_json::json!({
+        "typst": newest_active_label("typst"),
+        "docx": newest_active_label("docx"),
+    })
+    .to_string();
 
     // Inline editor: the chosen Typst template, else the newest active one, else the newest one.
     let typst_templates: Vec<AdminTemplateMetaView> = templates
@@ -899,8 +974,10 @@ pub async fn doc_types_edit(
             active_nav => "doc_types",
             doc,
             schema_yaml,
+            schema_data,
             templates,
             upload_label,
+            upload_labels,
             typst_templates,
             editor_template_id,
             editor_label,
@@ -1019,30 +1096,31 @@ fn schema_filename_error(schema: &DocSchema) -> Option<String> {
         .and_then(|pattern| filename_pattern_error(schema, pattern))
 }
 
+/// Save name, format, mode, description, and schema from the row editor (JSON from its script) or
+/// the "Mode lanjutan" YAML form. Switching the output format to one without an active template
+/// is allowed, with the same /start warning as turning off a template.
 pub async fn doc_types_update(
     Params(id): Params<i64>,
     session: Session,
     request: Request,
-) -> laravel::Result<Redirect> {
+) -> laravel::Result<Response> {
+    let json = wants_json(&request);
     let form = request.parse::<UpdateDocTypeInput>()?;
+    let back = format!("/admin/doc-types/{id}");
+    let stored: AdminDocTypeView = db::table("doc_types")
+        .select(DOC_TYPE_VIEW_COLUMNS)
+        .find_or_fail(id)
+        .await?;
     let mut schema = match DocSchema::from_json_or_yaml(&form.schema_text) {
         Ok(s) => s,
-        Err(e) => {
-            session.flash("flash_error", schema_error_message(&e));
-            return Ok(Redirect::to(format!("/admin/doc-types/{id}")));
-        }
+        Err(e) => return Ok(form_failed(json, &session, &back, schema_error_message(&e))),
     };
     // YAML without `filename_template` keeps the stored pattern (set by the filename form).
     if schema.filename_template.is_none() {
-        let stored: Option<String> = db::table("doc_types")
-            .filter(col("id").eq(id))
-            .value("schema_json")
-            .await?;
-        schema.filename_template = stored.as_deref().and_then(stored_filename_template);
+        schema.filename_template = stored_filename_template(&stored.schema_json);
     }
     if let Some(error) = schema_filename_error(&schema) {
-        session.flash("flash_error", error);
-        return Ok(Redirect::to(format!("/admin/doc-types/{id}")));
+        return Ok(form_failed(json, &session, &back, error));
     }
     let output_format = OutputFormat::from_str_loose(&form.output_format);
     let input_mode = InputMode::from_str_loose(&form.input_mode);
@@ -1060,8 +1138,13 @@ pub async fn doc_types_update(
         })
         .await?;
 
-    session.flash("flash_ok", "Perubahan dokumen & schema berhasil disimpan.");
-    Ok(Redirect::to(format!("/admin/doc-types/{id}")))
+    let mut message = "Isian tersimpan.".to_string();
+    let format_changed = OutputFormat::from_str_loose(&stored.output_format) != output_format;
+    if format_changed && !version_still_on_start(id).await? {
+        message.push(' ');
+        message.push_str(NO_ACTIVE_TEMPLATE_WARNING);
+    }
+    Ok(form_saved(json, &session, back, message))
 }
 
 pub async fn doc_types_toggle(
