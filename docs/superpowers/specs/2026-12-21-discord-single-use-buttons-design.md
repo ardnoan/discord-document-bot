@@ -23,16 +23,29 @@ dua kali. User ingin "satu tombol, satu aksi".
   dibalas dengan type 7, sehingga pesan asal diganti dengan langkah berikutnya.
 - **"Create Doc"**:
   - Klik dibalas type 7 berisi "Sedang menyusun dokumen…" tanpa tombol. Ini menggantikan
-    deferred type 5 yang membuat pesan baru.
-  - Pekerjaan latar mengedit pesan yang sama (`@original` milik interaksi komponen itu). Kalau
-    berhasil, isinya diganti dengan file hasil dan ringkasan seperti sekarang. Kalau gagal,
-    isinya diganti dengan pesan error dan tombol "Coba lagi" (`create_doc`).
-  - Klik kedua tidak mungkin terjadi karena tombolnya sudah hilang.
+    deferred type 5 yang membuat pesan baru. Draft langsung dikunci ke status `generating`
+    dengan UPDATE bersyarat; klik kedua yang kalah cepat (atau `/create_doc`) dibalas ephemeral
+    "Dokumen sedang disusun.".
+  - Dokumen hasil tetap **publik dan permanen**. Kalau berhasil, pekerjaan latar mengirim file
+    PDF/DOCX beserta ringkasan seperti sekarang sebagai followup baru yang **tidak ephemeral**
+    (`POST /webhooks/{application_id}/{token}` tanpa flags 64). Setelah file terkirim, pesan
+    langkah (`@original`, ephemeral) diganti menjadi "Dokumen selesai ✓ — file dikirim di
+    bawah." tanpa tombol.
+  - Draft baru ditandai `completed` setelah file sampai di Discord. Kalau penyusunan atau
+    pengiriman gagal, draft dikembalikan ke status pengumpulan dan `@original` diganti dengan
+    pesan error serta tombol "Coba lagi" (`create_doc`). Tombol itu hanya muncul kalau draft
+    memang bisa dicoba lagi (misalnya tidak untuk "Draft aktif tidak ditemukan").
+  - `/create_doc` tetap seperti sekarang: deferred type 5 publik, lalu file mengisi pesan itu.
 - **Pengecualian:** menu `!start` yang dikirim ke channel (pesan non-ephemeral, `message.flags`
   tanpa 64) tetap bisa dipakai banyak orang. Memilih dari menu itu dibalas type 4 ephemeral,
   seperti sekarang. Menu `/start` ephemeral sudah diganti dengan type 7 (commit 0a90376).
 - Perintah teks Gateway (`!status`, `!create_doc`, …) tetap mengirim pesan channel seperti
-  sekarang. Tombol di pesan itu mengikuti aturan type 7 di atas.
+  sekarang. Pesan channel itu publik, jadi tidak pernah ditimpa: tombol dan modal dari pesan
+  non-ephemeral dibalas type 4 ephemeral berisi langkah berikutnya. Type 7 hanya dipakai kalau
+  pesan asal ephemeral (`message.flags` berisi 64).
+- Tombol atau modal dari langkah yang sudah lewat (`open_field:X`, `skip_field:X`, modal untuk
+  X, padahal langkah aktif bukan X) dibalas ephemeral "Langkah ini sudah lewat. Lanjutkan dari
+  pesan terbaru.".
 
 ## Batasan
 
@@ -46,6 +59,8 @@ dua kali. User ingin "satu tombol, satu aksi".
 - Setiap jenis tombol yang sukses dibalas `type: 7` dengan komponen langkah berikutnya.
 - Error dibalas type 4 ephemeral.
 - Modal submit dari tombol dibalas type 7.
-- Create Doc dibalas type 7 tanpa komponen, dan pekerjaan latar ditandai untuk mengedit pesan
-  asal.
+- Create Doc dibalas type 7 tanpa komponen, dan pekerjaan latar ditandai berasal dari tombol
+  (file dikirim sebagai followup publik). Create Doc kedua saat draft `generating` ditolak.
+- Tombol dan modal dari pesan non-ephemeral (flags 0) dibalas type 4 ephemeral.
+- Tombol dan modal langkah lama ditolak.
 - Pilihan dari menu `!start` non-ephemeral tetap type 4.

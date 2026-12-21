@@ -6,6 +6,11 @@ use crate::config::services::BotSettings;
 use crate::services::bot_handler;
 use crate::services::discord::{DiscordClient, DiscordInteraction};
 
+/// How long a deferred job waits so Discord has the interaction response before the job edits
+/// `@original`. The response leaves within milliseconds; this is margin, and the job takes
+/// seconds anyway (downloads, rendering).
+const WEBHOOK_DEFERRED_DELAY: std::time::Duration = std::time::Duration::from_millis(1500);
+
 pub async fn health() -> Json<Value> {
     Json(json!({
         "status": "ok",
@@ -26,6 +31,9 @@ pub async fn discord_interactions(
     if let Some(job) = outcome.deferred {
         let dc = DiscordClient::new(settings.token.clone(), settings.application_id.clone());
         laravel::task::spawn(async move {
+            // `@original` only exists once Discord has processed this HTTP response, and the
+            // handler can't run code after returning it, so the job waits a moment first.
+            tokio::time::sleep(WEBHOOK_DEFERRED_DELAY).await;
             bot_handler::run_deferred_job(&dc, job).await;
         });
     }

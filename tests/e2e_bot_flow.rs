@@ -1751,25 +1751,235 @@ async fn create_doc_button_replaces_message_and_defers(app: Application) -> lara
     let out = handle(click("create_doc")).await?;
     assert_replaces("create_doc", &out.response, "Sedang menyusun dokumen");
     assert_eq!(out.response["data"]["components"], json!([]));
-    // The job edits that same message (`@original` of the click), with "Coba lagi" on failure.
+    // The job edits that same message (`@original` of the click) and posts the file publicly
+    // below it, with "Coba lagi" on failure.
     assert!(matches!(
         out.deferred,
         Some(bot_handler::DeferredJob::CreateDoc {
-            replaces_message: true,
+            from_button: true,
             ..
         })
     ));
+    // The callback never reached Discord: the draft goes back to collecting.
+    bot_handler::abandon_deferred_job(out.deferred.unwrap()).await;
 
     // The `/create_doc` slash command keeps its deferred new message.
     let out = handle(admin_interaction(2, json!({ "name": "create_doc" }))).await?;
     assert_eq!(out.response["type"], CALLBACK_DEFERRED_CHANNEL_MESSAGE);
+    assert!(
+        out.response["data"].get("flags").is_none(),
+        "{}",
+        out.response
+    );
     assert!(matches!(
         out.deferred,
         Some(bot_handler::DeferredJob::CreateDoc {
-            replaces_message: false,
+            from_button: false,
             ..
         })
     ));
+    Ok(())
+}
+
+/// `/upload` of one photo for the admin's active draft.
+async fn upload_one_photo(app: &Application) {
+    let upload = admin_interaction(
+        2,
+        json!({
+            "name": "upload",
+            "options": [{ "name": "foto1", "type": 11, "value": "a1" }],
+            "resolved": { "attachments": {
+                "a1": { "id": "a1", "filename": "1.png", "url": "https://cdn.example.invalid/1.png", "content_type": "image/png" }
+            } }
+        }),
+    );
+    post_signed_interaction(app, &upload).await.assert_ok();
+}
+
+async fn handle_direct(payload: Value) -> laravel::Result<bot_handler::InteractionOutcome> {
+    let settings = laravel::config()
+        .section::<app::config::services::BotSettings>()
+        .clone();
+    let interaction: DiscordInteraction = serde_json::from_value(payload).unwrap();
+    bot_handler::handle_interaction(&settings, interaction).await
+}
+
+#[laravel::test]
+async fn create_doc_claims_the_draft_once(app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    post_signed_interaction(&app, &click("start_doc:d2p"))
+        .await
+        .assert_ok();
+    upload_one_photo(&app).await;
+    let draft = latest_session().await?;
+
+    let first = handle_direct(click("create_doc")).await?;
+    assert_replaces("first", &first.response, "Sedang menyusun dokumen");
+    let job = first.deferred.expect("first click starts the job");
+    assert_eq!(latest_session().await?.status, "generating");
+
+    // A second fast click, or `/create_doc`, while that job runs: refused, no second job.
+    for (step, payload) in [
+        ("second click", click("create_doc")),
+        (
+            "slash",
+            admin_interaction(2, json!({ "name": "create_doc" })),
+        ),
+    ] {
+        let out = handle_direct(payload).await?;
+        assert_ephemeral_notice(step, &out.response);
+        assert_eq!(
+            out.response["data"]["content"], "Dokumen sedang disusun.",
+            "{step}"
+        );
+        assert!(out.deferred.is_none(), "{step}");
+    }
+
+    // A job that can't finish releases the draft, so "Coba lagi" really starts again.
+    bot_handler::abandon_deferred_job(job).await;
+    let session = latest_session().await?;
+    assert_eq!(session.id, draft.id);
+    assert_eq!(session.status, draft.status);
+    let retry = handle_direct(click("create_doc")).await?;
+    assert_replaces("retry", &retry.response, "Sedang menyusun dokumen");
+    assert!(retry.deferred.is_some());
+    Ok(())
+}
+
+/// A component interaction coming from a public channel message (`!status`, Gateway prompts).
+fn public_click(custom_id: &str) -> Value {
+    let mut payload = click(custom_id);
+    payload["message"] = json!({ "id": "800", "flags": 0 });
+    payload
+}
+
+/// The next step as a fresh ephemeral message, leaving the public message untouched.
+fn assert_ephemeral_step(step: &str, body: &Value, expected: &str) {
+    assert_ephemeral_notice(step, body);
+    assert!(body["data"]["components"].is_array(), "{step}: {body}");
+    let content = content_of_body(body);
+    assert!(content.contains(expected), "{step}: {content}");
+}
+
+fn content_of_body(body: &Value) -> &str {
+    body["data"]["content"].as_str().unwrap_or_default()
+}
+
+#[laravel::test]
+async fn public_messages_are_never_replaced(app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let choice = guided_uat_choice("uat-public").await?;
+    post_signed_interaction(&app, &select_choice(&choice))
+        .await
+        .assert_ok();
+
+    let mut submit = modal_submit("project_name", "IBSS", true);
+    submit["message"] = json!({ "id": "800", "flags": 0 });
+    let body = post_signed_interaction(&app, &submit).await.json();
+    assert_ephemeral_step("modal", &body, "Catatan");
+
+    let steps = [
+        ("skip", "skip_field", "Pre-Check"),
+        ("next", "next_section", "Approval"),
+        ("prev", "prev_section", "Pre-Check"),
+        ("start_doc", "start_doc:uat-public", "Nama Project"),
+    ];
+    for (step, id, expected) in steps {
+        let body = post_signed_interaction(&app, &public_click(id))
+            .await
+            .json();
+        assert_ephemeral_step(step, &body, expected);
+    }
+
+    let body = post_signed_interaction(&app, &public_click("cancel_doc"))
+        .await
+        .json();
+    assert_ephemeral_notice("cancel", &body);
+    assert!(content_of_body(&body).contains("dibatalkan"), "{body}");
+
+    // Create Doc from a public message: an ephemeral "pending" message the job then edits.
+    post_signed_interaction(&app, &public_click("start_doc:d2p"))
+        .await
+        .assert_ok();
+    upload_one_photo(&app).await;
+    let out = handle_direct(public_click("create_doc")).await?;
+    assert_ephemeral_notice("create_doc", &out.response);
+    assert!(
+        content_of_body(&out.response).contains("Sedang menyusun dokumen"),
+        "{}",
+        out.response
+    );
+    assert!(matches!(
+        out.deferred,
+        Some(bot_handler::DeferredJob::CreateDoc {
+            from_button: true,
+            ..
+        })
+    ));
+    Ok(())
+}
+
+#[laravel::test]
+async fn stale_step_buttons_are_refused(app: Application) -> laravel::Result<()> {
+    const STALE: &str = "Langkah ini sudah lewat. Lanjutkan dari pesan terbaru.";
+    seeder::ensure_seeded().await?;
+    let choice = guided_uat_choice("uat-stale").await?;
+    post_signed_interaction(&app, &select_choice(&choice))
+        .await
+        .assert_ok();
+    let body = post_signed_interaction(&app, &modal_submit("project_name", "IBSS", true))
+        .await
+        .json();
+    assert_replaces("submit", &body, "Catatan");
+    // The skip button names the field it skips.
+    assert_eq!(
+        body["data"]["components"][0]["components"][1]["custom_id"], "skip_field:notes",
+        "{body}"
+    );
+
+    // Buttons and modals left over from the project_name step.
+    let stale = [
+        ("modal again", modal_submit("project_name", "LAIN", true)),
+        ("open old field", click("open_field:project_name")),
+        ("skip old field", click("skip_field:project_name")),
+    ];
+    for (step, payload) in stale {
+        let body = post_signed_interaction(&app, &payload).await.json();
+        assert_ephemeral_notice(step, &body);
+        assert_eq!(body["data"]["content"], STALE, "{step}");
+    }
+    let session = latest_session().await?;
+    assert_eq!(session.current_step_key.as_deref(), Some("notes"));
+    assert!(
+        session.fields_data.contains("IBSS"),
+        "{}",
+        session.fields_data
+    );
+
+    let body = post_signed_interaction(&app, &click("skip_field:notes"))
+        .await
+        .json();
+    assert_replaces("skip current", &body, "Pre-Check");
+
+    // Now on a photo step: no field button applies any more.
+    let stale = [
+        ("open field", click("open_field:notes")),
+        ("modal field", modal_submit("notes", "x", true)),
+        ("legacy skip", click("skip_field")),
+        ("keyed skip", click("skip_field:notes")),
+    ];
+    for (step, payload) in stale {
+        let body = post_signed_interaction(&app, &payload).await.json();
+        assert_ephemeral_notice(step, &body);
+        assert_eq!(body["data"]["content"], STALE, "{step}");
+    }
+    let session = latest_session().await?;
+    assert_eq!(session.current_step_key.as_deref(), Some("pre_check"));
+    assert!(
+        !session.fields_data.contains("\"x\""),
+        "{}",
+        session.fields_data
+    );
     Ok(())
 }
 

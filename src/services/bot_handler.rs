@@ -26,12 +26,17 @@ const START_SELECT_ID: &str = "pilih_dokumen";
 const CHOICE_UNAVAILABLE: &str = "Pilihan ini sudah tidak aktif. Jalankan /start lagi.";
 /// Shown in place of the Create Doc message while the document is generated.
 const CREATE_DOC_PENDING: &str = "Sedang menyusun dokumen…";
+/// What the Create Doc message says once the file was posted publicly below it.
+const CREATE_DOC_DONE: &str = "Dokumen selesai ✓ — file dikirim di bawah.";
+/// Answer to Create Doc while a job for the same draft still runs.
+const CREATE_DOC_BUSY: &str = "Dokumen sedang disusun.";
+/// Answer to a button or modal of a step the draft has already moved past.
+const STEP_STALE: &str = "Langkah ini sudah lewat. Lanjutkan dari pesan terbaru.";
 
 type ButtonRows = Vec<Vec<ButtonDef>>;
 
-/// Outcome of a step: `Ok` is the next prompt, which replaces the message the button sat on;
-/// `Err` is a notice sent on its own, leaving that message and its buttons in place so the user
-/// can fix things and try again.
+/// Outcome of a step: `Ok` is the next prompt; `Err` is a notice sent on its own, leaving the
+/// message and its buttons in place so the user can fix things and try again.
 type StepReply = std::result::Result<(String, ButtonRows), String>;
 
 /// The reply as plain text plus buttons, for paths that always send a new message.
@@ -39,10 +44,14 @@ fn reply_parts(reply: StepReply) -> (String, ButtonRows) {
     reply.unwrap_or_else(|notice| (notice, Vec::new()))
 }
 
-/// Reply to a button: the next step replaces the message (type 7), a notice is ephemeral.
-fn component_reply(reply: StepReply) -> InteractionOutcome {
+/// Reply to a button, or to a modal opened from one. The next step replaces the bot's own
+/// ephemeral message (type 7) when `replace_source`; a public channel message (Gateway prompts,
+/// `!status`) is shared, so the clicker gets the next step as an ephemeral message instead.
+/// A notice is always ephemeral.
+fn step_reply(reply: StepReply, replace_source: bool) -> InteractionOutcome {
     let response = match reply {
-        Ok((content, rows)) => discord::update_message_response(&content, &rows),
+        Ok((content, rows)) if replace_source => discord::update_message_response(&content, &rows),
+        Ok((content, rows)) => discord::msg_response(&content, &rows, true),
         Err(notice) => discord::msg_response(&notice, &[], true),
     };
     InteractionOutcome {
@@ -52,9 +61,10 @@ fn component_reply(reply: StepReply) -> InteractionOutcome {
 }
 
 /// What replaces the Create Doc message when generation fails. From a button the message has
-/// lost its buttons, so it gets a "Coba lagi" button.
-fn create_doc_failure_reply(err: &str, from_button: bool) -> (String, ButtonRows) {
-    if !from_button {
+/// lost its buttons, so it gets a "Coba lagi" button, but only when the draft is back to
+/// collecting (`retryable`), so pressing it can succeed.
+fn create_doc_failure_reply(err: &str, from_button: bool, retryable: bool) -> (String, ButtonRows) {
+    if !from_button || !retryable {
         return (format!("Gagal membuat dokumen: {err}"), Vec::new());
     }
     (
@@ -90,10 +100,23 @@ impl AccessInfo {
 
 /// Result of synchronously evaluating a Discord Interaction.
 /// `response` is returned immediately (within Discord's 3-second SLA).
-/// `deferred` (if any) runs asynchronously and patches `@original`.
+/// `deferred` (if any) runs asynchronously, once Discord has `response`, and patches `@original`.
 pub struct InteractionOutcome {
     pub response: Value,
     pub deferred: Option<DeferredJob>,
+}
+
+/// A draft moved to `generating` for one Create Doc job; no other job can claim it until it is
+/// completed or released back to `resume_status`.
+pub struct CreateDocClaim {
+    session_id: i64,
+    resume_status: String,
+}
+
+/// Why a Create Doc job failed, and whether the draft is collecting again so a retry can work.
+struct CreateDocFailure {
+    message: String,
+    retryable: bool,
 }
 
 pub enum DeferredJob {
@@ -101,9 +124,12 @@ pub enum DeferredJob {
         app_id: String,
         token: String,
         user: DiscordUser,
-        /// Started from the Create Doc button: `@original` is the message that held it (already
-        /// replaced by `CREATE_DOC_PENDING`), and a failure puts a "Coba lagi" button back.
-        replaces_message: bool,
+        claim: CreateDocClaim,
+        /// Started from the Create Doc button: `@original` is the bot's ephemeral step message
+        /// (showing `CREATE_DOC_PENDING`). The file goes out as a public followup and
+        /// `@original` becomes `CREATE_DOC_DONE`; a failure puts a "Coba lagi" button there.
+        /// Otherwise (`/create_doc`) `@original` is the public deferred reply and gets the file.
+        from_button: bool,
     },
     AdminUploadTemplate {
         app_id: String,
@@ -118,20 +144,54 @@ pub enum DeferredJob {
     },
 }
 
+/// For a job whose interaction callback never reached Discord: nobody will see its result, so
+/// it is not run, and a claimed draft goes back to collecting.
+pub async fn abandon_deferred_job(job: DeferredJob) {
+    if let DeferredJob::CreateDoc { claim, .. } = job {
+        if !release_claim(&claim).await {
+            tracing::warn!(
+                session_id = claim.session_id,
+                "Could not release abandoned create_doc draft"
+            );
+        }
+    }
+}
+
+async fn edit_original_or_warn(
+    dc: &DiscordClient,
+    app_id: &str,
+    token: &str,
+    content: &str,
+    rows: &[Vec<ButtonDef>],
+) {
+    if let Err(err) = dc
+        .edit_interaction_response(app_id, token, content, rows)
+        .await
+    {
+        tracing::warn!(error = %err, "Editing the interaction's @original failed");
+    }
+}
+
 pub async fn run_deferred_job(dc: &DiscordClient, job: DeferredJob) {
     match job {
         DeferredJob::CreateDoc {
             app_id,
             token,
             user,
-            replaces_message,
+            claim,
+            from_button,
         } => {
-            if let Err(err) = exec_create_doc_deferred(dc, &app_id, &token, &user).await {
-                tracing::error!(error = %err, "Deferred create_doc failed");
-                let (content, rows) = create_doc_failure_reply(&err.to_string(), replaces_message);
-                let _ = dc
-                    .edit_interaction_response(&app_id, &token, &content, &rows)
-                    .await;
+            if let Err(failure) =
+                exec_create_doc_deferred(dc, &app_id, &token, &user, &claim, from_button).await
+            {
+                tracing::error!(
+                    error = %failure.message,
+                    retryable = failure.retryable,
+                    "Deferred create_doc failed"
+                );
+                let (content, rows) =
+                    create_doc_failure_reply(&failure.message, from_button, failure.retryable);
+                edit_original_or_warn(dc, &app_id, &token, &content, &rows).await;
             }
         }
         DeferredJob::AdminUploadTemplate {
@@ -144,9 +204,7 @@ pub async fn run_deferred_job(dc: &DiscordClient, job: DeferredJob) {
                 Ok(m) => m,
                 Err(e) => format!("Gagal mengunggah template: {e}"),
             };
-            let _ = dc
-                .edit_interaction_response(&app_id, &token, &msg, &[])
-                .await;
+            edit_original_or_warn(dc, &app_id, &token, &msg, &[]).await;
         }
         DeferredJob::AdminUploadSchema {
             app_id,
@@ -157,9 +215,7 @@ pub async fn run_deferred_job(dc: &DiscordClient, job: DeferredJob) {
                 Ok(m) => m,
                 Err(e) => format!("Gagal memproses schema: {e}"),
             };
-            let _ = dc
-                .edit_interaction_response(&app_id, &token, &msg, &[])
-                .await;
+            edit_original_or_warn(dc, &app_id, &token, &msg, &[]).await;
         }
     }
 }
@@ -353,19 +409,23 @@ async fn handle_slash_command(
             })
         }
         "create_doc" => {
-            if let Some(err_msg) = validate_ready_for_create_doc(&user.id).await? {
-                return Ok(InteractionOutcome {
-                    response: discord::msg_response(&err_msg, &[], true),
-                    deferred: None,
-                });
-            }
+            let claim = match claim_for_create_doc(&user.id).await? {
+                Ok(claim) => claim,
+                Err(err_msg) => {
+                    return Ok(InteractionOutcome {
+                        response: discord::msg_response(&err_msg, &[], true),
+                        deferred: None,
+                    });
+                }
+            };
             Ok(InteractionOutcome {
                 response: discord::deferred_response(false),
                 deferred: Some(DeferredJob::CreateDoc {
                     app_id: interaction.application_id,
                     token: interaction.token,
                     user,
-                    replaces_message: false,
+                    claim,
+                    from_button: false,
                 }),
             })
         }
@@ -458,6 +518,9 @@ async fn handle_component(
         .as_ref()
         .and_then(|d| d["custom_id"].as_str())
         .unwrap_or("");
+    // Only the bot's own ephemeral messages are replaced; a public message (the `!start` menu,
+    // Gateway prompts, `!status`) stays for everyone and the clicker gets an ephemeral reply.
+    let replace = interaction.from_ephemeral_message();
 
     if custom_id == START_SELECT_ID {
         let value = interaction
@@ -466,38 +529,30 @@ async fn handle_component(
             .and_then(|d| d["values"][0].as_str())
             .unwrap_or("");
         // The ephemeral `/start` menu is replaced by the first step, so it can't be picked
-        // again (a second pick would silently cancel this draft). The `!start` menu is a
-        // channel message others may use too, so it stays and gets an ephemeral reply.
-        let response = match start_session_for_choice(&user.id, value).await? {
-            Some((content, rows)) if interaction.from_ephemeral_message() => {
-                discord::update_message_response(&content, &rows)
-            }
-            Some((content, rows)) => discord::msg_response(&content, &rows, true),
-            None => discord::msg_response(CHOICE_UNAVAILABLE, &[], true),
-        };
-        return Ok(InteractionOutcome {
-            response,
-            deferred: None,
-        });
+        // again (a second pick would silently cancel this draft).
+        let reply = start_session_for_choice(&user.id, value)
+            .await?
+            .ok_or_else(|| CHOICE_UNAVAILABLE.to_string());
+        return Ok(step_reply(reply, replace));
     }
 
     if let Some(slug) = custom_id.strip_prefix("start_doc:") {
-        return Ok(component_reply(
+        return Ok(step_reply(
             start_session_for_slug(&user.id, slug).await?,
+            replace,
         ));
     }
 
     if let Some(field_key) = custom_id.strip_prefix("open_field:") {
         let Some(session) = get_active_session(&user.id).await? else {
-            return Ok(InteractionOutcome {
-                response: discord::msg_response(
-                    "Belum ada draft aktif. Gunakan `/start`.",
-                    &[],
-                    true,
-                ),
-                deferred: None,
-            });
+            return Ok(step_reply(
+                Err("Belum ada draft aktif. Gunakan `/start`.".into()),
+                replace,
+            ));
         };
+        if !is_current_field(&session, field_key) {
+            return Ok(step_reply(Err(STEP_STALE.into()), replace));
+        }
         let doc_type: DocTypeRow = db::table("doc_types")
             .find_or_fail(session.doc_type_id)
             .await?;
@@ -517,28 +572,46 @@ async fn handle_component(
         }
     }
 
+    if let Some(field_key) = custom_id.strip_prefix("skip_field:") {
+        return Ok(step_reply(
+            skip_current_field(&user.id, Some(field_key)).await?,
+            replace,
+        ));
+    }
+
     // Every successful click replaces the message it sat on, so a used button can't be pressed
     // again; notices are ephemeral and leave that message as it is.
     match custom_id {
-        "skip_field" => Ok(component_reply(skip_current_field(&user.id).await?)),
-        "prev_section" => Ok(component_reply(move_to_section(&user.id, false).await?)),
-        "next_section" => Ok(component_reply(move_to_section(&user.id, true).await?)),
+        // Buttons sent before the skip button named its field.
+        "skip_field" => Ok(step_reply(
+            skip_current_field(&user.id, None).await?,
+            replace,
+        )),
+        "prev_section" => Ok(step_reply(move_to_section(&user.id, false).await?, replace)),
+        "next_section" => Ok(step_reply(move_to_section(&user.id, true).await?, replace)),
         "create_doc" => {
-            if let Some(err_msg) = validate_ready_for_create_doc(&user.id).await? {
-                return Ok(component_reply(Err(err_msg)));
-            }
+            let claim = match claim_for_create_doc(&user.id).await? {
+                Ok(claim) => claim,
+                Err(err_msg) => return Ok(step_reply(Err(err_msg), replace)),
+            };
+            let response = if replace {
+                discord::update_message_response(CREATE_DOC_PENDING, &[])
+            } else {
+                discord::msg_response(CREATE_DOC_PENDING, &[], true)
+            };
             Ok(InteractionOutcome {
-                response: discord::update_message_response(CREATE_DOC_PENDING, &[]),
+                response,
                 deferred: Some(DeferredJob::CreateDoc {
                     app_id: interaction.application_id,
                     token: interaction.token,
                     user,
-                    replaces_message: true,
+                    claim,
+                    from_button: true,
                 }),
             })
         }
-        "cancel_doc" => Ok(component_reply(cancel_active_session(&user.id).await?)),
-        _ => Ok(component_reply(Err("Tombol tidak dikenal.".into()))),
+        "cancel_doc" => Ok(step_reply(cancel_active_session(&user.id).await?, replace)),
+        _ => Ok(step_reply(Err("Tombol tidak dikenal.".into()), replace)),
     }
 }
 
@@ -546,15 +619,12 @@ async fn handle_modal_submit(
     interaction: DiscordInteraction,
     user: DiscordUser,
 ) -> Result<InteractionOutcome> {
-    // Only a modal opened from a message's button can update that message.
-    let from_message = interaction.message.is_some();
+    // Only a modal opened from a button on the bot's ephemeral message can update that message.
+    let replace = interaction.from_ephemeral_message();
     let data = interaction.data.unwrap_or(Value::Null);
     let custom_id = data["custom_id"].as_str().unwrap_or("");
     let Some(field_key) = custom_id.strip_prefix("modal_field:") else {
-        return Ok(InteractionOutcome {
-            response: discord::msg_response("Form tidak dikenal.", &[], true),
-            deferred: None,
-        });
+        return Ok(step_reply(Err("Form tidak dikenal.".into()), replace));
     };
 
     let value = data["components"]
@@ -567,14 +637,7 @@ async fn handle_modal_submit(
         .trim();
 
     let reply = submit_field_value(&user.id, Some(field_key), value).await?;
-    if from_message {
-        return Ok(component_reply(reply));
-    }
-    let (content, rows) = reply_parts(reply);
-    Ok(InteractionOutcome {
-        response: discord::msg_response(&content, &rows, true),
-        deferred: None,
-    })
+    Ok(step_reply(reply, replace))
 }
 
 /// Handle a regular DM/channel message delivered over Discord Gateway WebSocket.
@@ -642,26 +705,27 @@ pub async fn handle_gateway_message(
                 return Ok(());
             }
             "!create_doc" | "!done" => {
-                if let Some(err) = validate_ready_for_create_doc(&msg.author.id).await? {
-                    dc.send_channel_message(&msg.channel_id, &err, &[]).await?;
-                    return Ok(());
+                let claim = match claim_for_create_doc(&msg.author.id).await? {
+                    Ok(claim) => claim,
+                    Err(err) => {
+                        dc.send_channel_message(&msg.channel_id, &err, &[]).await?;
+                        return Ok(());
+                    }
+                };
+                if let Err(err) = dc
+                    .send_channel_message(
+                        &msg.channel_id,
+                        "Sedang memproses foto & menyusun dokumen, mohon tunggu...",
+                        &[],
+                    )
+                    .await
+                {
+                    release_claim(&claim).await;
+                    return Err(err);
                 }
-                dc.send_channel_message(
-                    &msg.channel_id,
-                    "Sedang memproses foto & menyusun dokumen, mohon tunggu...",
-                    &[],
-                )
-                .await?;
-                match generate_for_user(dc, &msg.author).await {
+                let failure = match generate_claimed(dc, &msg.author, &claim).await {
                     Ok((doc, doc_name)) => {
-                        let caption = format!(
-                            "**{}** selesai! ({} foto • {} • {} KB)\n`{}`",
-                            doc_name,
-                            doc.photo_count,
-                            doc.filename,
-                            doc.metrics.output_kb,
-                            doc.metrics.short_summary()
-                        );
+                        let caption = doc_caption(&doc, &doc_name);
                         let t_send = std::time::Instant::now();
                         let send_res = dc
                             .send_channel_file(
@@ -675,17 +739,27 @@ pub async fn handle_gateway_message(
                         let upload_ms = t_send.elapsed().as_millis() as i64;
                         record_upload_timing(doc.log_id, doc.metrics, upload_ms, &doc.filename)
                             .await;
-                        send_res?;
+                        match send_res {
+                            Ok(()) => {
+                                complete_claim(&claim).await;
+                                return Ok(());
+                            }
+                            Err(err) => release_claim_failure(&claim, err.to_string()).await,
+                        }
                     }
-                    Err(e) => {
-                        dc.send_channel_message(
-                            &msg.channel_id,
-                            &format!("Gagal membuat dokumen:\n{e}\n\nDraft foto Anda tetap tersimpan."),
-                            &[],
-                        )
-                        .await?;
-                    }
-                }
+                    Err(failure) => failure,
+                };
+                let kept = if failure.retryable {
+                    "\n\nDraft foto Anda tetap tersimpan."
+                } else {
+                    ""
+                };
+                dc.send_channel_message(
+                    &msg.channel_id,
+                    &format!("Gagal membuat dokumen:\n{}{kept}", failure.message),
+                    &[],
+                )
+                .await?;
                 return Ok(());
             }
             _ => {}
@@ -922,7 +996,10 @@ fn render_step_prompt(
                     format!("open_field:{}", field.key),
                 )];
                 if !field.required {
-                    row1.push(ButtonDef::secondary("Lewati (Skip)", "skip_field"));
+                    row1.push(ButtonDef::secondary(
+                        "Lewati (Skip)",
+                        format!("skip_field:{}", field.key),
+                    ));
                 }
                 let row2 = vec![ButtonDef::danger("Batalkan Draft", "cancel_doc")];
                 return (msg, vec![row1, row2]);
@@ -1000,10 +1077,17 @@ async fn submit_field_value(
         .await?;
     let schema = DocSchema::from_json(&doc_type.schema_json).map_err(lerr)?;
 
-    let field_key = expected_key
-        .map(|s| s.to_string())
-        .or_else(|| session.current_step_key.clone());
-    let Some(current_key) = field_key else {
+    // A modal names its field; it only counts while that field is still the current step.
+    if let Some(key) = expected_key {
+        if !is_current_field(&session, key) {
+            return Ok(Err(STEP_STALE.into()));
+        }
+    }
+    let Some(current_key) = session
+        .current_step_key
+        .clone()
+        .filter(|_| session.status == STATUS_COLLECTING_FIELDS)
+    else {
         return Ok(Err("Tidak ada field aktif.".into()));
     };
     let required = schema.find_field(&current_key).is_some_and(|f| f.required);
@@ -1038,10 +1122,24 @@ async fn submit_field_value(
     )))
 }
 
-async fn skip_current_field(discord_user_id: &str) -> Result<StepReply> {
+/// Whether `field_key` is the field the draft is waiting for, so its button or modal still applies.
+fn is_current_field(session: &DocSessionRow, field_key: &str) -> bool {
+    session.status == STATUS_COLLECTING_FIELDS
+        && session.current_step_key.as_deref() == Some(field_key)
+}
+
+/// `expected_key` is the field named on the skip button; `None` for buttons sent before it was.
+async fn skip_current_field(
+    discord_user_id: &str,
+    expected_key: Option<&str>,
+) -> Result<StepReply> {
     let Some(session) = get_active_session(discord_user_id).await? else {
         return Ok(Err("Belum ada draft aktif.".into()));
     };
+    let current = expected_key.or(session.current_step_key.as_deref());
+    if !current.is_some_and(|key| is_current_field(&session, key)) {
+        return Ok(Err(STEP_STALE.into()));
+    }
     let doc_type: DocTypeRow = db::table("doc_types")
         .find_or_fail(session.doc_type_id)
         .await?;
@@ -1308,12 +1406,7 @@ async fn cancel_active_session(discord_user_id: &str) -> Result<StepReply> {
     })
 }
 
-async fn validate_ready_for_create_doc(discord_user_id: &str) -> Result<Option<String>> {
-    let Some(session) = get_active_session(discord_user_id).await? else {
-        return Ok(Some(
-            "Belum ada draft aktif. Gunakan `/start` terlebih dahulu.".into(),
-        ));
-    };
+async fn validate_ready_for_create_doc(session: &DocSessionRow) -> Result<Option<String>> {
     let doc_type: DocTypeRow = db::table("doc_types")
         .find_or_fail(session.doc_type_id)
         .await?;
@@ -1388,11 +1481,115 @@ async fn resolve_creator_info(user: &DiscordUser) -> crate::services::typst_gen:
     }
 }
 
-async fn generate_for_user(
+type GeneratedDocument = crate::services::doc_service::GeneratedDocument;
+
+fn doc_caption(doc: &GeneratedDocument, doc_name: &str) -> String {
+    format!(
+        "**{}** selesai! ({} foto • {} • {} KB)\n`{}`",
+        doc_name,
+        doc.photo_count,
+        doc.filename,
+        doc.metrics.output_kb,
+        doc.metrics.short_summary()
+    )
+}
+
+/// Validate the user's draft and move it to `generating` in one conditional UPDATE, so of two
+/// fast Create Doc clicks only one starts a job. `Err` is the notice for the user.
+async fn claim_for_create_doc(
+    discord_user_id: &str,
+) -> Result<std::result::Result<CreateDocClaim, String>> {
+    let Some(session) = get_active_session(discord_user_id).await? else {
+        let latest_status: Option<String> = db::table("doc_sessions")
+            .filter(col("discord_user_id").eq(discord_user_id))
+            .order_by(col("id").desc())
+            .value("status")
+            .await?;
+        if latest_status.as_deref() == Some(STATUS_GENERATING) {
+            return Ok(Err(CREATE_DOC_BUSY.into()));
+        }
+        return Ok(Err(
+            "Belum ada draft aktif. Gunakan `/start` terlebih dahulu.".into(),
+        ));
+    };
+    if let Some(err_msg) = validate_ready_for_create_doc(&session).await? {
+        return Ok(Err(err_msg));
+    }
+    // Only from the state just validated: a click that lost the race finds it changed.
+    let claimed = db::table("doc_sessions")
+        .filter(col("id").eq(session.id) & col("status").eq(session.status.as_str()))
+        .update(values! {
+            status: STATUS_GENERATING,
+            updated_at: laravel::now(),
+        })
+        .await?;
+    if claimed == 0 {
+        return Ok(Err(CREATE_DOC_BUSY.into()));
+    }
+    Ok(Ok(CreateDocClaim {
+        session_id: session.id,
+        resume_status: session.status,
+    }))
+}
+
+/// Put a claimed draft back to collecting. `false` when it is no longer `generating` (gone,
+/// cancelled, completed) or the update failed, i.e. a retry could not pick it up.
+async fn release_claim(claim: &CreateDocClaim) -> bool {
+    let released = db::table("doc_sessions")
+        .filter(col("id").eq(claim.session_id) & col("status").eq(STATUS_GENERATING))
+        .update(values! {
+            status: claim.resume_status.clone(),
+            updated_at: laravel::now(),
+        })
+        .await;
+    match released {
+        Ok(rows) => rows > 0,
+        Err(err) => {
+            tracing::warn!(error = %err, session_id = claim.session_id, "Releasing create_doc draft failed");
+            false
+        }
+    }
+}
+
+async fn release_claim_failure(claim: &CreateDocClaim, message: String) -> CreateDocFailure {
+    let retryable = release_claim(claim).await;
+    CreateDocFailure { message, retryable }
+}
+
+/// Mark the draft completed, once its file has reached Discord.
+async fn complete_claim(claim: &CreateDocClaim) {
+    let completed = db::table("doc_sessions")
+        .filter(col("id").eq(claim.session_id) & col("status").eq(STATUS_GENERATING))
+        .update(values! {
+            status: STATUS_COMPLETED,
+            updated_at: laravel::now(),
+        })
+        .await;
+    if let Err(err) = completed {
+        tracing::warn!(error = %err, session_id = claim.session_id, "Marking draft completed failed");
+    }
+}
+
+/// Generate the claimed draft's document; on failure the draft is released for a retry.
+async fn generate_claimed(
     dc: &DiscordClient,
     user: &DiscordUser,
-) -> Result<(crate::services::doc_service::GeneratedDocument, String)> {
-    let session = get_active_session(&user.id)
+    claim: &CreateDocClaim,
+) -> std::result::Result<(GeneratedDocument, String), CreateDocFailure> {
+    match try_generate_claimed(dc, user, claim).await {
+        Ok(generated) => Ok(generated),
+        Err(err) => Err(release_claim_failure(claim, err.to_string()).await),
+    }
+}
+
+async fn try_generate_claimed(
+    dc: &DiscordClient,
+    user: &DiscordUser,
+    claim: &CreateDocClaim,
+) -> Result<(GeneratedDocument, String)> {
+    let session: DocSessionRow = db::table("doc_sessions")
+        .filter(col("id").eq(claim.session_id) & col("status").eq(STATUS_GENERATING))
+        .first()
         .await?
         .ok_or_else(|| laravel::Error::msg("Draft aktif tidak ditemukan."))?;
     let doc_type: DocTypeRow = db::table("doc_types")
@@ -1401,66 +1598,39 @@ async fn generate_for_user(
     let schema = DocSchema::from_json(&doc_type.schema_json).map_err(lerr)?;
     let creator = resolve_creator_info(user).await;
 
-    db::table("doc_sessions")
-        .filter(col("id").eq(session.id))
-        .update(values! {
-            status: STATUS_GENERATING,
-            updated_at: laravel::now(),
-        })
-        .await?;
-
-    match generate_document_for_session(dc, &session, &doc_type, &schema, &creator).await
-    {
-        Ok(doc) => {
-            db::table("doc_sessions")
-                .filter(col("id").eq(session.id))
-                .update(values! {
-                    status: STATUS_COMPLETED,
-                    updated_at: laravel::now(),
-                })
-                .await?;
-            Ok((doc, doc_type.name))
-        }
+    match generate_document_for_session(dc, &session, &doc_type, &schema, &creator).await {
+        Ok(doc) => Ok((doc, doc_type.name)),
         Err(err) => {
-            let msg = format!("{err}");
             log_generation_error(
                 session.id,
                 &user.id,
                 &doc_type.slug,
                 &doc_type.output_format,
-                &msg,
+                &format!("{err}"),
             )
             .await;
-            db::table("doc_sessions")
-                .filter(col("id").eq(session.id))
-                .update(values! {
-                    status: STATUS_COLLECTING_PHOTOS,
-                    updated_at: laravel::now(),
-                })
-                .await?;
             Err(err)
         }
     }
 }
 
+/// The draft is marked completed only after the file reached Discord; any failure before that
+/// releases it, so "Coba lagi" (or `/create_doc`) can start again.
 async fn exec_create_doc_deferred(
     dc: &DiscordClient,
     app_id: &str,
     token: &str,
     user: &DiscordUser,
-) -> Result<()> {
-    let (doc, doc_name) = generate_for_user(dc, user).await?;
-    let caption = format!(
-        "**{}** selesai! ({} foto • {} • {} KB)\n`{}`",
-        doc_name,
-        doc.photo_count,
-        doc.filename,
-        doc.metrics.output_kb,
-        doc.metrics.short_summary()
-    );
+    claim: &CreateDocClaim,
+    from_button: bool,
+) -> std::result::Result<(), CreateDocFailure> {
+    let (doc, doc_name) = generate_claimed(dc, user, claim).await?;
+    let caption = doc_caption(&doc, &doc_name);
     let t_send = std::time::Instant::now();
-    let send_res = dc
-        .edit_interaction_with_file(
+    // `@original` of a button is the clicker's ephemeral step message, so the finished document
+    // goes out as a new public message; `/create_doc`'s `@original` is already public.
+    let send_res = if from_button {
+        dc.send_followup_with_file(
             app_id,
             token,
             &caption,
@@ -1468,10 +1638,28 @@ async fn exec_create_doc_deferred(
             &doc.mime_type,
             doc.bytes,
         )
-        .await;
+        .await
+    } else {
+        dc.edit_interaction_with_file(
+            app_id,
+            token,
+            &caption,
+            &doc.filename,
+            &doc.mime_type,
+            doc.bytes,
+        )
+        .await
+    };
     let upload_ms = t_send.elapsed().as_millis() as i64;
     record_upload_timing(doc.log_id, doc.metrics, upload_ms, &doc.filename).await;
-    send_res
+    if let Err(err) = send_res {
+        return Err(release_claim_failure(claim, err.to_string()).await);
+    }
+    complete_claim(claim).await;
+    if from_button {
+        edit_original_or_warn(dc, app_id, token, CREATE_DOC_DONE, &[]).await;
+    }
+    Ok(())
 }
 
 // ======================= ADMIN COMMANDS =======================
@@ -1740,7 +1928,7 @@ mod tests {
 
     #[test]
     fn create_doc_failure_from_button_offers_retry() {
-        let (content, rows) = create_doc_failure_reply("Typst error", true);
+        let (content, rows) = create_doc_failure_reply("Typst error", true, true);
         assert!(
             content.contains("Gagal membuat dokumen: Typst error"),
             "{content}"
@@ -1752,8 +1940,21 @@ mod tests {
         assert_eq!(rows[0][0].style, discord::BTN_SUCCESS);
 
         // `/create_doc` made a new message; no button there, as before.
-        let (content, rows) = create_doc_failure_reply("Typst error", false);
+        let (content, rows) = create_doc_failure_reply("Typst error", false, true);
         assert_eq!(content, "Gagal membuat dokumen: Typst error");
+        assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn create_doc_failure_without_draft_offers_no_retry() {
+        // The draft is gone (or could not be put back), so "Coba lagi" could never succeed.
+        let (content, rows) = create_doc_failure_reply("Draft aktif tidak ditemukan.", true, false);
+        assert!(
+            content.contains("Draft aktif tidak ditemukan."),
+            "{content}"
+        );
+        assert!(!content.contains("Coba lagi"), "{content}");
+        assert!(!content.contains("tetap tersimpan"), "{content}");
         assert!(rows.is_empty());
     }
 }

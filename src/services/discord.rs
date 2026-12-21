@@ -314,6 +314,11 @@ pub fn msg_response_select(content: &str, select: &SelectDef, ephemeral: bool) -
     resp
 }
 
+/// `payload_json` of a followup carrying a file: no `flags`, so everyone in the channel sees it.
+pub fn followup_file_payload(content: &str) -> Value {
+    json!({ "content": truncate_str(content, 1950) })
+}
+
 pub fn deferred_response(ephemeral: bool) -> Value {
     let mut data = json!({});
     if ephemeral {
@@ -599,6 +604,42 @@ impl DiscordClient {
         Ok(())
     }
 
+    /// Post a new, public followup message for the interaction with a generated file attached.
+    pub async fn send_followup_with_file(
+        &self,
+        app_id: &str,
+        interaction_token: &str,
+        content: &str,
+        filename: &str,
+        mime_type: &str,
+        bytes: Vec<u8>,
+    ) -> Result<()> {
+        let url = format!("{DISCORD_API_BASE}/webhooks/{app_id}/{interaction_token}");
+        let file_part = Part::bytes(bytes)
+            .file_name(filename.to_string())
+            .mime_str(mime_type)
+            .map_err(dc_err)?;
+        let form = Form::new()
+            .text("payload_json", followup_file_payload(content).to_string())
+            .part("files[0]", file_part);
+
+        let resp = self
+            .http
+            .post(&url)
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|e| dc_err(format!("Discord followup doc failed: {e}")))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(dc_err(format!(
+                "Discord followup doc error ({status}): {body}"
+            )));
+        }
+        Ok(())
+    }
+
     /// Send a regular message in a Discord channel/DM (used by Gateway mode).
     pub async fn send_channel_message(
         &self,
@@ -858,5 +899,12 @@ mod tests {
 
         let public = msg_response_select("Halo", &select, false);
         assert!(public["data"].get("flags").is_none());
+    }
+
+    #[test]
+    fn file_followup_is_public() {
+        let payload = followup_file_payload("**D2P** selesai!");
+        assert_eq!(payload["content"], "**D2P** selesai!");
+        assert!(payload.get("flags").is_none(), "{payload}");
     }
 }

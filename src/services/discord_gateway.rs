@@ -175,18 +175,30 @@ async fn run_single_session(dc: &DiscordClient, settings: &BotSettings) -> larav
                                 let itoken = inter.token.clone();
                                 match bot_handler::handle_interaction(&settings_clone, inter).await {
                                     Ok(outcome) => {
-                                        if let Err(err) = dc_clone
+                                        let callback = dc_clone
                                             .create_interaction_callback(
                                                 &iid,
                                                 &itoken,
                                                 outcome.response,
                                             )
-                                            .await
-                                        {
-                                            tracing::error!(error = %err, "Gateway interaction callback failed");
-                                        }
-                                        if let Some(job) = outcome.deferred {
-                                            bot_handler::run_deferred_job(&dc_clone, job).await;
+                                            .await;
+                                        match (callback, outcome.deferred) {
+                                            (Ok(()), Some(job)) => {
+                                                bot_handler::run_deferred_job(&dc_clone, job).await;
+                                            }
+                                            (Ok(()), None) => {}
+                                            // Discord never got the reply, so `@original` does not
+                                            // exist and nobody would see the job's result.
+                                            (Err(err), job) => {
+                                                tracing::warn!(
+                                                    error = %err,
+                                                    skipped_job = job.is_some(),
+                                                    "Gateway interaction callback failed; deferred job not run"
+                                                );
+                                                if let Some(job) = job {
+                                                    bot_handler::abandon_deferred_job(job).await;
+                                                }
+                                            }
                                         }
                                     }
                                     Err(err) => {
