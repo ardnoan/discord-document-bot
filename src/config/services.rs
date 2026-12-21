@@ -33,6 +33,11 @@ pub struct BotSettings {
     /// Shared password for the Web Admin Panel at /admin.
     #[env("ADMIN_PASSWORD", default = "")]
     pub admin_password: String,
+
+    /// Reverse proxies whose `X-Forwarded-*` headers are trusted: comma-separated IPs/CIDRs or `*`.
+    /// Empty = trust no proxy (direct hosting such as Wispbyte); `*` behind Render / Koyeb.
+    #[env("TRUSTED_PROXIES", default = "")]
+    pub trusted_proxies: String,
 }
 
 /// Shown on the login page and logged at boot while `ADMIN_PASSWORD` is unsafe.
@@ -51,9 +56,18 @@ pub fn admin_password_is_weak(password: &str) -> bool {
         || password.chars().count() < MIN_ADMIN_PASSWORD_CHARS
 }
 
+/// Splits `TRUSTED_PROXIES` on commas, trimming each entry and dropping empty ones.
+pub fn parse_trusted_proxies(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|proxy| !proxy.is_empty())
+        .map(String::from)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::admin_password_is_weak;
+    use super::{admin_password_is_weak, parse_trusted_proxies};
 
     #[test]
     fn weak_admin_passwords_are_rejected() {
@@ -65,5 +79,15 @@ mod tests {
         assert!(admin_password_is_weak("short-pw-11"));
         assert!(!admin_password_is_weak("test-admin-pw"));
         assert!(!admin_password_is_weak("abcdefghijkl"));
+    }
+
+    #[test]
+    fn trusted_proxies_are_parsed() {
+        assert!(parse_trusted_proxies("").is_empty());
+        assert!(parse_trusted_proxies(" , ").is_empty());
+        assert_eq!(
+            parse_trusted_proxies(" 10.0.0.0/8 , ,*"),
+            ["10.0.0.0/8", "*"]
+        );
     }
 }

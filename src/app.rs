@@ -1,7 +1,9 @@
 use laravel::foundation::ApplicationBuilder;
 use laravel::prelude::*;
 
-use crate::config::services::{BotSettings, WEAK_ADMIN_PASSWORD_MESSAGE, admin_password_is_weak};
+use crate::config::services::{
+    BotSettings, WEAK_ADMIN_PASSWORD_MESSAGE, admin_password_is_weak, parse_trusted_proxies,
+};
 use crate::routes;
 use crate::services::{discord_gateway, seeder};
 
@@ -10,9 +12,15 @@ laravel::db::migrations!(fn migrations = "database/migrations");
 pub fn configure() -> ApplicationBuilder {
     Application::configure()
         .with_migrations(migrations())
-        .with_middleware(|middleware, _| {
-            // Trust reverse proxies on Render / Koyeb so HTTPS & client IP are detected accurately
-            middleware.trust_proxies(["*"]);
+        .with_middleware(|middleware, config| {
+            // Only trust `X-Forwarded-*` from the proxies in TRUSTED_PROXIES (`*` on Render / Koyeb).
+            // Empty = trust none, so clients can't spoof their IP on direct hosting (Wispbyte).
+            let proxies = parse_trusted_proxies(&config.section::<BotSettings>().trusted_proxies);
+            if !proxies.is_empty()
+                && let Err(error) = middleware.try_trust_proxies(&proxies)
+            {
+                tracing::warn!("TRUSTED_PROXIES tidak valid, tidak ada proxy yang dipercaya: {error}");
+            }
         })
         .with_routing(|routing, _| {
             routing

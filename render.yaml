@@ -35,3 +35,5 @@ services:
         sync: false
       - key: ADMIN_PASSWORD
         sync: false
+      - key: TRUSTED_PROXIES
+        value: "*" # Render sits behind its proxy; trust X-Forwarded-* from it
