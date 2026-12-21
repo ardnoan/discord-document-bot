@@ -20,6 +20,7 @@
       --biru-tua: #1d6fa5;
       --merah: #ff004d;
       --merah-tua: #7e2553;
+      --pink: #ff77a8;
       --f-pixel: "Press Start 2P", ui-monospace, monospace;
       --f-body: "Pixelify Sans", ui-monospace, monospace;
       --f-code: ui-monospace, "Cascadia Mono", Consolas, "Liberation Mono", monospace;
@@ -32,6 +33,7 @@
       background: var(--malam);
       color: var(--krem);
       font: 17px/1.5 var(--f-body);
+      overflow-wrap: break-word;
     }
     svg.px { shape-rendering: crispEdges; image-rendering: pixelated; display: block; }
     a { color: var(--biru); text-underline-offset: 3px; }
@@ -39,6 +41,7 @@
     p { margin: 0 0 10px; }
     strong, b { font-weight: 600; }
     :focus-visible { outline: 3px solid var(--kuning); outline-offset: 2px; }
+    [tabindex="-1"]:focus { outline: none; }
 
     .skip {
       position: absolute; left: 12px; top: -60px; z-index: 10;
@@ -55,16 +58,16 @@
     .brand { display: flex; align-items: center; gap: 12px; text-decoration: none; }
     .brand .crab { width: 44px; height: 28px; }
     .brand span { font: 14px/1 var(--f-pixel); color: var(--kuning); }
-    .menu { display: flex; align-items: center; gap: 4px 22px; margin-left: auto; }
+    .menu { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 22px; margin-left: auto; }
     .menu a, .menu button {
       color: var(--abu); text-decoration: none; font: inherit; font-size: 17px;
       background: none; border: 0; padding: 6px 0; cursor: pointer; white-space: nowrap;
     }
-    .menu a:hover, .menu button:hover { color: var(--krem); }
+    .menu a:hover { color: var(--krem); }
     .menu a[aria-current="page"] { color: var(--krem); }
     .menu a[aria-current="page"]::before { content: "▶ "; content: "▶ " / ""; color: var(--rust); }
     .menu form { margin: 0; padding-left: 22px; box-shadow: inset 2px 0 0 0 var(--abu-tua); }
-    .menu button:hover { color: var(--merah); }
+    .menu button:hover { color: var(--pink); }
 
     .main { max-width: 1148px; padding: 30px 24px 56px; }
 
@@ -74,6 +77,9 @@
     }
     .page-title { margin: 0; font: 600 30px/1.15 var(--f-body); color: var(--krem); }
     .page-sub { margin: 6px 0 0; color: var(--abu); max-width: 68ch; }
+    .page-title, .page-sub, .dialog p, .hint, .list p, .box-head p, .ver-title, .facts dd, .empty {
+      overflow-wrap: anywhere;
+    }
 
     /* ---- Panel berbingkai pixel: box-shadow 4 sisi, sudut bertakik ---- */
     .box, .dialog {
@@ -84,7 +90,7 @@
                   -4px 0 0 0 var(--frame), 4px 0 0 0 var(--frame);
     }
     .box { padding: 18px 20px 20px; }
-    .box h2, .box-title {
+    .box h2 {
       margin: 0 0 14px; font: 12px/1.6 var(--f-pixel); color: var(--kuning);
     }
     .box-head {
@@ -120,25 +126,25 @@
     .btn {
       display: inline-flex; align-items: center; justify-content: center; gap: 8px;
       font: 10px/1.4 var(--f-pixel); text-decoration: none; text-align: center;
-      color: var(--krem); background: var(--rust); text-shadow: 1px 1px 0 #000;
+      color: #000; background: var(--rust);
       border: 0; border-radius: 0; padding: 11px 14px 12px; cursor: pointer;
       box-shadow: inset -3px -3px 0 0 var(--rust-tua);
       white-space: nowrap;
     }
-    .btn:hover { color: var(--krem); filter: brightness(1.12); }
+    /* Teks hitam di atas warna terang: mencerahkan latar saat hover justru menaikkan kontras. */
+    .btn:hover { color: #000; filter: brightness(1.12); }
     .btn:active { box-shadow: inset 3px 3px 0 0 var(--rust-tua); }
-    .btn.secondary { background: var(--biru); color: #000; text-shadow: none; box-shadow: inset -3px -3px 0 0 var(--biru-tua); }
-    .btn.secondary:hover { color: #000; }
+    .btn.secondary { background: var(--biru); box-shadow: inset -3px -3px 0 0 var(--biru-tua); }
     .btn.secondary:active { box-shadow: inset 3px 3px 0 0 var(--biru-tua); }
     .btn.danger { background: var(--merah); box-shadow: inset -3px -3px 0 0 var(--merah-tua); }
     .btn.danger:active { box-shadow: inset 3px 3px 0 0 var(--merah-tua); }
-    .btn.line { background: transparent; color: var(--krem); text-shadow: none; box-shadow: inset 0 0 0 3px var(--abu-tua); }
-    .btn.line:hover { filter: none; box-shadow: inset 0 0 0 3px var(--abu); }
+    .btn.line { background: transparent; color: var(--krem); box-shadow: inset 0 0 0 3px var(--abu); }
+    .btn.line:hover { color: var(--krem); filter: none; box-shadow: inset 0 0 0 3px var(--krem); }
     .btn.small { padding: 8px 10px 9px; }
     .btn.block { width: 100%; }
     .btn svg { width: 14px; height: 14px; }
     .btn:disabled, .btn[aria-disabled="true"] {
-      background: var(--abu-tua); color: var(--abu); text-shadow: none; filter: none;
+      background: var(--abu-tua); color: var(--abu); filter: none;
       box-shadow: none; cursor: not-allowed;
     }
 
@@ -148,7 +154,7 @@
       font: 10px/1 var(--f-pixel); text-transform: uppercase;
       padding: 6px 7px 5px; background: var(--abu-tua); color: var(--krem);
     }
-    .tag.on { background: var(--hijau-tua); }
+    .tag.on { background: var(--hijau); color: #000; }
     .tag.off { background: transparent; color: var(--abu); box-shadow: inset 0 0 0 2px var(--abu-tua); }
     .tag.err { background: var(--merah); color: #000; }
     .tag.warn { background: var(--kuning); color: #000; }
@@ -179,7 +185,7 @@
     /* ---- Daftar bergaris putus-putus (seperti baris versi) ---- */
     .list { list-style: none; margin: 0; padding: 0; }
     .list > li {
-      display: grid; grid-template-columns: 1fr auto; gap: 8px 18px; align-items: center;
+      display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px 18px; align-items: center;
       padding: 12px 0; border-top: 2px dashed var(--abu-tua);
     }
     .list > li:first-child { border-top: 0; padding-top: 2px; }
@@ -208,11 +214,11 @@
     input[type="text"], input[type="password"], input[type="number"], select, textarea {
       width: 100%; font: inherit; color: var(--krem); background: var(--malam);
       border: 0; border-radius: 0; padding: 9px 12px;
-      box-shadow: inset 0 0 0 3px var(--abu-tua);
+      box-shadow: inset 0 0 0 3px var(--abu);
     }
-    input:hover, select:hover, textarea:hover { box-shadow: inset 0 0 0 3px var(--abu); }
+    input:hover, select:hover, textarea:hover { box-shadow: inset 0 0 0 3px var(--krem); }
     input:focus, select:focus, textarea:focus { outline: 3px solid var(--kuning); outline-offset: 0; }
-    ::placeholder { color: var(--abu); opacity: .7; }
+    ::placeholder { color: var(--abu); opacity: 1; }
     input[type="checkbox"], input[type="radio"] { accent-color: var(--rust); width: 18px; height: 18px; }
     input[type="file"] { font: inherit; max-width: 100%; }
     textarea.mono, .mono, code, pre, .code-chip { font-family: var(--f-code); }
@@ -267,20 +273,20 @@
       .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 22px; }
     }
     @media (max-width: 760px) {
-      .grid-2, .form-grid, .form-grid.three { grid-template-columns: 1fr; }
+      .grid-2, .form-grid, .form-grid.three { grid-template-columns: minmax(0, 1fr); }
       .top-in { padding: 12px 16px 0; }
-      .menu {
-        order: 3; width: 100%; margin-left: 0; overflow-x: auto; gap: 18px;
-        padding-bottom: 8px; -webkit-overflow-scrolling: touch;
-      }
+      /* Menu dibungkus ke dua baris: semua item (termasuk Keluar) terlihat tanpa geser. */
+      .menu { order: 3; width: 100%; margin-left: 0; gap: 2px 18px; padding-bottom: 8px; }
+      .menu form { padding-left: 18px; }
       .main { padding: 22px 16px 44px; }
       .page-title { font-size: 26px; }
       .box { padding: 14px 14px 16px; }
       .stats { gap: 0 14px; }
       .stat { padding: 12px; }
       .stat-val { font-size: 28px; }
-      .list > li { grid-template-columns: 1fr; }
+      .list > li { grid-template-columns: minmax(0, 1fr); }
       .ver-actions { justify-content: flex-start; max-width: none; }
+      .btn { white-space: normal; max-width: 100%; }
     }
     @media (prefers-reduced-motion: reduce) {
       *, *::before, *::after { animation: none !important; transition: none !important; }

@@ -315,7 +315,9 @@ async fn web_admin_pages_and_inline_typst_editor_work(app: Application) -> larav
         .await?;
     let dash = app.get("/admin").with_session(sess.clone()).await;
     dash.assert_ok();
-    assert!(dash.text().contains("Rata-rata waktu per tahap"));
+    // Judul panel selalu tampil; hanya legenda metrik yang membuktikan data waktu ter-render.
+    assert!(dash.text().contains("Unduh foto: 2100 ms"));
+    assert!(!dash.text().contains("Belum ada data waktu"));
     let logs = app.get("/admin/logs").with_session(sess.clone()).await;
     logs.assert_ok();
     assert!(logs.text().contains("Terlama: unduh"));
