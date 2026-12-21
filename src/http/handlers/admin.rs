@@ -8,7 +8,7 @@ use laravel::view::View;
 use serde::Serialize;
 use subtle::ConstantTimeEq;
 
-use crate::config::services::BotSettings;
+use crate::config::services::{BotSettings, WEAK_ADMIN_PASSWORD_MESSAGE, admin_password_is_weak};
 use crate::domain::schema::{DocSchema, InputMode, OutputFormat, PortableDocConfig, validate_key};
 use crate::services::bot_handler::save_new_template;
 use crate::services::doc_service::{GenerationMetrics, PhotoTiming};
@@ -228,9 +228,14 @@ pub struct UpdateNameInput {
 
 // ==================== AUTH ====================
 
-pub async fn login_form(session: Session) -> View {
-    let error: Option<String> = session.get("flash_error");
-    view("admin.login", data! { error })
+pub async fn login_form(settings: Section<BotSettings>, session: Session) -> View {
+    let locked = admin_password_is_weak(&settings.admin_password);
+    let error: Option<String> = if locked {
+        Some(WEAK_ADMIN_PASSWORD_MESSAGE.to_string())
+    } else {
+        session.get("flash_error")
+    };
+    view("admin.login", data! { error, locked })
 }
 
 pub async fn login_submit(
@@ -238,6 +243,11 @@ pub async fn login_submit(
     session: Session,
     request: Request,
 ) -> laravel::Result<Redirect> {
+    // A weak or empty ADMIN_PASSWORD locks the panel: reject before comparing anything.
+    if admin_password_is_weak(&settings.admin_password) {
+        session.flash("flash_error", WEAK_ADMIN_PASSWORD_MESSAGE);
+        return Ok(Redirect::to("/admin/login"));
+    }
     let form = request.parse::<LoginInput>()?;
     let expected = settings.admin_password.as_bytes();
     let provided = form.password.trim().as_bytes();

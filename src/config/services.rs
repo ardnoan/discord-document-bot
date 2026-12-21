@@ -31,6 +31,39 @@ pub struct BotSettings {
     pub bootstrap_admin_discord_id: String,
 
     /// Shared password for the Web Admin Panel at /admin.
-    #[env("ADMIN_PASSWORD", default = "admin123")]
+    #[env("ADMIN_PASSWORD", default = "")]
     pub admin_password: String,
+}
+
+/// Shown on the login page and logged at boot while `ADMIN_PASSWORD` is unsafe.
+pub const WEAK_ADMIN_PASSWORD_MESSAGE: &str = "ADMIN_PASSWORD belum aman, login /admin dikunci. Atur ADMIN_PASSWORD minimal 12 karakter di Environment.";
+
+const MIN_ADMIN_PASSWORD_CHARS: usize = 12;
+
+/// Old default and `.env.example` placeholder, never accepted even if long enough.
+const KNOWN_WEAK_ADMIN_PASSWORDS: [&str; 2] = ["admin123", "change-me-strong-password"];
+
+/// True when `ADMIN_PASSWORD` must not be usable for login: empty, a known default,
+/// or shorter than 12 characters (after trimming surrounding whitespace).
+pub fn admin_password_is_weak(password: &str) -> bool {
+    let password = password.trim();
+    KNOWN_WEAK_ADMIN_PASSWORDS.contains(&password)
+        || password.chars().count() < MIN_ADMIN_PASSWORD_CHARS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::admin_password_is_weak;
+
+    #[test]
+    fn weak_admin_passwords_are_rejected() {
+        assert!(admin_password_is_weak(""));
+        assert!(admin_password_is_weak("   "));
+        assert!(admin_password_is_weak("admin123"));
+        assert!(admin_password_is_weak("  admin123  "));
+        assert!(admin_password_is_weak("change-me-strong-password"));
+        assert!(admin_password_is_weak("short-pw-11"));
+        assert!(!admin_password_is_weak("test-admin-pw"));
+        assert!(!admin_password_is_weak("abcdefghijkl"));
+    }
 }

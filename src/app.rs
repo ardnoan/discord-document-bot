@@ -1,7 +1,7 @@
 use laravel::foundation::ApplicationBuilder;
 use laravel::prelude::*;
 
-use crate::config::services::BotSettings;
+use crate::config::services::{BotSettings, WEAK_ADMIN_PASSWORD_MESSAGE, admin_password_is_weak};
 use crate::routes;
 use crate::services::{discord_gateway, seeder};
 
@@ -29,6 +29,10 @@ pub fn configure() -> ApplicationBuilder {
             // so only the `serve` process may start it, otherwise each command opens its own
             // short-lived Gateway session (and `bot:gateway` would run two).
             let settings = laravel::config().section::<BotSettings>().clone();
+            if is_serve_process() && admin_password_is_weak(&settings.admin_password) {
+                // The bot keeps running; only /admin login is locked (see admin::login_submit).
+                tracing::warn!("{WEAK_ADMIN_PASSWORD_MESSAGE}");
+            }
             if settings.enable_gateway && !settings.token.trim().is_empty() && is_serve_process() {
                 tracing::info!("DISCORD_ENABLE_GATEWAY=true — starting background Gateway listener");
                 laravel::task::spawn(async move {

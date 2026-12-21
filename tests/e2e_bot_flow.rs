@@ -1,3 +1,4 @@
+use app::config::services::WEAK_ADMIN_PASSWORD_MESSAGE;
 use app::services::bot_handler;
 use app::services::discord::{
     CALLBACK_CHANNEL_MESSAGE, CALLBACK_DEFERRED_CHANNEL_MESSAGE, CALLBACK_MODAL, CALLBACK_PONG,
@@ -335,4 +336,28 @@ async fn web_admin_pages_and_inline_typst_editor_work(app: Application) -> larav
     assert_eq!(v2_count, 1);
 
     Ok(())
+}
+
+fn weak_admin_password_app() -> Application {
+    app::testing::configure()
+        .with_env("ADMIN_PASSWORD", "admin123")
+        .create()
+}
+
+#[laravel::test(app = weak_admin_password_app)]
+async fn weak_admin_password_locks_login(app: Application) {
+    app.get("/admin/login")
+        .await
+        .assert_ok()
+        .assert_see(WEAK_ADMIN_PASSWORD_MESSAGE)
+        .assert_dont_see("Masuk ke Dashboard");
+
+    app.post("/admin/login")
+        .form(&[("password", "admin123")])
+        .await
+        .assert_redirect_to("/admin/login")
+        .assert_session_has("flash_error", WEAK_ADMIN_PASSWORD_MESSAGE)
+        .assert_session_missing("admin_authed");
+
+    app.get("/admin").await.assert_redirect_to("/admin/login");
 }
