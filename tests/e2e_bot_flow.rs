@@ -1920,5 +1920,395 @@ async fn doc_types_index_groups_versions(app: Application) -> laravel::Result<()
     assert_eq!(versions[0]["version"], 1);
     assert_eq!(versions[1]["version"], 2);
     assert_eq!(versions[1]["active_templates"], 1);
+    // v1 (PDF) also has an active docx template; only typst counts, like /start.
+    assert_eq!(versions[0]["active_templates"], 1);
+    Ok(())
+}
+
+// ==================== Review fixes: label invariant, counts, filename validation ====================
+
+fn flash_ok_of(resp: &TestResponse) -> String {
+    resp.session("flash_ok")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+#[laravel::test]
+async fn activating_template_deactivates_same_label(app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let v1_id = doc_type_id_by_slug("d2p").await?;
+    let foto = active_template_id(v1_id, "typst").await?;
+    let (lain, _) = bot_handler::save_new_template(
+        v1_id,
+        "lain.typ",
+        "typst",
+        "Lain",
+        b"#import sys: inputs\n".to_vec(),
+    )
+    .await?;
+    // A newer template with the same label replaces `foto`.
+    let (baru, _) = bot_handler::save_new_template(
+        v1_id,
+        "baru.typ",
+        "typst",
+        "Foto saja (3 per halaman)",
+        b"#import sys: inputs\n".to_vec(),
+    )
+    .await?;
+    assert!(!template_active(foto).await? && template_active(baru).await?);
+
+    // Re-activating `foto` turns off the other active template with its label, and only that one.
+    app.post(&format!("/admin/templates/{foto}/toggle"))
+        .with_session(admin_session())
+        .await
+        .assert_redirect_to(&format!("/admin/doc-types/{v1_id}"));
+    assert!(template_active(foto).await?);
+    assert!(!template_active(baru).await?, "same label is deactivated");
+    assert!(template_active(lain).await?, "other labels stay active");
+
+    // The old activate route keeps the same invariant.
+    app.post(&format!("/admin/templates/{foto}/toggle"))
+        .with_session(admin_session())
+        .await;
+    app.post(&format!("/admin/templates/{baru}/activate"))
+        .with_session(admin_session())
+        .await
+        .assert_redirect_to(&format!("/admin/doc-types/{v1_id}"));
+    assert!(template_active(baru).await? && !template_active(foto).await?);
+    assert_eq!(
+        active_labels(v1_id, "typst").await?,
+        vec!["Lain", "Foto saja (3 per halaman)"]
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn label_rename_rejects_active_duplicate(app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let v1_id = doc_type_id_by_slug("d2p").await?;
+    let foto = active_template_id(v1_id, "typst").await?;
+    let (lain, _) = bot_handler::save_new_template(
+        v1_id,
+        "lain.typ",
+        "typst",
+        "Lain",
+        b"#import sys: inputs\n".to_vec(),
+    )
+    .await?;
+
+    let resp = app
+        .post(&format!("/admin/templates/{lain}/label"))
+        .with_session(admin_session())
+        .form(&[("label", "Foto saja (3 per halaman)")])
+        .await;
+    resp.assert_redirect_to(&format!("/admin/doc-types/{v1_id}"));
+    let error = flash_error_of(&resp);
+    assert!(error.contains("Foto saja (3 per halaman)"), "{error}");
+    assert_eq!(template_label(lain).await?.as_deref(), Some("Lain"));
+    assert!(template_active(foto).await? && template_active(lain).await?);
+
+    // Keeping its own label is not a clash.
+    let resp = app
+        .post(&format!("/admin/templates/{foto}/label"))
+        .with_session(admin_session())
+        .form(&[("label", "Foto saja (3 per halaman)")])
+        .await;
+    assert!(flash_error_of(&resp).is_empty());
+
+    // The docx template of the same version is another format: no clash.
+    let docx = active_template_id(v1_id, "docx").await?;
+    let resp = app
+        .post(&format!("/admin/templates/{docx}/label"))
+        .with_session(admin_session())
+        .form(&[("label", "Lain")])
+        .await;
+    assert!(flash_error_of(&resp).is_empty());
+    assert_eq!(template_label(docx).await?.as_deref(), Some("Lain"));
+    Ok(())
+}
+
+#[laravel::test]
+async fn deactivating_last_template_warns_about_start(app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let v1_id = doc_type_id_by_slug("d2p").await?;
+    let foto = active_template_id(v1_id, "typst").await?;
+    let docx = active_template_id(v1_id, "docx").await?;
+    let warning = "Versi ini tidak lagi muncul di /start karena tidak punya template aktif.";
+
+    // A docx template of a PDF version: the typst one still serves /start.
+    let resp = app
+        .post(&format!("/admin/templates/{docx}/toggle"))
+        .with_session(admin_session())
+        .await;
+    assert!(
+        !flash_ok_of(&resp).contains(warning),
+        "{}",
+        flash_ok_of(&resp)
+    );
+
+    // The last active typst template of an active PDF version: allowed, with a warning.
+    let resp = app
+        .post(&format!("/admin/templates/{foto}/toggle"))
+        .with_session(admin_session())
+        .await;
+    resp.assert_redirect_to(&format!("/admin/doc-types/{v1_id}"));
+    assert!(!template_active(foto).await?);
+    let ok = flash_ok_of(&resp);
+    assert!(ok.contains("dinonaktifkan") && ok.contains(warning), "{ok}");
+
+    // An inactive version is not on /start anyway: no warning.
+    app.post(&format!("/admin/templates/{foto}/toggle"))
+        .with_session(admin_session())
+        .await;
+    db::table("doc_types")
+        .filter(col("id").eq(v1_id))
+        .update(values! { is_active: false })
+        .await?;
+    let resp = app
+        .post(&format!("/admin/templates/{foto}/toggle"))
+        .with_session(admin_session())
+        .await;
+    assert!(!template_active(foto).await?);
+    assert!(
+        !flash_ok_of(&resp).contains(warning),
+        "{}",
+        flash_ok_of(&resp)
+    );
+    Ok(())
+}
+
+fn update_form(schema_text: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("name", "D2P".to_string()),
+        ("description", String::new()),
+        ("output_format", "pdf".to_string()),
+        ("input_mode", "free".to_string()),
+        ("schema_text", schema_text.to_string()),
+    ]
+}
+
+#[laravel::test]
+async fn schema_form_validates_filename_pattern(app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let v1_id = doc_type_id_by_slug("d2p").await?;
+    app.post(&format!("/admin/doc-types/{v1_id}/filename"))
+        .with_session(admin_session())
+        .form(&[("filename_template", "{slug}-{pembuat}-{tanggal}")])
+        .await
+        .assert_redirect_to(&format!("/admin/doc-types/{v1_id}"));
+    let before: Option<String> = db::table("doc_types")
+        .filter(col("id").eq(v1_id))
+        .value("schema_json")
+        .await?;
+
+    // Unknown placeholder in the YAML form: refused with the filename form wording.
+    let resp = app
+        .post(&format!("/admin/doc-types/{v1_id}"))
+        .with_session(admin_session())
+        .form(&update_form(
+            "fields: []\nfilename_template: \"{slug}-{tangal}\"\n",
+        ))
+        .await;
+    resp.assert_redirect_to(&format!("/admin/doc-types/{v1_id}"));
+    let error = flash_error_of(&resp);
+    assert!(
+        error.contains("Placeholder tidak dikenal: {tangal}") && error.contains("Pola lama"),
+        "{error}"
+    );
+    let after: Option<String> = db::table("doc_types")
+        .filter(col("id").eq(v1_id))
+        .value("schema_json")
+        .await?;
+    assert_eq!(after, before, "stored schema kept");
+
+    // Same check on create.
+    let resp = app
+        .post("/admin/doc-types")
+        .with_session(admin_session())
+        .form(&[
+            ("slug", "pola-salah"),
+            ("name", "Pola salah"),
+            ("description", ""),
+            ("output_format", "pdf"),
+            ("input_mode", "free"),
+            ("schema_text", "filename_template: \"{slug}-{x_y}\"\n"),
+        ])
+        .await;
+    resp.assert_redirect_to("/admin/doc-types");
+    assert!(flash_error_of(&resp).contains("{x_y}"));
+    assert!(
+        !db::table("doc_types")
+            .filter(col("slug").eq("pola-salah"))
+            .exists()
+            .await?
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn schema_form_keeps_filename_pattern_when_omitted(app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let v1_id = doc_type_id_by_slug("d2p").await?;
+    app.post(&format!("/admin/doc-types/{v1_id}/filename"))
+        .with_session(admin_session())
+        .form(&[("filename_template", "{slug}-{pembuat}-{tanggal}")])
+        .await;
+
+    // YAML without the key keeps the stored pattern, other changes are saved.
+    let guided = "fields:\n  - key: project_name\n    label: Nama Project\n";
+    let resp = app
+        .post(&format!("/admin/doc-types/{v1_id}"))
+        .with_session(admin_session())
+        .form(&update_form(guided))
+        .await;
+    resp.assert_redirect_to(&format!("/admin/doc-types/{v1_id}"));
+    assert!(
+        flash_error_of(&resp).is_empty(),
+        "{}",
+        flash_error_of(&resp)
+    );
+    let schema = stored_schema(v1_id).await?;
+    assert_eq!(schema.fields.len(), 1);
+    assert_eq!(
+        schema.filename_template.as_deref(),
+        Some("{slug}-{pembuat}-{tanggal}")
+    );
+
+    // YAML with the key changes it, field keys included.
+    app.post(&format!("/admin/doc-types/{v1_id}"))
+        .with_session(admin_session())
+        .form(&update_form(&format!(
+            "{guided}filename_template: \"{{slug}}-{{project_name}}\"\n"
+        )))
+        .await;
+    assert_eq!(
+        stored_schema(v1_id).await?.filename_template.as_deref(),
+        Some("{slug}-{project_name}")
+    );
+
+    // The filename form changes only the pattern of the current schema.
+    app.post(&format!("/admin/doc-types/{v1_id}/filename"))
+        .with_session(admin_session())
+        .form(&[("filename_template", "{project_name}-{tanggal}")])
+        .await;
+    let schema = stored_schema(v1_id).await?;
+    assert_eq!(schema.fields.len(), 1, "fields kept");
+    assert_eq!(
+        schema.filename_template.as_deref(),
+        Some("{project_name}-{tanggal}")
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn label_and_filename_pattern_length_limits(app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let v1_id = doc_type_id_by_slug("d2p").await?;
+    let foto = active_template_id(v1_id, "typst").await?;
+
+    // Label: 101 chars refused, 100 multibyte chars (200 bytes) accepted.
+    let long_label = "a".repeat(101);
+    let resp = app
+        .post(&format!("/admin/templates/{foto}/label"))
+        .with_session(admin_session())
+        .form(&[("label", long_label.as_str())])
+        .await;
+    resp.assert_redirect_to(&format!("/admin/doc-types/{v1_id}"));
+    assert!(
+        flash_error_of(&resp).contains("100"),
+        "{}",
+        flash_error_of(&resp)
+    );
+    assert_eq!(
+        template_label(foto).await?.as_deref(),
+        Some("Foto saja (3 per halaman)")
+    );
+    let wide_label = "é".repeat(100);
+    let resp = app
+        .post(&format!("/admin/templates/{foto}/label"))
+        .with_session(admin_session())
+        .form(&[("label", wide_label.as_str())])
+        .await;
+    assert!(
+        flash_error_of(&resp).is_empty(),
+        "{}",
+        flash_error_of(&resp)
+    );
+    assert_eq!(template_label(foto).await?, Some(wide_label));
+
+    // Upload with an over-long label: nothing stored.
+    let templates_before = db::table("doc_templates").count().await?;
+    let resp = app
+        .post(&format!("/admin/doc-types/{v1_id}/templates"))
+        .with_session(admin_session())
+        .attach(
+            "template_file",
+            laravel::http::client::Attachment::from_data(
+                b"#import sys: inputs\n".to_vec(),
+                "baru.typ",
+            ),
+        )
+        .form(&[("label", long_label.as_str())])
+        .await;
+    assert!(
+        flash_error_of(&resp).contains("100"),
+        "{}",
+        flash_error_of(&resp)
+    );
+    assert_eq!(db::table("doc_templates").count().await?, templates_before);
+
+    // Filename pattern: 201 chars refused (both forms), 200 multibyte chars accepted.
+    let url = format!("/admin/doc-types/{v1_id}/filename");
+    app.post(&url)
+        .with_session(admin_session())
+        .form(&[("filename_template", "{slug}-{tanggal}")])
+        .await;
+    let long_pattern = "x".repeat(201);
+    let resp = app
+        .post(&url)
+        .with_session(admin_session())
+        .form(&[("filename_template", long_pattern.as_str())])
+        .await;
+    assert!(
+        flash_error_of(&resp).contains("200"),
+        "{}",
+        flash_error_of(&resp)
+    );
+    assert_eq!(
+        stored_schema(v1_id).await?.filename_template.as_deref(),
+        Some("{slug}-{tanggal}")
+    );
+    let resp = app
+        .post(&format!("/admin/doc-types/{v1_id}"))
+        .with_session(admin_session())
+        .form(&update_form(&format!(
+            "filename_template: \"{long_pattern}\"\n"
+        )))
+        .await;
+    assert!(
+        flash_error_of(&resp).contains("200"),
+        "{}",
+        flash_error_of(&resp)
+    );
+    assert_eq!(
+        stored_schema(v1_id).await?.filename_template.as_deref(),
+        Some("{slug}-{tanggal}")
+    );
+    let wide_pattern = "é".repeat(200);
+    let resp = app
+        .post(&url)
+        .with_session(admin_session())
+        .form(&[("filename_template", wide_pattern.as_str())])
+        .await;
+    assert!(
+        flash_error_of(&resp).is_empty(),
+        "{}",
+        flash_error_of(&resp)
+    );
+    assert_eq!(
+        stored_schema(v1_id).await?.filename_template,
+        Some(wide_pattern)
+    );
     Ok(())
 }

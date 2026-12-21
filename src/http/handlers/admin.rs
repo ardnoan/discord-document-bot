@@ -24,6 +24,16 @@ use crate::services::seeder::{STARTER_D2P_SCHEMA_YAML, STARTER_D2P_TYPST};
 /// Label of the starter template created together with a new document type.
 const STARTER_LABEL: &str = "Standar";
 
+/// Longest template label, in characters (matches `maxlength` in the forms).
+const MAX_LABEL_CHARS: usize = 100;
+
+/// Longest filename pattern, in characters (matches `maxlength` in the form).
+const MAX_FILENAME_PATTERN_CHARS: usize = 200;
+
+/// Warning after a template change leaves an active version without a usable template.
+const NO_ACTIVE_TEMPLATE_WARNING: &str =
+    "Versi ini tidak lagi muncul di /start karena tidak punya template aktif.";
+
 #[derive(Debug, Clone, db::FromRow, Serialize)]
 pub struct AdminDocTypeView {
     pub id: i64,
@@ -92,6 +102,12 @@ const TEMPLATE_META_COLUMNS: [&str; 7] = [
 pub struct FilenamePlaceholderView {
     pub name: String,
     pub description: String,
+}
+
+#[derive(Debug, Clone, db::FromRow)]
+struct ActiveTemplateRow {
+    doc_type_id: i64,
+    format: String,
 }
 
 #[derive(Debug, Clone, db::FromRow)]
@@ -486,9 +502,10 @@ pub async fn doc_types_index(session: Session) -> laravel::Result<View> {
         .order_by(col("id").asc())
         .get()
         .await?;
-    let active_templates: Vec<i64> = db::table("doc_templates")
+    let active_templates: Vec<ActiveTemplateRow> = db::table("doc_templates")
+        .select(["doc_type_id", "format"])
         .filter(col("is_active").eq(true))
-        .pluck("doc_type_id")
+        .get()
         .await?;
     let families = group_by_family(docs, &active_templates);
     let doc_count = families.iter().map(|f| f.versions.len()).sum::<usize>();
@@ -507,12 +524,20 @@ pub async fn doc_types_index(session: Session) -> laravel::Result<View> {
 }
 
 /// Group versions by family (a row without one is its own family, named by its slug), families
-/// by name and versions by number. `active_templates` holds one `doc_type_id` per active template.
-fn group_by_family(docs: Vec<AdminDocTypeView>, active_templates: &[i64]) -> Vec<AdminFamilyView> {
+/// by name and versions by number. A version counts only its active templates of the format its
+/// output needs (pdf → typst, docx → docx), the ones `/start` offers.
+fn group_by_family(
+    docs: Vec<AdminDocTypeView>,
+    active_templates: &[ActiveTemplateRow],
+) -> Vec<AdminFamilyView> {
     let mut families: BTreeMap<String, Vec<AdminVersionView>> = BTreeMap::new();
     for doc in docs {
         let family = doc.family.clone().unwrap_or_else(|| doc.slug.clone());
-        let count = active_templates.iter().filter(|id| **id == doc.id).count();
+        let tpl_format = OutputFormat::from_str_loose(&doc.output_format).template_format();
+        let count = active_templates
+            .iter()
+            .filter(|t| t.doc_type_id == doc.id && t.format == tpl_format)
+            .count();
         families.entry(family).or_default().push(AdminVersionView {
             doc,
             active_templates: count,
@@ -661,6 +686,11 @@ pub async fn doc_types_store(session: Session, request: Request) -> laravel::Res
             }
         }
     };
+
+    if let Some(error) = schema_filename_error(&schema) {
+        session.flash("flash_error", error);
+        return Ok(Redirect::to("/admin/doc-types"));
+    }
 
     let output_format = OutputFormat::from_str_loose(&form.output_format);
     let input_mode = InputMode::from_str_loose(&form.input_mode);
@@ -909,20 +939,8 @@ pub async fn doc_types_filename(
         "" => DEFAULT_FILENAME_TEMPLATE.to_string(),
         p => p.to_string(),
     };
-    let unknown = schema.unknown_filename_placeholders(&pattern);
-    if !unknown.is_empty() {
-        let list = unknown
-            .iter()
-            .map(|u| format!("{{{u}}}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        session.flash(
-            "flash_error",
-            format!(
-                "Placeholder tidak dikenal: {list}. Periksa ejaannya atau pakai placeholder dari \
-                 daftar. Pola lama tetap dipakai."
-            ),
-        );
+    if let Some(error) = filename_pattern_error(&schema, &pattern) {
+        session.flash("flash_error", error);
         return Ok(back);
     }
 
@@ -938,19 +956,65 @@ pub async fn doc_types_filename(
     Ok(back)
 }
 
+/// Why `pattern` cannot be saved as this schema's filename pattern: too long, or unknown
+/// placeholders (listed). `None` when it is fine.
+fn filename_pattern_error(schema: &DocSchema, pattern: &str) -> Option<String> {
+    if pattern.chars().count() > MAX_FILENAME_PATTERN_CHARS {
+        return Some(format!(
+            "Pola nama file paling panjang {MAX_FILENAME_PATTERN_CHARS} karakter. Pola lama tetap \
+             dipakai."
+        ));
+    }
+    let unknown = schema.unknown_filename_placeholders(pattern);
+    if unknown.is_empty() {
+        return None;
+    }
+    let list = unknown
+        .iter()
+        .map(|u| format!("{{{u}}}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "Placeholder tidak dikenal: {list}. Periksa ejaannya atau pakai placeholder dari daftar. \
+         Pola lama tetap dipakai."
+    ))
+}
+
+/// [`filename_pattern_error`] for the `filename_template` of a schema from the YAML/JSON form.
+fn schema_filename_error(schema: &DocSchema) -> Option<String> {
+    schema
+        .filename_template
+        .as_deref()
+        .and_then(|pattern| filename_pattern_error(schema, pattern))
+}
+
 pub async fn doc_types_update(
     Params(id): Params<i64>,
     session: Session,
     request: Request,
 ) -> laravel::Result<Redirect> {
     let form = request.parse::<UpdateDocTypeInput>()?;
-    let schema = match DocSchema::from_json_or_yaml(&form.schema_text) {
+    let mut schema = match DocSchema::from_json_or_yaml(&form.schema_text) {
         Ok(s) => s,
         Err(e) => {
             session.flash("flash_error", schema_error_message(&e));
             return Ok(Redirect::to(format!("/admin/doc-types/{id}")));
         }
     };
+    // YAML without `filename_template` keeps the stored pattern (set by the filename form).
+    if schema.filename_template.is_none() {
+        let stored: Option<String> = db::table("doc_types")
+            .filter(col("id").eq(id))
+            .value("schema_json")
+            .await?;
+        schema.filename_template = stored
+            .and_then(|json| DocSchema::from_json(&json).ok())
+            .and_then(|s| s.filename_template);
+    }
+    if let Some(error) = schema_filename_error(&schema) {
+        session.flash("flash_error", error);
+        return Ok(Redirect::to(format!("/admin/doc-types/{id}")));
+    }
     let output_format = OutputFormat::from_str_loose(&form.output_format);
     let input_mode = InputMode::from_str_loose(&form.input_mode);
     let schema_json = schema.to_json_pretty().unwrap_or_else(|_| "{}".into());
@@ -1017,6 +1081,42 @@ fn label_or_filename(typed: Option<&str>, filename: &str) -> String {
     }
 }
 
+/// Flash error for a label longer than [`MAX_LABEL_CHARS`] characters.
+fn label_length_error(label: &str) -> Option<String> {
+    (label.chars().count() > MAX_LABEL_CHARS).then(|| {
+        format!("Label template paling panjang {MAX_LABEL_CHARS} karakter. Tidak ada yang diubah.")
+    })
+}
+
+/// Label of a stored template; a missing one falls back to its filename without extension.
+fn label_of_template(t: &AdminTemplateMetaView) -> String {
+    t.label
+        .clone()
+        .unwrap_or_else(|| label_from_filename(&t.filename))
+}
+
+/// Active templates of `doc_type_id` in `format` labelled `label`, other than `except`.
+async fn active_with_label(
+    doc_type_id: i64,
+    format: &str,
+    label: &str,
+    except: i64,
+) -> laravel::Result<Vec<AdminTemplateMetaView>> {
+    let rows: Vec<AdminTemplateMetaView> = db::table("doc_templates")
+        .select(TEMPLATE_META_COLUMNS)
+        .filter(
+            col("doc_type_id").eq(doc_type_id)
+                & col("format").eq(format)
+                & col("is_active").eq(true),
+        )
+        .get()
+        .await?;
+    Ok(rows
+        .into_iter()
+        .filter(|t| t.id != except && label_of_template(t) == label)
+        .collect())
+}
+
 pub async fn templates_upload(
     Params(doc_type_id): Params<i64>,
     session: Session,
@@ -1040,6 +1140,10 @@ pub async fn templates_upload(
     }
 
     let label = label_or_filename(form.label.as_deref(), &filename);
+    if let Some(error) = label_length_error(&label) {
+        session.flash("flash_error", error);
+        return Ok(Redirect::to(format!("/admin/doc-types/{doc_type_id}")));
+    }
     let (_, version) =
         save_new_template(doc_type_id, &filename, tpl_format, &label, bytes.to_vec())
             .await
@@ -1129,6 +1233,10 @@ pub async fn templates_save_typst(
     };
 
     let label = label_or_filename(form.label.as_deref(), &filename);
+    if let Some(error) = label_length_error(&label) {
+        session.flash("flash_error", error);
+        return Ok(Redirect::to(format!("/admin/doc-types/{doc_type_id}")));
+    }
     let (_, version) =
         save_new_template(doc_type_id, &filename, "typst", &label, source.as_bytes().to_vec())
             .await
@@ -1168,7 +1276,10 @@ pub async fn templates_activate(
     templates_toggle(params, session).await
 }
 
-/// Turn one template on or off without touching the other templates of its version.
+/// Turn one template on or off. Turning it on deactivates the other active templates with its
+/// label and format (one active template per label, as [`save_new_template`] keeps); other
+/// labels are untouched. Turning off the last template `/start` can use of an active version
+/// is allowed, with a warning.
 pub async fn templates_toggle(
     Params(template_id): Params<i64>,
     session: Session,
@@ -1177,28 +1288,67 @@ pub async fn templates_toggle(
         .select(TEMPLATE_META_COLUMNS)
         .find_or_fail(template_id)
         .await?;
+    let label = label_of_template(&row);
     let active = !row.is_active;
-    db::table("doc_templates")
-        .filter(col("id").eq(template_id))
-        .update(values! { is_active: active, updated_at: laravel::now() })
-        .await?;
-    let label = row
-        .label
-        .clone()
-        .unwrap_or_else(|| label_from_filename(&row.filename));
+    db::transaction(async |_tx| {
+        let now = laravel::now();
+        if active {
+            let same = active_with_label(row.doc_type_id, &row.format, &label, row.id).await?;
+            let ids: Vec<i64> = same.iter().map(|t| t.id).collect();
+            if !ids.is_empty() {
+                db::table("doc_templates")
+                    .filter(col("id").is_in(ids))
+                    .update(values! { is_active: false, updated_at: now.clone() })
+                    .await?;
+            }
+        }
+        db::table("doc_templates")
+            .filter(col("id").eq(template_id))
+            .update(values! { is_active: active, updated_at: now })
+            .await?;
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
     let state = if active {
         "diaktifkan"
     } else {
         "dinonaktifkan"
     };
-    session.flash("flash_ok", format!("Template \"{label}\" {state}."));
+    let mut message = format!("Template \"{label}\" {state}.");
+    if !active && !version_still_on_start(row.doc_type_id).await? {
+        message.push(' ');
+        message.push_str(NO_ACTIVE_TEMPLATE_WARNING);
+    }
+    session.flash("flash_ok", message);
     Ok(Redirect::to(format!(
         "/admin/doc-types/{}",
         row.doc_type_id
     )))
 }
 
-/// Rename a template; an empty label falls back to its filename without extension.
+/// `false` when version `doc_type_id` is active but has no active template of the format its
+/// output needs, so `/start` no longer lists it.
+async fn version_still_on_start(doc_type_id: i64) -> laravel::Result<bool> {
+    let doc: AdminDocTypeView = db::table("doc_types")
+        .select(DOC_TYPE_VIEW_COLUMNS)
+        .find_or_fail(doc_type_id)
+        .await?;
+    if !doc.is_active {
+        return Ok(true);
+    }
+    let tpl_format = OutputFormat::from_str_loose(&doc.output_format).template_format();
+    db::table("doc_templates")
+        .filter(
+            col("doc_type_id").eq(doc_type_id)
+                & col("format").eq(tpl_format)
+                & col("is_active").eq(true),
+        )
+        .exists()
+        .await
+}
+
+/// Rename a template; an empty label falls back to its filename without extension. An active
+/// template cannot take the label of another active template of its version and format.
 pub async fn templates_label(
     Params(template_id): Params<i64>,
     session: Session,
@@ -1209,7 +1359,26 @@ pub async fn templates_label(
         .select(TEMPLATE_META_COLUMNS)
         .find_or_fail(template_id)
         .await?;
+    let back = Redirect::to(format!("/admin/doc-types/{}", row.doc_type_id));
     let label = label_or_filename(form.label.as_deref(), &row.filename);
+    if let Some(error) = label_length_error(&label) {
+        session.flash("flash_error", error);
+        return Ok(back);
+    }
+    if row.is_active
+        && !active_with_label(row.doc_type_id, &row.format, &label, row.id)
+            .await?
+            .is_empty()
+    {
+        session.flash(
+            "flash_error",
+            format!(
+                "Label \"{label}\" sudah dipakai template aktif lain di versi ini. Label lama \
+                 tetap dipakai."
+            ),
+        );
+        return Ok(back);
+    }
     db::table("doc_templates")
         .filter(col("id").eq(template_id))
         .update(values! { label: label.clone(), updated_at: laravel::now() })
