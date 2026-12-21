@@ -24,6 +24,44 @@ use crate::services::doc_service::{
 /// `custom_id` of the `/start` select menu of document choices.
 const START_SELECT_ID: &str = "pilih_dokumen";
 const CHOICE_UNAVAILABLE: &str = "Pilihan ini sudah tidak aktif. Jalankan /start lagi.";
+/// Shown in place of the Create Doc message while the document is generated.
+const CREATE_DOC_PENDING: &str = "Sedang menyusun dokumen…";
+
+type ButtonRows = Vec<Vec<ButtonDef>>;
+
+/// Outcome of a step: `Ok` is the next prompt, which replaces the message the button sat on;
+/// `Err` is a notice sent on its own, leaving that message and its buttons in place so the user
+/// can fix things and try again.
+type StepReply = std::result::Result<(String, ButtonRows), String>;
+
+/// The reply as plain text plus buttons, for paths that always send a new message.
+fn reply_parts(reply: StepReply) -> (String, ButtonRows) {
+    reply.unwrap_or_else(|notice| (notice, Vec::new()))
+}
+
+/// Reply to a button: the next step replaces the message (type 7), a notice is ephemeral.
+fn component_reply(reply: StepReply) -> InteractionOutcome {
+    let response = match reply {
+        Ok((content, rows)) => discord::update_message_response(&content, &rows),
+        Err(notice) => discord::msg_response(&notice, &[], true),
+    };
+    InteractionOutcome {
+        response,
+        deferred: None,
+    }
+}
+
+/// What replaces the Create Doc message when generation fails. From a button the message has
+/// lost its buttons, so it gets a "Coba lagi" button.
+fn create_doc_failure_reply(err: &str, from_button: bool) -> (String, ButtonRows) {
+    if !from_button {
+        return (format!("Gagal membuat dokumen: {err}"), Vec::new());
+    }
+    (
+        format!("Gagal membuat dokumen: {err}\n\nDraft Anda tetap tersimpan. Tekan **Coba lagi**."),
+        vec![vec![ButtonDef::success("Coba lagi", "create_doc")]],
+    )
+}
 
 fn lerr(e: impl std::fmt::Display) -> laravel::Error {
     laravel::Error::msg(e.to_string())
@@ -63,6 +101,9 @@ pub enum DeferredJob {
         app_id: String,
         token: String,
         user: DiscordUser,
+        /// Started from the Create Doc button: `@original` is the message that held it (already
+        /// replaced by `CREATE_DOC_PENDING`), and a failure puts a "Coba lagi" button back.
+        replaces_message: bool,
     },
     AdminUploadTemplate {
         app_id: String,
@@ -83,16 +124,13 @@ pub async fn run_deferred_job(dc: &DiscordClient, job: DeferredJob) {
             app_id,
             token,
             user,
+            replaces_message,
         } => {
             if let Err(err) = exec_create_doc_deferred(dc, &app_id, &token, &user).await {
                 tracing::error!(error = %err, "Deferred create_doc failed");
+                let (content, rows) = create_doc_failure_reply(&err.to_string(), replaces_message);
                 let _ = dc
-                    .edit_interaction_response(
-                        &app_id,
-                        &token,
-                        &format!("Gagal membuat dokumen: {err}"),
-                        &[],
-                    )
+                    .edit_interaction_response(&app_id, &token, &content, &rows)
                     .await;
             }
         }
@@ -287,7 +325,7 @@ async fn handle_slash_command(
             })
         }
         "cancel" => {
-            let msg = cancel_active_session(&user.id).await?;
+            let (msg, _) = reply_parts(cancel_active_session(&user.id).await?);
             Ok(InteractionOutcome {
                 response: discord::msg_response(&msg, &[], true),
                 deferred: None,
@@ -327,6 +365,7 @@ async fn handle_slash_command(
                     app_id: interaction.application_id,
                     token: interaction.token,
                     user,
+                    replaces_message: false,
                 }),
             })
         }
@@ -443,11 +482,9 @@ async fn handle_component(
     }
 
     if let Some(slug) = custom_id.strip_prefix("start_doc:") {
-        let (content, rows) = start_session_for_slug(&user.id, slug).await?;
-        return Ok(InteractionOutcome {
-            response: discord::msg_response(&content, &rows, true),
-            deferred: None,
-        });
+        return Ok(component_reply(
+            start_session_for_slug(&user.id, slug).await?,
+        ));
     }
 
     if let Some(field_key) = custom_id.strip_prefix("open_field:") {
@@ -480,55 +517,28 @@ async fn handle_component(
         }
     }
 
+    // Every successful click replaces the message it sat on, so a used button can't be pressed
+    // again; notices are ephemeral and leave that message as it is.
     match custom_id {
-        "skip_field" => {
-            let (content, rows) = skip_current_field(&user.id).await?;
-            Ok(InteractionOutcome {
-                response: discord::msg_response(&content, &rows, true),
-                deferred: None,
-            })
-        }
-        "prev_section" => {
-            let (content, rows) = move_to_section(&user.id, false).await?;
-            Ok(InteractionOutcome {
-                response: discord::msg_response(&content, &rows, true),
-                deferred: None,
-            })
-        }
-        "next_section" => {
-            let (content, rows) = move_to_section(&user.id, true).await?;
-            Ok(InteractionOutcome {
-                response: discord::msg_response(&content, &rows, true),
-                deferred: None,
-            })
-        }
+        "skip_field" => Ok(component_reply(skip_current_field(&user.id).await?)),
+        "prev_section" => Ok(component_reply(move_to_section(&user.id, false).await?)),
+        "next_section" => Ok(component_reply(move_to_section(&user.id, true).await?)),
         "create_doc" => {
             if let Some(err_msg) = validate_ready_for_create_doc(&user.id).await? {
-                return Ok(InteractionOutcome {
-                    response: discord::msg_response(&err_msg, &[], true),
-                    deferred: None,
-                });
+                return Ok(component_reply(Err(err_msg)));
             }
             Ok(InteractionOutcome {
-                response: discord::deferred_response(false),
+                response: discord::update_message_response(CREATE_DOC_PENDING, &[]),
                 deferred: Some(DeferredJob::CreateDoc {
                     app_id: interaction.application_id,
                     token: interaction.token,
                     user,
+                    replaces_message: true,
                 }),
             })
         }
-        "cancel_doc" => {
-            let msg = cancel_active_session(&user.id).await?;
-            Ok(InteractionOutcome {
-                response: discord::msg_response(&msg, &[], true),
-                deferred: None,
-            })
-        }
-        _ => Ok(InteractionOutcome {
-            response: discord::msg_response("Tombol tidak dikenal.", &[], true),
-            deferred: None,
-        }),
+        "cancel_doc" => Ok(component_reply(cancel_active_session(&user.id).await?)),
+        _ => Ok(component_reply(Err("Tombol tidak dikenal.".into()))),
     }
 }
 
@@ -536,6 +546,8 @@ async fn handle_modal_submit(
     interaction: DiscordInteraction,
     user: DiscordUser,
 ) -> Result<InteractionOutcome> {
+    // Only a modal opened from a message's button can update that message.
+    let from_message = interaction.message.is_some();
     let data = interaction.data.unwrap_or(Value::Null);
     let custom_id = data["custom_id"].as_str().unwrap_or("");
     let Some(field_key) = custom_id.strip_prefix("modal_field:") else {
@@ -554,7 +566,11 @@ async fn handle_modal_submit(
         .unwrap_or("")
         .trim();
 
-    let (content, rows) = submit_field_value(&user.id, Some(field_key), value).await?;
+    let reply = submit_field_value(&user.id, Some(field_key), value).await?;
+    if from_message {
+        return Ok(component_reply(reply));
+    }
+    let (content, rows) = reply_parts(reply);
     Ok(InteractionOutcome {
         response: discord::msg_response(&content, &rows, true),
         deferred: None,
@@ -614,7 +630,7 @@ pub async fn handle_gateway_message(
                 return Ok(());
             }
             "!cancel" => {
-                let text = cancel_active_session(&msg.author.id).await?;
+                let (text, _) = reply_parts(cancel_active_session(&msg.author.id).await?);
                 dc.send_channel_message(&msg.channel_id, &text, &[])
                     .await?;
                 return Ok(());
@@ -700,7 +716,8 @@ pub async fn handle_gateway_message(
     if !trimmed.is_empty() {
         if let Some(session) = get_active_session(&msg.author.id).await? {
             if session.status == STATUS_COLLECTING_FIELDS {
-                let (content, rows) = submit_field_value(&msg.author.id, None, trimmed).await?;
+                let (content, rows) =
+                    reply_parts(submit_field_value(&msg.author.id, None, trimmed).await?);
                 dc.send_channel_message(&msg.channel_id, &content, &rows)
                     .await?;
             }
@@ -801,16 +818,8 @@ fn build_help_text(is_admin: bool) -> String {
 
 /// Old `start_doc:<slug>` button: start a draft on that version without pinning a template, so
 /// generation uses the newest active one.
-async fn start_session_for_slug(
-    discord_user_id: &str,
-    slug: &str,
-) -> Result<(String, Vec<Vec<ButtonDef>>)> {
-    let unavailable = || {
-        (
-            "Tipe dokumen tidak ditemukan atau nonaktif.".into(),
-            Vec::new(),
-        )
-    };
+async fn start_session_for_slug(discord_user_id: &str, slug: &str) -> Result<StepReply> {
+    let unavailable = || Err("Tipe dokumen tidak ditemukan atau nonaktif.".to_string());
     let doc_type_id: Option<i64> = db::table("doc_types")
         .filter(col("slug").eq(slug) & col("is_active").eq(true))
         .value("id")
@@ -826,12 +835,12 @@ async fn start_session_for_slug(
             step_key,
         } => {
             let title = session_title(&doc_type, None).await?;
-            Ok(render_step_prompt(
+            Ok(Ok(render_step_prompt(
                 &title,
                 &schema,
                 status,
                 step_key.as_deref(),
-            ))
+            )))
         }
         StartOutcome::Unavailable => Ok(unavailable()),
     }
@@ -982,9 +991,9 @@ async fn submit_field_value(
     discord_user_id: &str,
     expected_key: Option<&str>,
     value: &str,
-) -> Result<(String, Vec<Vec<ButtonDef>>)> {
+) -> Result<StepReply> {
     let Some(session) = get_active_session(discord_user_id).await? else {
-        return Ok(("Belum ada draft aktif. Gunakan `/start`.".into(), Vec::new()));
+        return Ok(Err("Belum ada draft aktif. Gunakan `/start`.".into()));
     };
     let doc_type: DocTypeRow = db::table("doc_types")
         .find_or_fail(session.doc_type_id)
@@ -995,8 +1004,12 @@ async fn submit_field_value(
         .map(|s| s.to_string())
         .or_else(|| session.current_step_key.clone());
     let Some(current_key) = field_key else {
-        return Ok(("Tidak ada field aktif.".into(), Vec::new()));
+        return Ok(Err("Tidak ada field aktif.".into()));
     };
+    let required = schema.find_field(&current_key).is_some_and(|f| f.required);
+    if required && value.trim().is_empty() {
+        return Ok(Err("Field ini wajib diisi.".into()));
+    }
 
     let mut fields: BTreeMap<String, String> =
         serde_json::from_str(&session.fields_data).unwrap_or_default();
@@ -1017,24 +1030,24 @@ async fn submit_field_value(
         .await?;
 
     let title = session_title(&doc_type, session.template_id).await?;
-    Ok(render_step_prompt(
+    Ok(Ok(render_step_prompt(
         &title,
         &schema,
         next_status,
         next_step.as_deref(),
-    ))
+    )))
 }
 
-async fn skip_current_field(discord_user_id: &str) -> Result<(String, Vec<Vec<ButtonDef>>)> {
+async fn skip_current_field(discord_user_id: &str) -> Result<StepReply> {
     let Some(session) = get_active_session(discord_user_id).await? else {
-        return Ok(("Belum ada draft aktif.".into(), Vec::new()));
+        return Ok(Err("Belum ada draft aktif.".into()));
     };
     let doc_type: DocTypeRow = db::table("doc_types")
         .find_or_fail(session.doc_type_id)
         .await?;
     let schema = DocSchema::from_json(&doc_type.schema_json).map_err(lerr)?;
     let Some(current_key) = session.current_step_key.clone() else {
-        return Ok(("Tidak ada field aktif.".into(), Vec::new()));
+        return Ok(Err("Tidak ada field aktif.".into()));
     };
 
     if schema
@@ -1042,13 +1055,7 @@ async fn skip_current_field(discord_user_id: &str) -> Result<(String, Vec<Vec<Bu
         .map(|f| f.required)
         .unwrap_or(false)
     {
-        return Ok((
-            "Field ini wajib diisi dan tidak bisa dilewati.".into(),
-            vec![vec![ButtonDef::primary(
-                "Isi Field",
-                format!("open_field:{current_key}"),
-            )]],
-        ));
+        return Ok(Err("Field ini wajib diisi dan tidak bisa dilewati.".into()));
     }
 
     let (next_status, next_step) = session_machine::advance_after_field(&schema, &current_key);
@@ -1062,20 +1069,17 @@ async fn skip_current_field(discord_user_id: &str) -> Result<(String, Vec<Vec<Bu
         .await?;
 
     let title = session_title(&doc_type, session.template_id).await?;
-    Ok(render_step_prompt(
+    Ok(Ok(render_step_prompt(
         &title,
         &schema,
         next_status,
         next_step.as_deref(),
-    ))
+    )))
 }
 
-async fn move_to_section(
-    discord_user_id: &str,
-    forward: bool,
-) -> Result<(String, Vec<Vec<ButtonDef>>)> {
+async fn move_to_section(discord_user_id: &str, forward: bool) -> Result<StepReply> {
     let Some(session) = get_active_session(discord_user_id).await? else {
-        return Ok(("Belum ada draft aktif.".into(), Vec::new()));
+        return Ok(Err("Belum ada draft aktif.".into()));
     };
     let doc_type: DocTypeRow = db::table("doc_types")
         .find_or_fail(session.doc_type_id)
@@ -1097,17 +1101,16 @@ async fn move_to_section(
             })
             .await?;
         let title = session_title(&doc_type, session.template_id).await?;
-        Ok(render_step_prompt(
+        Ok(Ok(render_step_prompt(
             &title,
             &schema,
             STATUS_COLLECTING_PHOTOS,
             Some(&sec_key),
-        ))
+        )))
     } else {
-        Ok((
-            "Tidak ada bagian lain di arah tersebut. Gunakan tombol di bawah untuk membuat dokumen."
+        Ok(Err(
+            "Tidak ada bagian lain di arah tersebut. Tekan **Create Doc** pada pesan langkah untuk membuat dokumen."
                 .into(),
-            vec![vec![ButtonDef::success("Create Doc Sekarang", "create_doc")]],
         ))
     }
 }
@@ -1282,7 +1285,8 @@ async fn build_status_prompt(discord_user_id: &str) -> Result<(String, Vec<Vec<B
     ))
 }
 
-async fn cancel_active_session(discord_user_id: &str) -> Result<String> {
+/// `Ok` (no buttons) when a draft was cancelled, `Err` when there was none.
+async fn cancel_active_session(discord_user_id: &str) -> Result<StepReply> {
     let statuses = [STATUS_COLLECTING_FIELDS, STATUS_COLLECTING_PHOTOS];
     let updated = db::table("doc_sessions")
         .filter(
@@ -1294,11 +1298,14 @@ async fn cancel_active_session(discord_user_id: &str) -> Result<String> {
             updated_at: laravel::now(),
         })
         .await?;
-    if updated > 0 {
-        Ok("Draft aktif telah dibatalkan. Gunakan `/start` untuk mulai baru.".into())
+    Ok(if updated > 0 {
+        Ok((
+            "Draft aktif telah dibatalkan. Gunakan `/start` untuk mulai baru.".into(),
+            Vec::new(),
+        ))
     } else {
-        Ok("Tidak ada draft aktif yang perlu dibatalkan.".into())
-    }
+        Err("Tidak ada draft aktif yang perlu dibatalkan.".into())
+    })
 }
 
 async fn validate_ready_for_create_doc(discord_user_id: &str) -> Result<Option<String>> {
@@ -1725,4 +1732,28 @@ pub async fn save_new_template(
         .await?;
 
     Ok((template_id, next_ver))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_doc_failure_from_button_offers_retry() {
+        let (content, rows) = create_doc_failure_reply("Typst error", true);
+        assert!(
+            content.contains("Gagal membuat dokumen: Typst error"),
+            "{content}"
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].len(), 1);
+        assert_eq!(rows[0][0].label, "Coba lagi");
+        assert_eq!(rows[0][0].custom_id, "create_doc");
+        assert_eq!(rows[0][0].style, discord::BTN_SUCCESS);
+
+        // `/create_doc` made a new message; no button there, as before.
+        let (content, rows) = create_doc_failure_reply("Typst error", false);
+        assert_eq!(content, "Gagal membuat dokumen: Typst error");
+        assert!(rows.is_empty());
+    }
 }

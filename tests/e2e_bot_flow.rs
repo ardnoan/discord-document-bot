@@ -1519,6 +1519,260 @@ async fn ephemeral_start_menu_is_replaced_after_choice(app: Application) -> lara
     Ok(())
 }
 
+// ==================== Single-use buttons: every click replaces its message ====================
+
+/// Guided type with a required + optional field and two photo sections, plus a pinned template;
+/// returns its `/start` choice value.
+async fn guided_uat_choice(slug: &str) -> laravel::Result<String> {
+    let schema_json = json!({
+        "fields": [
+            { "key": "project_name", "label": "Nama Project", "required": true },
+            { "key": "notes", "label": "Catatan", "required": false }
+        ],
+        "photo_sections": [
+            { "key": "pre_check", "label": "Pre-Check", "min_photos": 1 },
+            { "key": "approval", "label": "Approval", "min_photos": 1 }
+        ]
+    })
+    .to_string();
+    let now = laravel::now();
+    let id: i64 = db::table("doc_types")
+        .insert_get_id(
+            values! {
+                slug: slug,
+                name: "UAT Evidence",
+                description: "",
+                output_format: "pdf",
+                input_mode: "guided",
+                schema_json: schema_json,
+                is_active: true,
+                family: "uat",
+                version: 1,
+                created_at: now.clone(),
+                updated_at: now,
+            },
+            "id",
+        )
+        .await?;
+    let (tpl, _) = bot_handler::save_new_template(
+        id,
+        "uat.typ",
+        "typst",
+        "Uat",
+        b"#import sys: inputs\n".to_vec(),
+    )
+    .await?;
+    Ok(catalog::choice_id(id, tpl))
+}
+
+/// A component interaction coming from the bot's ephemeral message.
+fn click(custom_id: &str) -> Value {
+    let mut payload = admin_interaction(3, json!({ "custom_id": custom_id, "component_type": 2 }));
+    payload["message"] = json!({ "id": "700", "flags": 64 });
+    payload
+}
+
+/// Modal submit for `field_key`; `from_button` adds the message the modal was opened from.
+fn modal_submit(field_key: &str, value: &str, from_button: bool) -> Value {
+    let mut payload = admin_interaction(
+        5,
+        json!({
+            "custom_id": format!("modal_field:{field_key}"),
+            "components": [{ "type": 1, "components": [{ "custom_id": "field_value", "value": value }] }]
+        }),
+    );
+    if from_button {
+        payload["message"] = json!({ "id": "700", "flags": 64 });
+    }
+    payload
+}
+
+fn assert_replaces(step: &str, body: &Value, expected: &str) {
+    assert_eq!(body["type"], 7, "{step}: {body}");
+    assert!(body["data"].get("flags").is_none(), "{step}: {body}");
+    assert!(body["data"]["components"].is_array(), "{step}: {body}");
+    let content = body["data"]["content"].as_str().unwrap_or_default();
+    assert!(content.contains(expected), "{step}: {content}");
+}
+
+fn assert_ephemeral_notice(step: &str, body: &Value) {
+    assert_eq!(body["type"], CALLBACK_CHANNEL_MESSAGE, "{step}: {body}");
+    assert_eq!(body["data"]["flags"], 64, "{step}: {body}");
+}
+
+#[laravel::test]
+async fn component_buttons_replace_their_message(app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let choice = guided_uat_choice("uat-single").await?;
+    let mut pick = select_choice(&choice);
+    pick["message"] = json!({ "id": "700", "flags": 64 });
+    let body = post_signed_interaction(&app, &pick).await.json();
+    assert_replaces("pick", &body, "Nama Project");
+
+    // A required field can't be skipped: notice only, the prompt with "Isi" stays.
+    let body = post_signed_interaction(&app, &click("skip_field"))
+        .await
+        .json();
+    assert_ephemeral_notice("skip required", &body);
+    assert_eq!(
+        latest_session().await?.current_step_key.as_deref(),
+        Some("project_name")
+    );
+
+    post_signed_interaction(&app, &modal_submit("project_name", "IBSS", true))
+        .await
+        .assert_ok();
+    let steps = [
+        ("skip", "skip_field", "Pre-Check"),
+        ("next", "next_section", "Approval"),
+        ("prev", "prev_section", "Pre-Check"),
+        ("next again", "next_section", "Approval"),
+    ];
+    for (step, id, expected) in steps {
+        let body = post_signed_interaction(&app, &click(id)).await.json();
+        assert_replaces(step, &body, expected);
+    }
+    // Nothing past the last section: notice only, the prompt stays.
+    let body = post_signed_interaction(&app, &click("next_section"))
+        .await
+        .json();
+    assert_ephemeral_notice("next at end", &body);
+
+    let body = post_signed_interaction(&app, &click("cancel_doc"))
+        .await
+        .json();
+    assert_replaces("cancel", &body, "dibatalkan");
+    assert_eq!(body["data"]["components"], json!([]), "{body}");
+
+    // No active draft: every button answers with an ephemeral notice.
+    for id in [
+        "skip_field",
+        "next_section",
+        "prev_section",
+        "cancel_doc",
+        "create_doc",
+        "open_field:notes",
+        "tombol_asing",
+    ] {
+        let body = post_signed_interaction(&app, &click(id)).await.json();
+        assert_ephemeral_notice(id, &body);
+    }
+
+    // Old `start_doc:` button replaces its message too; an unknown slug is a notice.
+    let body = post_signed_interaction(&app, &click("start_doc:uat-single"))
+        .await
+        .json();
+    assert_replaces("start_doc", &body, "Nama Project");
+    let body = post_signed_interaction(&app, &click("start_doc:tidak-ada"))
+        .await
+        .json();
+    assert_ephemeral_notice("start_doc unknown", &body);
+    Ok(())
+}
+
+#[laravel::test]
+async fn modal_submit_from_button_updates_message(app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let choice = guided_uat_choice("uat-modal").await?;
+    post_signed_interaction(&app, &select_choice(&choice))
+        .await
+        .assert_ok();
+
+    // A required field left blank: notice only, the step does not move.
+    for blank in ["", "   "] {
+        let body = post_signed_interaction(&app, &modal_submit("project_name", blank, true))
+            .await
+            .json();
+        assert_ephemeral_notice("blank required", &body);
+    }
+    assert_eq!(
+        latest_session().await?.current_step_key.as_deref(),
+        Some("project_name")
+    );
+
+    let body = post_signed_interaction(&app, &modal_submit("project_name", "IBSS", true))
+        .await
+        .json();
+    assert_replaces("valid", &body, "Catatan");
+
+    // An optional field may be left blank.
+    let body = post_signed_interaction(&app, &modal_submit("notes", "", true))
+        .await
+        .json();
+    assert_replaces("blank optional", &body, "Pre-Check");
+
+    // A modal not opened from a message can't update one: a fresh ephemeral reply.
+    let body = post_signed_interaction(&app, &modal_submit("notes", "x", false))
+        .await
+        .json();
+    assert_ephemeral_notice("no source message", &body);
+
+    let mut unknown = modal_submit("notes", "x", true);
+    unknown["data"]["custom_id"] = json!("form_asing");
+    let body = post_signed_interaction(&app, &unknown).await.json();
+    assert_ephemeral_notice("unknown form", &body);
+    Ok(())
+}
+
+#[laravel::test]
+async fn create_doc_button_replaces_message_and_defers(app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let settings = laravel::config()
+        .section::<app::config::services::BotSettings>()
+        .clone();
+    let handle = |payload: Value| {
+        let settings = settings.clone();
+        async move {
+            let interaction: DiscordInteraction = serde_json::from_value(payload).unwrap();
+            bot_handler::handle_interaction(&settings, interaction).await
+        }
+    };
+
+    post_signed_interaction(&app, &click("start_doc:d2p"))
+        .await
+        .assert_ok();
+    // Not ready (no photo yet): notice only, the Create Doc button stays.
+    let out = handle(click("create_doc")).await?;
+    assert_ephemeral_notice("not ready", &out.response);
+    assert!(out.deferred.is_none());
+
+    let upload = admin_interaction(
+        2,
+        json!({
+            "name": "upload",
+            "options": [{ "name": "foto1", "type": 11, "value": "a1" }],
+            "resolved": { "attachments": {
+                "a1": { "id": "a1", "filename": "1.png", "url": "https://cdn.example.invalid/1.png", "content_type": "image/png" }
+            } }
+        }),
+    );
+    post_signed_interaction(&app, &upload).await.assert_ok();
+
+    let out = handle(click("create_doc")).await?;
+    assert_replaces("create_doc", &out.response, "Sedang menyusun dokumen");
+    assert_eq!(out.response["data"]["components"], json!([]));
+    // The job edits that same message (`@original` of the click), with "Coba lagi" on failure.
+    assert!(matches!(
+        out.deferred,
+        Some(bot_handler::DeferredJob::CreateDoc {
+            replaces_message: true,
+            ..
+        })
+    ));
+
+    // The `/create_doc` slash command keeps its deferred new message.
+    let out = handle(admin_interaction(2, json!({ "name": "create_doc" }))).await?;
+    assert_eq!(out.response["type"], CALLBACK_DEFERRED_CHANNEL_MESSAGE);
+    assert!(matches!(
+        out.deferred,
+        Some(bot_handler::DeferredJob::CreateDoc {
+            replaces_message: false,
+            ..
+        })
+    ));
+    Ok(())
+}
+
 // ==================== Task 5: admin versions, labels, filename pattern ====================
 
 fn admin_session() -> Value {
