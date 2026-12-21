@@ -142,7 +142,15 @@
       <textarea id="typst_source" name="typst_source" rows="16" class="mono" spellcheck="false" required>{{ editor_source }}</textarea>
       <div class="form-actions">
         <button class="btn" type="submit">Simpan dan aktifkan versi baru</button>
+        {% if editor_previewable %}
+          <button class="btn secondary" type="button" data-preview-source data-template-id="{{ editor_template_id }}" aria-describedby="typ_preview_h" hidden>Preview</button>
+        {% endif %}
       </div>
+      {% if editor_previewable %}
+        <p class="hint field-hint" id="typ_preview_h" data-needs-preview-js hidden>Preview memakai source di atas tanpa menyimpannya. Hasilnya tampil di panel Preview.</p>
+      {% elif doc.output_format != 'pdf' %}
+        <p class="hint field-hint">Preview source ini hanya untuk versi berformat PDF.</p>
+      {% endif %}
     </form>
   </section>
 
@@ -209,9 +217,50 @@
     </form>
   </section>
 
-  <section class="box" id="preview-panel" aria-labelledby="preview-h">
+  <section class="box" id="preview-panel" aria-labelledby="preview-h" tabindex="-1">
     <h2 id="preview-h">Preview</h2>
-    <p class="hint">Dokumen contoh dari versi ini akan tampil di sini.</p>
+    <p class="hint">
+      Dokumen contoh dari isian dan bagian foto di formulir atas, termasuk yang belum disimpan.
+      Isian diisi <q>Contoh &lt;label&gt;</q>, pembuat <q>Nama Pembuat</q>, dan foto berupa gambar abu-abu bernomor.
+      Preview tidak menyimpan apa pun.
+    </p>
+    {% if preview_templates %}
+      <form id="preview-form" class="preview-form" method="POST" action="/admin/doc-types/{{ doc.id }}/preview" target="_blank" data-preview>
+        {{ csrf_field() }}
+        <div class="form-grid">
+          <div>
+            <label for="pv_template">Template</label>
+            <select id="pv_template" name="template_id">
+              {% for t in preview_templates %}
+                <option value="{{ t.id }}"{% if t.id == preview_template_id %} selected{% endif %}>{{ t.label }} · v{{ t.version }}{% if not t.is_active %} (nonaktif){% endif %}</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div>
+            <label for="pv_photos">Jumlah foto contoh</label>
+            <select id="pv_photos" name="photos">
+              {% for n in range(1, preview_max_photos + 1) %}
+                <option value="{{ n }}"{% if n == preview_photos %} selected{% endif %}>{{ n }} foto</option>
+              {% endfor %}
+            </select>
+          </div>
+        </div>
+        <div class="form-actions">
+          <button class="btn" type="submit">Preview</button>
+          <p class="preview-status" id="preview-status" role="status" aria-live="polite"></p>
+        </div>
+      </form>
+      <div class="dialog err" id="preview-error" role="alert" tabindex="-1" hidden><p></p></div>
+      <div class="preview-result" id="preview-result" hidden>
+        <div class="preview-bar">
+          <p class="example">Nama file: <span class="code-chip" id="preview-filename"></span></p>
+          <a class="btn small line" id="preview-open" href="#" target="_blank" rel="noopener">Buka di tab baru</a>
+        </div>
+        <iframe id="preview-frame" class="preview-frame" title="Preview dokumen PDF"></iframe>
+      </div>
+    {% else %}
+      <p class="empty">Belum ada template {% if doc.output_format == 'pdf' %}Typst{% else %}Word{% endif %} untuk versi ini. Upload template di panel Template dulu.</p>
+    {% endif %}
   </section>
 
   <section class="box" id="advanced">
@@ -266,6 +315,7 @@
 {% endblock %}
 {% block scripts %}
 {% include "admin.partials.fields_editor_js" %}
+{% include "admin.partials.preview_js" %}
 <script>
   // Upload: label diisi dengan label template aktif terbaru berformat sama dengan file yang dipilih,
   // atau dikosongkan kalau format itu belum punya template aktif.

@@ -158,7 +158,7 @@ pub fn render_typst_pdf(template_source: &str, ctx: &DocumentRenderContext) -> R
 
     let compiled = engine.compile_with_input(inputs);
     let doc = compiled.output.map_err(|err| {
-        anyhow!("Gagal kompilasi template Typst PDF: {err:?}")
+        anyhow!("Gagal kompilasi template Typst PDF: {err}")
     })?;
 
     let pdf_bytes = typst_pdf::pdf(&doc, &Default::default())

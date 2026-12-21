@@ -25,6 +25,7 @@ pub fn routes(route: &mut Router) {
             admin::doc_types_new_version,
         );
         route.post("/admin/doc-types/{id}/filename", admin::doc_types_filename);
+        route.post("/admin/doc-types/{id}/preview", admin::doc_types_preview);
 
         route.post("/admin/doc-types/{id}/templates", admin::templates_upload);
         route.post("/admin/doc-types/{id}/templates/typst", admin::templates_save_typst);

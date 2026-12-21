@@ -3540,3 +3540,296 @@ async fn editor_data_is_null_for_unreadable_schema(app: Application) -> laravel:
     assert_eq!(data["image_rules"]["max_width_px"], json!(1280));
     Ok(())
 }
+
+// ==================== Task 4: preview dokumen ====================
+
+/// Preview tests share the global "one preview at a time" lock, so they run one by one.
+static PREVIEW_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn preview_form(template_id: i64, extra: &[(&'static str, &str)]) -> Vec<(&'static str, String)> {
+    let mut form = vec![("template_id", template_id.to_string())];
+    form.extend(extra.iter().map(|(k, v)| (*k, v.to_string())));
+    form
+}
+
+fn preview_error_of(resp: &TestResponse) -> String {
+    resp.json()["error"].as_str().unwrap_or_default().to_string()
+}
+
+/// Rows of every table a preview could touch, to prove it writes none of them.
+async fn preview_table_counts() -> laravel::Result<Vec<u64>> {
+    let mut counts = Vec::new();
+    for table in ["generation_logs", "doc_sessions", "session_photos", "doc_templates", "doc_types"] {
+        counts.push(db::table(table).count().await? as u64);
+    }
+    Ok(counts)
+}
+
+#[laravel::test]
+async fn preview_returns_pdf_from_stored_schema(app: Application) -> laravel::Result<()> {
+    let _serial = PREVIEW_TESTS.lock().await;
+    seeder::ensure_seeded().await?;
+    let v1_id = doc_type_id_by_slug("d2p").await?;
+    let tpl = active_template_id(v1_id, "typst").await?;
+    let schema_before = stored_schema_value(v1_id).await?;
+    let counts_before = preview_table_counts().await?;
+
+    let resp = app
+        .post(&format!("/admin/doc-types/{v1_id}/preview"))
+        .with_session(admin_session())
+        .form(&preview_form(tpl, &[("photos", "4")]))
+        .await;
+    resp.assert_status(200);
+    assert_eq!(resp.header("content-type"), Some("application/pdf"));
+    let disposition = resp.header("content-disposition").unwrap_or_default();
+    assert!(disposition.starts_with("inline"), "{disposition}");
+    assert!(resp.bytes().starts_with(b"%PDF"), "not a PDF");
+    let name = resp.header("x-doc-filename").unwrap_or_default().to_string();
+    assert!(name.starts_with("d2p-") && name.ends_with(".pdf"), "{name}");
+
+    // Default photo count works too, and nothing was written anywhere.
+    app.post(&format!("/admin/doc-types/{v1_id}/preview"))
+        .with_session(admin_session())
+        .form(&preview_form(tpl, &[]))
+        .await
+        .assert_status(200);
+    assert_eq!(preview_table_counts().await?, counts_before);
+    assert_eq!(stored_schema_value(v1_id).await?, schema_before);
+
+    // Admin only.
+    app.post(&format!("/admin/doc-types/{v1_id}/preview"))
+        .form(&preview_form(tpl, &[]))
+        .await
+        .assert_redirect_to("/admin/login");
+    Ok(())
+}
+
+#[laravel::test]
+async fn preview_rejects_bad_input(app: Application) -> laravel::Result<()> {
+    let _serial = PREVIEW_TESTS.lock().await;
+    seeder::ensure_seeded().await?;
+    let v1_id = doc_type_id_by_slug("d2p").await?;
+    let v2_id = doc_type_id_by_slug("d2p-v2").await?;
+    let tpl = active_template_id(v1_id, "typst").await?;
+    let other_tpl = active_template_id(v2_id, "typst").await?;
+    let url = format!("/admin/doc-types/{v1_id}/preview");
+    let post = |form: Vec<(&'static str, String)>| {
+        app.post(&url).with_session(admin_session()).form(&form)
+    };
+
+    let resp = post(vec![("photos", "3".to_string())]).await;
+    resp.assert_status(422);
+    assert!(preview_error_of(&resp).contains("template"), "{}", preview_error_of(&resp));
+
+    let resp = post(preview_form(other_tpl, &[])).await;
+    resp.assert_status(422);
+    assert!(preview_error_of(&resp).contains("versi ini"), "{}", preview_error_of(&resp));
+
+    for photos in ["0", "7", "dua"] {
+        let resp = post(preview_form(tpl, &[("photos", photos)])).await;
+        resp.assert_status(422);
+        assert!(preview_error_of(&resp).contains("1 sampai 6"), "{photos}: {}", preview_error_of(&resp));
+    }
+
+    let big = "x".repeat(200 * 1024 + 1);
+    let resp = post(preview_form(tpl, &[("template_source", big.as_str())])).await;
+    resp.assert_status(422);
+    assert!(preview_error_of(&resp).contains("200 KB"), "{}", preview_error_of(&resp));
+    let resp = post(preview_form(tpl, &[("schema_text", big.as_str())])).await;
+    resp.assert_status(422);
+    assert!(preview_error_of(&resp).contains("200 KB"), "{}", preview_error_of(&resp));
+
+    let resp = post(preview_form(tpl, &[("schema_text", r#"{"fields":[{"key":"Bad Key","label":"X"}]}"#)])).await;
+    resp.assert_status(422);
+    assert!(!preview_error_of(&resp).is_empty());
+    Ok(())
+}
+
+#[laravel::test]
+async fn preview_uses_unsaved_schema_and_source(app: Application) -> laravel::Result<()> {
+    let _serial = PREVIEW_TESTS.lock().await;
+    seeder::ensure_seeded().await?;
+    let v1_id = doc_type_id_by_slug("d2p").await?;
+    let tpl = active_template_id(v1_id, "typst").await?;
+    // A stored pattern that names a field only the unsaved schema has.
+    set_schema_json(v1_id, r#"{"fields":[],"filename_template":"{slug}-{project_name}"}"#).await?;
+    let schema_before = stored_schema_value(v1_id).await?;
+    let source_before: Option<Vec<u8>> = db::table("doc_templates")
+        .filter(col("id").eq(tpl))
+        .value("content_bytes")
+        .await?;
+    let schema_text = json!({
+        "fields": [{ "key": "project_name", "label": "Nama Proyek" }],
+        "photo_sections": [
+            { "key": "a", "label": "Bagian A", "min_photos": 2 },
+            { "key": "b", "label": "Bagian B", "min_photos": 1 }
+        ],
+        "image_rules": { "max_width_px": 1280, "jpeg_quality": 80, "max_photos_per_doc": 20 }
+    })
+    .to_string();
+    let url = format!("/admin/doc-types/{v1_id}/preview");
+
+    // Broken Typst: 422 with Typst's message, not a 500.
+    let resp = app
+        .post(&url)
+        .with_session(admin_session())
+        .form(&preview_form(
+            tpl,
+            &[("schema_text", schema_text.as_str()), ("template_source", "#fungsi_tidak_ada()")],
+        ))
+        .await;
+    resp.assert_status(422);
+    let error = preview_error_of(&resp);
+    assert!(error.contains("fungsi_tidak_ada"), "{error}");
+    assert!(error.chars().count() <= 1200, "{}", error.chars().count());
+
+    // The lock was released after the failed render; the unsaved schema and source are used.
+    let source = r#"#let inputs = sys.inputs
+#set page(width: 10cm, height: auto)
+#assert.eq(inputs.fields.project_name, "Contoh Nama Proyek")
+#assert.eq(inputs.generated_by, "Nama Pembuat")
+#assert.eq(inputs.creator.username, "username")
+#assert.eq(inputs.creator.role, "admin")
+#assert.eq(inputs.photos.len(), 4)
+#assert.eq(inputs.sections.map(s => s.photos.len()), (3, 1))
+#assert.eq(inputs.photos.first().width, 800)
+#inputs.fields.project_name
+"#;
+    let resp = app
+        .post(&url)
+        .with_session(admin_session())
+        .form(&preview_form(
+            tpl,
+            &[("schema_text", schema_text.as_str()), ("template_source", source), ("photos", "4")],
+        ))
+        .await;
+    resp.assert_status(200);
+    assert!(resp.bytes().starts_with(b"%PDF"));
+    // Unsaved fields with the stored filename pattern.
+    assert_eq!(resp.header("x-doc-filename"), Some("d2p-Contoh-Nama-Proyek.pdf"));
+
+    // Nothing saved: neither the schema nor the template.
+    assert_eq!(stored_schema_value(v1_id).await?, schema_before);
+    let source_after: Option<Vec<u8>> = db::table("doc_templates")
+        .filter(col("id").eq(tpl))
+        .value("content_bytes")
+        .await?;
+    assert_eq!(source_after, source_before);
+    Ok(())
+}
+
+#[laravel::test]
+async fn preview_docx_is_attachment(app: Application) -> laravel::Result<()> {
+    let _serial = PREVIEW_TESTS.lock().await;
+    seeder::ensure_seeded().await?;
+    let v2_id = doc_type_id_by_slug("d2p-v2").await?;
+    let typst_tpl = active_template_id(v2_id, "typst").await?;
+    db::table("doc_types")
+        .filter(col("id").eq(v2_id))
+        .update(values! { output_format: "docx" })
+        .await?;
+    let docx = app::services::docx_gen::build_starter_docx().expect("starter docx");
+    let (docx_tpl, _) =
+        bot_handler::save_new_template(v2_id, "d2p.docx", "docx", "Word", docx).await?;
+    let url = format!("/admin/doc-types/{v2_id}/preview");
+
+    let resp = app
+        .post(&url)
+        .with_session(admin_session())
+        .form(&preview_form(docx_tpl, &[("photos", "2")]))
+        .await;
+    resp.assert_status(200);
+    let disposition = resp.header("content-disposition").unwrap_or_default();
+    assert!(disposition.starts_with("attachment"), "{disposition}");
+    assert!(resp.bytes().starts_with(b"PK"), "not a ZIP");
+    let name = resp.header("x-doc-filename").unwrap_or_default();
+    assert!(name.ends_with(".docx"), "{name}");
+
+    // A Typst template does not match a DOCX version, and Word has no editor source.
+    let resp = app
+        .post(&url)
+        .with_session(admin_session())
+        .form(&preview_form(typst_tpl, &[]))
+        .await;
+    resp.assert_status(422);
+    assert!(preview_error_of(&resp).contains("format"), "{}", preview_error_of(&resp));
+    let resp = app
+        .post(&url)
+        .with_session(admin_session())
+        .form(&preview_form(docx_tpl, &[("template_source", "#lorem(5)")]))
+        .await;
+    resp.assert_status(422);
+    assert!(preview_error_of(&resp).contains("Typst"), "{}", preview_error_of(&resp));
+    Ok(())
+}
+
+#[laravel::test]
+async fn preview_rejects_when_busy(app: Application) -> laravel::Result<()> {
+    let _serial = PREVIEW_TESTS.lock().await;
+    seeder::ensure_seeded().await?;
+    let v1_id = doc_type_id_by_slug("d2p").await?;
+    let tpl = active_template_id(v1_id, "typst").await?;
+    let url = format!("/admin/doc-types/{v1_id}/preview");
+
+    let held = app::services::preview::try_hold_lock().expect("lock free at start");
+    let resp = app
+        .post(&url)
+        .with_session(admin_session())
+        .form(&preview_form(tpl, &[]))
+        .await;
+    resp.assert_status(429);
+    assert_eq!(
+        preview_error_of(&resp),
+        "Preview lain sedang dibuat, coba lagi sebentar."
+    );
+    drop(held);
+
+    app.post(&url)
+        .with_session(admin_session())
+        .form(&preview_form(tpl, &[]))
+        .await
+        .assert_status(200);
+    // The finished render gave the lock back.
+    assert!(app::services::preview::try_hold_lock().is_some());
+    Ok(())
+}
+
+#[laravel::test]
+async fn preview_panel_lists_matching_templates(app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let v1_id = doc_type_id_by_slug("d2p").await?;
+    let active = active_template_id(v1_id, "typst").await?;
+    let (inactive, _) = bot_handler::save_new_template(
+        v1_id,
+        "lama.typ",
+        "typst",
+        "Lama",
+        b"#lorem(3)".to_vec(),
+    )
+    .await?;
+    db::table("doc_templates")
+        .filter(col("id").eq(inactive))
+        .update(values! { is_active: false })
+        .await?;
+    let docx = app::services::docx_gen::build_starter_docx().expect("starter docx");
+    let (word, _) = bot_handler::save_new_template(v1_id, "w.docx", "docx", "Word", docx).await?;
+
+    let html = app
+        .get(&format!("/admin/doc-types/{v1_id}"))
+        .with_session(admin_session())
+        .await
+        .text();
+    let panel = element_text(&html, "id=\"preview-panel\"", "</section>");
+    assert!(panel.contains(&format!("action=\"/admin/doc-types/{v1_id}/preview\"")), "{panel}");
+    let select = element_text(panel, "id=\"pv_template\"", "</select>");
+    assert!(select.contains(&format!("<option value=\"{active}\" selected")), "{select}");
+    assert!(select.contains(&format!("<option value=\"{inactive}\">Lama · v")), "{select}");
+    assert!(select.contains("(nonaktif)"), "{select}");
+    // Word templates do not match a PDF version.
+    assert!(!select.contains(&format!("<option value=\"{word}\"")), "{select}");
+    assert!(panel.contains("name=\"photos\""), "{panel}");
+    // The inline Typst editor has its own Preview button.
+    let editor = element_text(&html, "id=\"editor\"", "</section>");
+    assert!(editor.contains("data-preview-source"), "{editor}");
+    Ok(())
+}

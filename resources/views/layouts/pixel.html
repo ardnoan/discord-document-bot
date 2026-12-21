@@ -290,6 +290,24 @@
       overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
     }
 
+    /* ---- Preview dokumen ---- */
+    .preview-form .form-actions { align-items: center; }
+    .preview-status { margin: 0; color: var(--abu); }
+    .preview-status:empty { display: none; }
+    .preview-result { margin-top: 18px; }
+    #preview-error { margin: 18px 0 0; }
+    #preview-error p { white-space: pre-line; }
+    .preview-bar {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 8px 16px; margin-bottom: 12px;
+    }
+    .preview-bar .example { margin: 0; }
+    .preview-frame {
+      display: block; width: 100%; height: min(80vh, 920px); border: 0; background: var(--krem);
+      box-shadow: 0 0 0 3px var(--krem), 0 0 0 6px var(--hitam);
+    }
+    #preview-panel[aria-busy="true"] .preview-frame { opacity: .5; }
+
     /* ---- Layar sempit ---- */
     @media (max-width: 960px) {
       .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 22px; }

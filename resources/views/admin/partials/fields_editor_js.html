@@ -252,6 +252,16 @@
       return 'Gagal menyimpan (status ' + status + '). Muat ulang halaman lalu coba lagi.';
     }
 
+    // Untuk panel Preview: schema dari baris saat ini (belum disimpan) sebagai teks JSON, atau
+    // masalah pertama di baris supaya preview tidak dikirim dengan schema setengah jadi.
+    window.docbotCurrentSchemaJson = function () {
+      var yaml = yamlSource ? yamlSource.value.trim() : '';
+      if (yaml) return { json: yamlSource.value };
+      var problem = firstProblem();
+      if (problem) return { error: problem.msg, focusId: problem.id };
+      return { json: JSON.stringify(buildSchema()) };
+    };
+
     form.addEventListener('submit', function (ev) {
       ev.preventDefault();
       hideError();

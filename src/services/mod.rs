@@ -5,5 +5,6 @@ pub mod discord_gateway;
 pub mod doc_service;
 pub mod docx_gen;
 pub mod image_proc;
+pub mod preview;
 pub mod seeder;
 pub mod typst_gen;

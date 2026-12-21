@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use laravel::config::Section;
 use laravel::db::{self, col, values};
-use laravel::http::{Download, UploadedFile};
+use laravel::http::{Download, UploadedFile, header};
 use laravel::prelude::*;
 use laravel::rate_limit::{self, Limit};
 use laravel::time::ToSpan;
@@ -19,6 +19,10 @@ use crate::domain::schema::{
 use crate::services::bot_handler::{label_from_filename, save_new_template};
 use crate::services::doc_service::{DocTemplateRow, DocTypeRow, GenerationMetrics, PhotoTiming};
 use crate::services::docx_gen::build_starter_docx;
+use crate::services::preview::{
+    DEFAULT_PREVIEW_PHOTOS, MAX_PREVIEW_PHOTOS, MAX_PREVIEW_TEXT_BYTES, PreviewError,
+    PreviewRequest, PreviewTemplate, render_preview,
+};
 use crate::services::seeder::{STARTER_D2P_SCHEMA_YAML, STARTER_D2P_TYPST};
 
 /// Label of the starter template created together with a new document type.
@@ -179,6 +183,15 @@ pub struct SaveTypstSourceInput {
     pub typst_source: String,
     pub template_id: Option<String>,
     pub label: Option<String>,
+}
+
+/// Preview form: everything optional so a bad request still gets a JSON error, not a redirect.
+#[laravel::input]
+pub struct PreviewFormInput {
+    pub template_id: Option<String>,
+    pub schema_text: Option<String>,
+    pub template_source: Option<String>,
+    pub photos: Option<String>,
 }
 
 #[laravel::input]
@@ -874,6 +887,15 @@ pub async fn doc_types_edit(
     let output_format = OutputFormat::from_str_loose(&doc.output_format);
     let tpl_format = output_format.template_format();
 
+    // Preview panel: templates of the output format, active ones first, newest first.
+    let mut preview_templates: Vec<AdminTemplateMetaView> = templates
+        .iter()
+        .filter(|t| t.format == tpl_format)
+        .cloned()
+        .collect();
+    preview_templates.sort_by_key(|t| (!t.is_active, std::cmp::Reverse((t.version, t.id))));
+    let preview_template_id = preview_templates.first().map(|t| t.id);
+
     // Upload form: prefilled with the newest active template of the output format, so uploading a
     // fixed file replaces it unless the admin types another label.
     let newest_active_label = |format: &str| {
@@ -910,6 +932,8 @@ pub async fn doc_types_edit(
         .or_else(|| newest(true))
         .or_else(|| newest(false));
     let editor_template_id = editor_template.map(|t| t.id);
+    // The editor's Preview button needs a stored Typst template of a PDF version.
+    let editor_previewable = output_format == OutputFormat::Pdf && editor_template_id.is_some();
     let editor_label = editor_template
         .map(label_of)
         .unwrap_or_else(|| STARTER_LABEL.to_string());
@@ -986,6 +1010,11 @@ pub async fn doc_types_edit(
             filename_pattern,
             filename_placeholders,
             filename_example,
+            preview_templates,
+            preview_template_id,
+            preview_photos => DEFAULT_PREVIEW_PHOTOS,
+            preview_max_photos => MAX_PREVIEW_PHOTOS,
+            editor_previewable,
             flash_ok,
             flash_error,
         },
@@ -1145,6 +1174,170 @@ pub async fn doc_types_update(
         message.push_str(NO_ACTIVE_TEMPLATE_WARNING);
     }
     Ok(form_saved(json, &session, back, message))
+}
+
+/// A refused or failed preview, always JSON: the panel script shows `error` in its dialog.
+fn preview_failed(status: StatusCode, error: impl Into<String>) -> Response {
+    Response::new(Json(serde_json::json!({ "error": error.into() }))).with_status(status)
+}
+
+/// Render a sample document of this version: the schema from the editor (default: stored), the
+/// chosen template of the output format, optionally the unsaved Typst source from the inline
+/// editor, and 1–6 sample photos. Writes nothing. PDF comes back inline with `X-Doc-Filename`,
+/// DOCX as an attachment; errors are `{"error"}` with 422, 429 (busy), or 504 (too slow).
+pub async fn doc_types_preview(
+    Params(id): Params<i64>,
+    request: Request,
+) -> laravel::Result<Response> {
+    let form = request.parse::<PreviewFormInput>()?;
+    let invalid = |message: String| Ok(preview_failed(StatusCode::UNPROCESSABLE_ENTITY, message));
+    let doc: DocTypeRow = db::table("doc_types")
+        .select(DOC_TYPE_VIEW_COLUMNS)
+        .find_or_fail(id)
+        .await?;
+
+    let schema_text = form
+        .schema_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let source = form
+        .template_source
+        .as_deref()
+        .filter(|s| !s.trim().is_empty());
+    for (text, what) in [(schema_text, "Schema"), (source, "Source Typst")] {
+        if text.is_some_and(|t| t.len() > MAX_PREVIEW_TEXT_BYTES) {
+            return invalid(format!(
+                "{what} terlalu besar untuk preview (maksimal {} KB).",
+                MAX_PREVIEW_TEXT_BYTES / 1024
+            ));
+        }
+    }
+    let photos = match form.photos.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => DEFAULT_PREVIEW_PHOTOS,
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(n) if (1..=MAX_PREVIEW_PHOTOS).contains(&n) => n,
+            _ => {
+                return invalid(format!(
+                    "Jumlah foto contoh harus 1 sampai {MAX_PREVIEW_PHOTOS}."
+                ));
+            }
+        },
+    };
+
+    let Some(template_id) = form
+        .template_id
+        .as_deref()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+    else {
+        return invalid("Pilih template untuk preview.".into());
+    };
+    let template: Option<DocTemplateRow> = db::table("doc_templates")
+        .select([
+            "id",
+            "doc_type_id",
+            "version",
+            "filename",
+            "format",
+            "content_bytes",
+            "is_active",
+            "label",
+        ])
+        .filter(col("id").eq(template_id))
+        .first()
+        .await?;
+    let Some(template) = template.filter(|t| t.doc_type_id == id) else {
+        return invalid("Template tidak ditemukan di versi ini.".into());
+    };
+    let format = OutputFormat::from_str_loose(&doc.output_format);
+    if template.format != format.template_format() {
+        let (has, wants) = match format {
+            OutputFormat::Pdf => ("Word", "PDF (template Typst)"),
+            OutputFormat::Docx => ("Typst", "DOCX (template Word)"),
+        };
+        return invalid(format!(
+            "Template ini berformat {has}, sedangkan versi ini menghasilkan {wants}. Pilih \
+             template lain atau ubah format output."
+        ));
+    }
+
+    let schema = match schema_text {
+        Some(text) => match DocSchema::from_json_or_yaml(text) {
+            Ok(mut schema) => {
+                // The editor leaves the pattern out (it has its own panel): use the stored one.
+                if schema.filename_template.is_none() {
+                    schema.filename_template = stored_filename_template(&doc.schema_json);
+                }
+                schema
+            }
+            Err(e) => return invalid(schema_error_message(&e)),
+        },
+        None => match DocSchema::from_json(&doc.schema_json) {
+            Ok(schema) => schema,
+            Err(e) => {
+                return invalid(format!(
+                    "Schema tersimpan tidak bisa dibaca: {}",
+                    schema_error_message(&e)
+                ));
+            }
+        },
+    };
+
+    let template_label = template
+        .label
+        .clone()
+        .filter(|l| !l.trim().is_empty())
+        .unwrap_or_else(|| label_from_filename(&template.filename));
+    let template = match format {
+        OutputFormat::Pdf => match source {
+            Some(source) => PreviewTemplate::Typst(source.to_string()),
+            None => match String::from_utf8(template.content_bytes) {
+                Ok(source) => PreviewTemplate::Typst(source),
+                Err(_) => return invalid("Template Typst ini bukan teks UTF-8 yang valid.".into()),
+            },
+        },
+        OutputFormat::Docx => {
+            if source.is_some() {
+                return invalid(
+                    "Source dari editor hanya bisa dipakai dengan template Typst.".into(),
+                );
+            }
+            PreviewTemplate::Docx(template.content_bytes)
+        }
+    };
+
+    let rendered = render_preview(PreviewRequest {
+        doc_type: doc,
+        schema,
+        template_label,
+        template,
+        photos,
+    })
+    .await;
+    Ok(match rendered {
+        Ok((bytes, filename, OutputFormat::Pdf)) => bytes
+            .with_header(header::CONTENT_TYPE, "application/pdf")
+            .with_header(
+                header::CONTENT_DISPOSITION,
+                format!("inline; filename=\"{filename}\""),
+            )
+            .with_header(header::CACHE_CONTROL, "no-store")
+            .with_header("x-doc-filename", filename),
+        Ok((bytes, filename, OutputFormat::Docx)) => Download::new(filename.clone(), bytes)
+            .with_header(header::CACHE_CONTROL, "no-store")
+            .with_header("x-doc-filename", filename)
+            .into_response(),
+        Err(error) => {
+            let status = match error {
+                PreviewError::Busy => StatusCode::TOO_MANY_REQUESTS,
+                PreviewError::Timeout => StatusCode::GATEWAY_TIMEOUT,
+                PreviewError::Template(_) | PreviewError::Invalid(_) => {
+                    StatusCode::UNPROCESSABLE_ENTITY
+                }
+            };
+            preview_failed(status, error.message())
+        }
+    })
 }
 
 pub async fn doc_types_toggle(
