@@ -12,6 +12,7 @@ use crate::services::catalog;
 use crate::services::discord::DiscordClient;
 use crate::services::docx_gen::render_docx;
 use crate::services::image_proc::process_image;
+use crate::services::render_limit;
 use crate::services::typst_gen::{
     CreatorInfo, DocumentRenderContext, RenderFieldItem, RenderPhotoItem, RenderSectionItem,
     render_typst_pdf,
@@ -335,14 +336,20 @@ pub async fn generate_document_for_session(
         .clone()
         .unwrap_or_else(|| template.filename.clone());
 
-    // 4. Document render (PDF Typst or DOCX XML ZIP)
+    // 4. Document render (PDF Typst or DOCX XML ZIP). Waits for a shared render slot (also used
+    // by admin previews); the slot moves into the render thread, so it is released only when the
+    // render really finishes.
     let t_render = Instant::now();
     let doc_bytes = match format {
         OutputFormat::Pdf => {
             let tpl_str = String::from_utf8(template.content_bytes)
                 .map_err(|e| lerr(format!("Template Typst (.typ) bukan teks UTF-8 valid: {e}")))?;
             let ctx_clone = ctx.clone();
-            tokio::task::spawn_blocking(move || render_typst_pdf(&tpl_str, &ctx_clone))
+            let slot = render_limit::acquire().await;
+            tokio::task::spawn_blocking(move || {
+                let _slot = slot;
+                render_typst_pdf(&tpl_str, &ctx_clone)
+            })
                 .await
                 .map_err(|e| lerr(format!("Task PDF render panik: {e}")))?
                 .map_err(lerr)?
@@ -350,7 +357,11 @@ pub async fn generate_document_for_session(
         OutputFormat::Docx => {
             let tpl_bytes = template.content_bytes;
             let ctx_clone = ctx.clone();
-            tokio::task::spawn_blocking(move || render_docx(&tpl_bytes, &ctx_clone))
+            let slot = render_limit::acquire().await;
+            tokio::task::spawn_blocking(move || {
+                let _slot = slot;
+                render_docx(&tpl_bytes, &ctx_clone)
+            })
                 .await
                 .map_err(|e| lerr(format!("Task DOCX render panik: {e}")))?
                 .map_err(lerr)?

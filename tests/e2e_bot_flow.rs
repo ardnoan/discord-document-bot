@@ -1205,6 +1205,37 @@ async fn session_keeps_chosen_template(_app: Application) -> laravel::Result<()>
 }
 
 #[laravel::test]
+async fn bot_generation_waits_for_a_render_slot(_app: Application) -> laravel::Result<()> {
+    // Holding every render slot would refuse a preview running in parallel.
+    let _serial = PREVIEW_TESTS.lock().await;
+    seeder::ensure_seeded().await?;
+    let v1_id = doc_type_id_by_slug("d2p").await?;
+    catalog::start_session(ADMIN_KEY, v1_id, None).await?;
+
+    use app::services::render_limit;
+    let slots: Vec<_> = (0..render_limit::RENDER_SLOTS)
+        .map(|_| render_limit::try_acquire().expect("free render slot"))
+        .collect();
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let generate = async {
+        let doc = generate_latest_session().await;
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        doc
+    };
+    let release = async {
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        let waited = !done.load(std::sync::atomic::Ordering::SeqCst);
+        drop(slots);
+        waited
+    };
+    let (doc, waited) = tokio::join!(generate, release);
+    assert!(waited, "generation rendered while every render slot was taken");
+    assert!(doc?.bytes.starts_with(b"%PDF"));
+    assert_eq!(render_limit::available(), render_limit::RENDER_SLOTS);
+    Ok(())
+}
+
+#[laravel::test]
 async fn deleted_template_falls_back_to_newest_active(_app: Application) -> laravel::Result<()> {
     seeder::ensure_seeded().await?;
     let v1_id = doc_type_id_by_slug("d2p").await?;

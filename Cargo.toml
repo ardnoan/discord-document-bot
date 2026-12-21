@@ -23,6 +23,7 @@ zip = { version = "9.10.0", default-features = false, features = ["deflate"] }
 quick-xml = "0.42.0"
 typst = "0.15"
 typst-pdf = "0.15"
+typst-layout = "0.15"
 typst-as-lib = { version = "0.18.0", features = ["typst-kit-fonts", "typst-kit-embed-fonts"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }

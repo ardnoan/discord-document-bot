@@ -10,6 +10,52 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 use crate::services::image_proc::make_placeholder_jpeg;
 use crate::services::typst_gen::{DocumentRenderContext, RenderPhotoItem};
 
+/// Batas isi satu berkas di dalam template `.docx` setelah dibuka (bukan ukuran terkompresi).
+pub const MAX_ENTRY_BYTES: u64 = 20 * 1024 * 1024;
+/// Batas isi seluruh berkas di dalam template `.docx` setelah dibuka.
+pub const MAX_TOTAL_BYTES: u64 = 50 * 1024 * 1024;
+
+/// Isi semua berkas (bukan folder) di arsip. Berkas yang setelah dibuka lebih dari `max_entry`
+/// byte, atau semua berkas yang bersama-sama lebih dari `max_total` byte, ditolak: arsip kecil
+/// bisa berisi data raksasa (zip bomb). Ukuran di header ZIP tidak dipercaya; yang dihitung
+/// adalah byte yang benar-benar dibaca.
+fn read_entries<R: Read + std::io::Seek>(
+    archive: &mut ZipArchive<R>,
+    max_entry: u64,
+    max_total: u64,
+) -> Result<Vec<(String, Vec<u8>)>> {
+    let mb = |bytes: u64| bytes.div_ceil(1024 * 1024);
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(archive.len());
+    let mut total: u64 = 0;
+    for i in 0..archive.len() {
+        let file = archive.by_index(i)?;
+        if file.is_dir() {
+            continue;
+        }
+        let name = file.name()?.to_string();
+        let mut buf = Vec::new();
+        file.take(max_entry + 1).read_to_end(&mut buf)?;
+        let len = buf.len() as u64;
+        if len > max_entry {
+            anyhow::bail!(
+                "Template .docx tidak bisa dipakai: berkas {name} di dalamnya lebih dari {} MB \
+                 setelah dibuka.",
+                mb(max_entry)
+            );
+        }
+        total += len;
+        if total > max_total {
+            anyhow::bail!(
+                "Template .docx tidak bisa dipakai: isi seluruh berkas di dalamnya lebih dari {} MB \
+                 setelah dibuka.",
+                mb(max_total)
+            );
+        }
+        entries.push((name, buf));
+    }
+    Ok(entries)
+}
+
 /// Pure-Rust DOCX template renderer.
 ///
 /// Supported placeholders in Word `.docx` templates:
@@ -24,16 +70,7 @@ pub fn render_docx(template_bytes: &[u8], ctx: &DocumentRenderContext) -> Result
     let reader = Cursor::new(template_bytes);
     let mut archive = ZipArchive::new(reader).context("Template bukan file .docx/ZIP valid")?;
 
-    let mut entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(archive.len());
-    for i in 0..archive.len() {
-        let mut file = archive.by_index(i)?;
-        if file.is_dir() {
-            continue;
-        }
-        let mut buf = Vec::new();
-        file.read_to_end(&mut buf)?;
-        entries.push((file.name()?.to_string(), buf));
-    }
+    let mut entries = read_entries(&mut archive, MAX_ENTRY_BYTES, MAX_TOTAL_BYTES)?;
 
     let mut new_media: Vec<(String, Vec<u8>)> = Vec::new();
     let mut new_rels: Vec<(String, String)> = Vec::new();
@@ -633,5 +670,62 @@ mod tests {
         assert!(rendered.contains("Payment &amp; Billing &lt;v2&gt;"));
         assert!(rendered.contains("PIC: Budi Santoso (809545341077946398)"));
         assert!(rendered.contains("1: Approved by TL"));
+    }
+
+    fn zip_with(entries: &[(&str, usize)]) -> Vec<u8> {
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut writer = ZipWriter::new(&mut buf);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            for (name, size) in entries {
+                writer.start_file(*name, opts).unwrap();
+                writer.write_all(&vec![b' '; *size]).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        buf.into_inner()
+    }
+
+    fn empty_ctx() -> DocumentRenderContext {
+        DocumentRenderContext {
+            doc_name: "X".into(),
+            doc_slug: "x".into(),
+            generated_at: String::new(),
+            generated_date: String::new(),
+            generated_time: String::new(),
+            generated_by: String::new(),
+            creator: Default::default(),
+            fields: BTreeMap::new(),
+            field_list: vec![],
+            photos: vec![],
+            sections: vec![],
+        }
+    }
+
+    #[test]
+    fn rejects_entry_that_unpacks_past_the_limit() {
+        // Compresses to a few KB but unpacks to just over 20 MB.
+        let bomb = zip_with(&[("word/document.xml", MAX_ENTRY_BYTES as usize + 1)]);
+        assert!(bomb.len() < 1024 * 1024, "{}", bomb.len());
+        let err = render_docx(&bomb, &empty_ctx()).unwrap_err().to_string();
+        assert!(err.contains("word/document.xml") && err.contains("20 MB"), "{err}");
+    }
+
+    #[test]
+    fn entry_limits_count_each_entry_and_the_total() {
+        let fits = zip_with(&[("a.xml", 10), ("b.xml", 10)]);
+        let mut archive = ZipArchive::new(Cursor::new(fits.as_slice())).unwrap();
+        let entries = read_entries(&mut archive, 10, 20).unwrap();
+        assert_eq!(entries.len(), 2);
+
+        let one_big = zip_with(&[("a.xml", 11)]);
+        let mut archive = ZipArchive::new(Cursor::new(one_big.as_slice())).unwrap();
+        let err = read_entries(&mut archive, 10, 100).unwrap_err().to_string();
+        assert!(err.contains("a.xml"), "{err}");
+
+        let too_many = zip_with(&[("a.xml", 10), ("b.xml", 10), ("c.xml", 1)]);
+        let mut archive = ZipArchive::new(Cursor::new(too_many.as_slice())).unwrap();
+        let err = read_entries(&mut archive, 10, 20).unwrap_err().to_string();
+        assert!(err.contains("total") || err.contains("seluruh"), "{err}");
     }
 }

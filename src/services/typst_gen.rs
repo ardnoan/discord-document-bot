@@ -53,6 +53,10 @@ pub struct DocumentRenderContext {
     pub sections: Vec<RenderSectionItem>,
 }
 
+/// Halaman PDF paling banyak. Dicek setelah kompilasi dan sebelum ekspor PDF, yang memakan
+/// memori per halaman.
+pub const MAX_PAGES: usize = 60;
+
 /// Compile a Typst `.typ` template into PDF bytes purely in Rust (no external binaries).
 pub fn render_typst_pdf(template_source: &str, ctx: &DocumentRenderContext) -> Result<Vec<u8>> {
     let mut virtual_files: Vec<(String, Vec<u8>)> = Vec::with_capacity(ctx.photos.len());
@@ -157,9 +161,17 @@ pub fn render_typst_pdf(template_source: &str, ctx: &DocumentRenderContext) -> R
         .build();
 
     let compiled = engine.compile_with_input(inputs);
-    let doc = compiled.output.map_err(|err| {
+    let doc: typst_layout::PagedDocument = compiled.output.map_err(|err| {
         anyhow!("Gagal kompilasi template Typst PDF: {err}")
     })?;
+
+    let pages = doc.pages().len();
+    if pages > MAX_PAGES {
+        anyhow::bail!(
+            "Dokumen terlalu panjang: {pages} halaman, paling banyak {MAX_PAGES} halaman. \
+             Periksa perulangan atau pemisah halaman di template."
+        );
+    }
 
     let pdf_bytes = typst_pdf::pdf(&doc, &Default::default())
         .map_err(|err| anyhow!("Gagal mengekspor PDF dari Typst: {err:?}"))?;
@@ -239,5 +251,16 @@ mod tests {
         let pdf = render_typst_pdf(tpl, &sample_ctx()).unwrap();
         assert!(pdf.starts_with(b"%PDF-"));
         assert!(pdf.len() > 1000);
+    }
+
+    #[test]
+    fn rejects_documents_longer_than_max_pages() {
+        let pages = |n: usize| {
+            format!("#set page(width: 4cm, height: 3cm)\n#for i in range({n}) [#if i > 0 {{ pagebreak() }} Hal #i]")
+        };
+        let ok = render_typst_pdf(&pages(60), &sample_ctx()).unwrap();
+        assert!(ok.starts_with(b"%PDF-"));
+        let err = render_typst_pdf(&pages(61), &sample_ctx()).unwrap_err().to_string();
+        assert!(err.contains("61 halaman") && err.contains("60"), "{err}");
     }
 }

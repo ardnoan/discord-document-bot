@@ -1134,6 +1134,7 @@ dependencies = [
  "tracing",
  "typst",
  "typst-as-lib",
+ "typst-layout",
  "typst-pdf",
  "yaml_serde",
  "zip",
