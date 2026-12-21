@@ -1,6 +1,6 @@
 # Tampilan Pixel RPG, editor isian tanpa YAML, dan preview dokumen
 
-Tanggal: 2026-12-21 · Status: draf, menunggu builder check dan persetujuan
+Tanggal: 2026-12-21 · Status: disetujui user
 
 ## Kenapa
 
