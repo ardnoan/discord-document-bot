@@ -1,10 +1,10 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Press+Start+2P&family=Pixelify+Sans:wght@400;600&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Press+Start+2P&family=VT323&display=swap" rel="stylesheet">
   <style>
     /* ===== Pixel RPG: sistem visual admin DocBot =====
        Palet PICO-8 + oranye Rust. Font pixel (Press Start 2P) hanya untuk judul panel, tombol,
-       dan tag; isi memakai Pixelify Sans yang lebih mudah dibaca; kode memakai monospace. */
+       dan tag; isi memakai VT323 (angka 2/5 dan huruf "fi" terbaca jelas); kode memakai monospace. */
     :root {
       --malam: #1d2b53;
       --hitam: #000;
@@ -22,7 +22,7 @@
       --merah-tua: #7e2553;
       --pink: #ff77a8;
       --f-pixel: "Press Start 2P", ui-monospace, monospace;
-      --f-body: "Pixelify Sans", ui-monospace, monospace;
+      --f-body: "VT323", ui-monospace, monospace;
       --f-code: ui-monospace, "Cascadia Mono", Consolas, "Liberation Mono", monospace;
       color-scheme: dark;
     }
@@ -32,14 +32,15 @@
       margin: 0;
       background: var(--malam);
       color: var(--krem);
-      font: 17px/1.5 var(--f-body);
+      font: 21px/1.35 var(--f-body);
+      font-synthesis-weight: none; /* VT323 tidak punya tebal; tebal buatan browser terlihat buram */
       overflow-wrap: break-word;
     }
     svg.px { shape-rendering: crispEdges; image-rendering: pixelated; display: block; }
     a { color: var(--biru); text-underline-offset: 3px; }
     a:hover { color: var(--krem); }
     p { margin: 0 0 10px; }
-    strong, b { font-weight: 600; }
+    strong, b { color: var(--krem); }
     :focus-visible { outline: 3px solid var(--kuning); outline-offset: 2px; }
     [tabindex="-1"]:focus { outline: none; }
 
@@ -60,7 +61,7 @@
     .brand span { font: 14px/1 var(--f-pixel); color: var(--kuning); }
     .menu { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 22px; margin-left: auto; }
     .menu a, .menu button {
-      color: var(--abu); text-decoration: none; font: inherit; font-size: 17px;
+      color: var(--abu); text-decoration: none; font: inherit; font-size: 21px;
       background: none; border: 0; padding: 6px 0; cursor: pointer; white-space: nowrap;
     }
     .menu a:hover { color: var(--krem); }
@@ -75,7 +76,7 @@
       display: flex; align-items: flex-end; justify-content: space-between;
       gap: 14px 24px; flex-wrap: wrap; margin-bottom: 26px;
     }
-    .page-title { margin: 0; font: 600 30px/1.15 var(--f-body); color: var(--krem); }
+    .page-title { margin: 0; font: 38px/1.1 var(--f-body); color: var(--krem); }
     .page-sub { margin: 6px 0 0; color: var(--abu); max-width: 68ch; }
     .page-title, .page-sub, .dialog p, .hint, .list p, .box-head p, .ver-title, .facts dd, .empty {
       overflow-wrap: anywhere;
@@ -105,8 +106,8 @@
     .stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0 30px; }
     .stat { padding: 14px 16px 16px; }
     .stat-lbl { margin: 0; color: var(--abu); }
-    .stat-val { margin: 2px 0 0; font: 600 34px/1.15 var(--f-body); }
-    .stat-val small { font-size: 20px; color: var(--abu); font-weight: 400; }
+    .stat-val { margin: 2px 0 0; font: 44px/1.05 var(--f-body); }
+    .stat-val small { font-size: 25px; color: var(--abu); font-weight: 400; }
     .stat-meta { margin: 2px 0 0; color: var(--abu); }
 
     /* ---- Dialog: flash sukses / error / peringatan, ▼ berkedip ---- */
@@ -179,7 +180,7 @@
     .legend { list-style: none; margin: 12px 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 4px 20px; }
     .legend li { display: flex; align-items: center; gap: 8px; }
     .sw { display: inline-block; width: 12px; height: 12px; flex: none; box-shadow: none !important; }
-    .legend.small { margin-top: 6px; gap: 0 14px; font-size: 15px; color: var(--abu); }
+    .legend.small { margin-top: 6px; gap: 0 14px; font-size: 18px; color: var(--abu); }
     .legend.small .sw { width: 8px; height: 8px; }
 
     /* ---- Daftar bergaris putus-putus (seperti baris versi) ---- */
@@ -195,7 +196,7 @@
     /* ---- Tabel ---- */
     .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
     /* Petunjuk geser hanya di layar sempit, tempat kolom kanan terpotong. */
-    .table-hint { display: none; margin: 0 0 8px; color: var(--abu); font-size: 15px; }
+    .table-hint { display: none; margin: 0 0 8px; color: var(--abu); font-size: 18px; }
     table { width: 100%; border-collapse: collapse; }
     th, td { text-align: left; vertical-align: top; padding: 10px 12px; }
     th { color: var(--abu); font-weight: 600; white-space: nowrap; border-bottom: 2px solid var(--abu-tua); }
@@ -207,7 +208,7 @@
     .who { font-weight: 600; }
     .who-sub { display: block; color: var(--abu); font-size: 15px; font-family: var(--f-code); }
     .t-actions { display: flex; gap: 8px; justify-content: flex-end; }
-    .mini { width: 100%; margin-top: 8px; font-size: 15px; }
+    .mini { width: 100%; margin-top: 8px; font-size: 18px; }
     .mini th, .mini td { padding: 4px 10px 4px 0; border-top: 1px dashed var(--abu-tua); }
     .mini th { border-bottom: 0; }
 
@@ -232,8 +233,9 @@
     }
     input[type="file"]:hover::file-selector-button { box-shadow: inset 0 0 0 3px var(--krem); }
     textarea.mono, .mono, code, pre, .code-chip { font-family: var(--f-code); }
+    td.mono, td .mono { font-size: 15px; }
     textarea.mono { font-size: 14px; line-height: 1.55; }
-    code, .code-chip { font-size: .85em; background: var(--malam); color: var(--krem); padding: 1px 6px; }
+    code, .code-chip { font-size: .72em; background: var(--malam); color: var(--krem); padding: 1px 6px; }
     .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 18px; }
     .form-grid.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
     .form-actions { margin-top: 18px; display: flex; flex-wrap: wrap; gap: 10px; }
@@ -260,7 +262,7 @@
     .label-form input { flex: 1 1 180px; max-width: 300px; }
     .sub-title { margin: 26px 0 10px; font: 10px/1.6 var(--f-pixel); color: var(--krem); }
     .facts { display: flex; flex-wrap: wrap; gap: 10px 30px; margin: 0 0 12px; }
-    .facts dt { color: var(--abu); font-size: 15px; }
+    .facts dt { color: var(--abu); font-size: 18px; }
     .facts dd { margin: 2px 0 0; }
     label.check { display: flex; align-items: center; gap: 8px; font-weight: 400; }
     .pick-form .row select { flex: 1 1 220px; max-width: 420px; width: auto; }
@@ -294,7 +296,7 @@
     .erow-check label.check { margin: 0; padding: 0 4px 10px 0; white-space: nowrap; }
     .rows-empty { padding: 0 0 12px; }
     #fields-editor details.advanced { margin-top: 24px; }
-    .field-hint { margin: 4px 0 0; font-size: 15px; }
+    .field-hint { margin: 4px 0 0; font-size: 18px; }
     .sr-only {
       position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
       overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
@@ -329,11 +331,11 @@
       .menu { order: 3; width: 100%; margin-left: 0; gap: 2px 18px; padding-bottom: 8px; }
       .menu form { padding-left: 18px; }
       .main { padding: 22px 16px 44px; }
-      .page-title { font-size: 26px; }
+      .page-title { font-size: 32px; }
       .box { padding: 14px 14px 16px; }
       .stats { gap: 0 14px; }
       .stat { padding: 12px; }
-      .stat-val { font-size: 28px; }
+      .stat-val { font-size: 36px; }
       .list > li { grid-template-columns: minmax(0, 1fr); }
       .ver-actions { justify-content: flex-start; max-width: none; }
       .btn { white-space: normal; max-width: 100%; }

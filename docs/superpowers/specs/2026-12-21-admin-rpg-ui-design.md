@@ -92,7 +92,8 @@ Preview, dipertimbangkan:
 **Font:**
 
 - Judul panel, tombol, label status: Press Start 2P, ukuran kecil (10–12 px).
-- Isi, tabel, input: Pixelify Sans 16–17 px.
+- Isi, tabel, input: VT323 21 px (18 px untuk petunjuk). Pixelify Sans sempat dipakai, tapi angka
+  2/5 mirip dan ligatur "fi" membuat "file" terbaca "Ale".
 - Kode (YAML, Typst): monospace biasa.
 
 **Komponen:**
