@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use laravel::config::Section;
 use laravel::db::{self, col, values};
@@ -11,9 +11,13 @@ use serde::Serialize;
 use subtle::ConstantTimeEq;
 
 use crate::config::services::{BotSettings, WEAK_ADMIN_PASSWORD_MESSAGE, admin_password_is_weak};
-use crate::domain::schema::{DocSchema, InputMode, OutputFormat, PortableDocConfig, validate_key};
+use crate::domain::clock::wib_timestamp;
+use crate::domain::schema::{
+    DEFAULT_FILENAME_TEMPLATE, DocSchema, FilenameVars, InputMode, OutputFormat, PortableDocConfig,
+    SchemaError, validate_key,
+};
 use crate::services::bot_handler::{label_from_filename, save_new_template};
-use crate::services::doc_service::{GenerationMetrics, PhotoTiming};
+use crate::services::doc_service::{DocTemplateRow, DocTypeRow, GenerationMetrics, PhotoTiming};
 use crate::services::docx_gen::build_starter_docx;
 use crate::services::seeder::{STARTER_D2P_SCHEMA_YAML, STARTER_D2P_TYPST};
 
@@ -30,6 +34,36 @@ pub struct AdminDocTypeView {
     pub input_mode: String,
     pub schema_json: String,
     pub is_active: bool,
+    pub family: Option<String>,
+    pub version: i32,
+}
+
+const DOC_TYPE_VIEW_COLUMNS: [&str; 10] = [
+    "id",
+    "slug",
+    "name",
+    "description",
+    "output_format",
+    "input_mode",
+    "schema_json",
+    "is_active",
+    "family",
+    "version",
+];
+
+/// One version row of the grouped document type list.
+#[derive(Debug, Clone, Serialize)]
+pub struct AdminVersionView {
+    #[serde(flatten)]
+    pub doc: AdminDocTypeView,
+    pub active_templates: usize,
+}
+
+/// All versions of one family, oldest version first.
+#[derive(Debug, Clone, Serialize)]
+pub struct AdminFamilyView {
+    pub family: String,
+    pub versions: Vec<AdminVersionView>,
 }
 
 #[derive(Debug, Clone, db::FromRow, Serialize)]
@@ -40,6 +74,24 @@ pub struct AdminTemplateMetaView {
     pub filename: String,
     pub format: String,
     pub is_active: bool,
+    pub label: Option<String>,
+}
+
+const TEMPLATE_META_COLUMNS: [&str; 7] = [
+    "id",
+    "doc_type_id",
+    "version",
+    "filename",
+    "format",
+    "is_active",
+    "label",
+];
+
+/// A filename placeholder shown under the filename pattern form.
+#[derive(Debug, Clone, Serialize)]
+pub struct FilenamePlaceholderView {
+    pub name: String,
+    pub description: String,
 }
 
 #[derive(Debug, Clone, db::FromRow)]
@@ -102,12 +154,31 @@ pub struct UpdateDocTypeInput {
 pub struct UploadTemplateInput {
     pub template_file: UploadedFile,
     pub sync_format: Option<String>,
+    pub label: Option<String>,
 }
 
 #[laravel::input]
 pub struct SaveTypstSourceInput {
     pub filename: Option<String>,
     pub typst_source: String,
+    pub template_id: Option<String>,
+    pub label: Option<String>,
+}
+
+#[laravel::input]
+pub struct TemplateLabelInput {
+    pub label: Option<String>,
+}
+
+#[laravel::input]
+pub struct FilenamePatternInput {
+    pub filename_template: Option<String>,
+}
+
+#[laravel::query]
+pub struct DocTypeEditQuery {
+    /// Template to load in the inline Typst editor.
+    pub template: Option<i64>,
 }
 
 #[laravel::input]
@@ -411,30 +482,135 @@ pub async fn dashboard(session: Session) -> laravel::Result<View> {
 
 pub async fn doc_types_index(session: Session) -> laravel::Result<View> {
     let docs: Vec<AdminDocTypeView> = db::table("doc_types")
-        .select([
-            "id",
-            "slug",
-            "name",
-            "description",
-            "output_format",
-            "input_mode",
-            "schema_json",
-            "is_active",
-        ])
+        .select(DOC_TYPE_VIEW_COLUMNS)
         .order_by(col("id").asc())
         .get()
         .await?;
+    let active_templates: Vec<i64> = db::table("doc_templates")
+        .filter(col("is_active").eq(true))
+        .pluck("doc_type_id")
+        .await?;
+    let families = group_by_family(docs, &active_templates);
+    let doc_count = families.iter().map(|f| f.versions.len()).sum::<usize>();
     let flash_ok: Option<String> = session.get("flash_ok");
     let flash_error: Option<String> = session.get("flash_error");
     Ok(view(
         "admin.doc_types",
         data! {
             active_nav => "doc_types",
-            docs,
+            families,
+            doc_count,
             flash_ok,
             flash_error,
         },
     ))
+}
+
+/// Group versions by family (a row without one is its own family, named by its slug), families
+/// by name and versions by number. `active_templates` holds one `doc_type_id` per active template.
+fn group_by_family(docs: Vec<AdminDocTypeView>, active_templates: &[i64]) -> Vec<AdminFamilyView> {
+    let mut families: BTreeMap<String, Vec<AdminVersionView>> = BTreeMap::new();
+    for doc in docs {
+        let family = doc.family.clone().unwrap_or_else(|| doc.slug.clone());
+        let count = active_templates.iter().filter(|id| **id == doc.id).count();
+        families.entry(family).or_default().push(AdminVersionView {
+            doc,
+            active_templates: count,
+        });
+    }
+    families
+        .into_iter()
+        .map(|(family, mut versions)| {
+            versions.sort_by_key(|v| (v.doc.version, v.doc.id));
+            AdminFamilyView { family, versions }
+        })
+        .collect()
+}
+
+/// Copy version `id` as the next version of its family: slug `<family>-v<n>`, inactive, with
+/// every active template and its label. A unique clash (slug taken, or a parallel click took the
+/// number) is a flash error, never a server error.
+pub async fn doc_types_new_version(
+    Params(id): Params<i64>,
+    session: Session,
+) -> laravel::Result<Redirect> {
+    let source: DocTypeRow = db::table("doc_types").find_or_fail(id).await?;
+    let family = source.family.clone().unwrap_or_else(|| source.slug.clone());
+
+    let created = db::transaction(async |_tx| {
+        let max: Option<i32> = db::table("doc_types")
+            .filter(col("family").eq(&family))
+            .max("version")
+            .await?;
+        let version = max.unwrap_or(0).max(source.version) + 1;
+        let slug = format!("{family}-v{version}");
+        let now = laravel::now();
+        let new_id: i64 = db::table("doc_types")
+            .insert_get_id(
+                values! {
+                    slug: slug.clone(),
+                    name: source.name.clone(),
+                    description: source.description.clone(),
+                    output_format: source.output_format.clone(),
+                    input_mode: source.input_mode.clone(),
+                    schema_json: source.schema_json.clone(),
+                    is_active: false,
+                    family: family.clone(),
+                    version: version,
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                },
+                "id",
+            )
+            .await?;
+
+        let templates: Vec<DocTemplateRow> = db::table("doc_templates")
+            .filter(col("doc_type_id").eq(id) & col("is_active").eq(true))
+            .order_by(col("id").asc())
+            .get()
+            .await?;
+        for t in templates {
+            let label = t.label.unwrap_or_else(|| label_from_filename(&t.filename));
+            db::table("doc_templates")
+                .insert(values! {
+                    doc_type_id: new_id,
+                    version: t.version,
+                    filename: t.filename,
+                    format: t.format,
+                    content_bytes: t.content_bytes,
+                    is_active: true,
+                    label: label,
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                })
+                .await?;
+        }
+        Ok((new_id, version, slug))
+    })
+    .await;
+
+    match created {
+        Ok((new_id, version, slug)) => {
+            session.flash(
+                "flash_ok",
+                format!(
+                    "Versi v{version} ({slug}) dibuat dalam keadaan nonaktif beserta template aktifnya. \
+                     Aktifkan setelah siap dipakai."
+                ),
+            );
+            Ok(Redirect::to(format!("/admin/doc-types/{new_id}")))
+        }
+        Err(e) if db::is_unique_violation(&e) => {
+            tracing::warn!(doc_type_id = id, error = %e, "Gagal membuat versi baru: bentrok unik");
+            session.flash(
+                "flash_error",
+                "Gagal membuat versi baru: slug atau nomor versi berikutnya sudah dipakai. \
+                 Muat ulang halaman lalu coba lagi, atau ganti slug yang bentrok.",
+            );
+            Ok(Redirect::to("/admin/doc-types"))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 pub async fn doc_types_new(session: Session) -> View {
@@ -478,7 +654,7 @@ pub async fn doc_types_store(session: Session, request: Request) -> laravel::Res
                 match PortableDocConfig::from_json_or_yaml(schema_text) {
                     Ok(cfg) => cfg.schema,
                     Err(_) => {
-                        session.flash("flash_error", format!("Schema tidak valid: {e}"));
+                        session.flash("flash_error", schema_error_message(&e));
                         return Ok(Redirect::to("/admin/doc-types"));
                     }
                 }
@@ -538,51 +714,120 @@ pub async fn doc_types_store(session: Session, request: Request) -> laravel::Res
     Ok(Redirect::to(format!("/admin/doc-types/{id}")))
 }
 
-pub async fn doc_types_edit(Params(id): Params<i64>, session: Session) -> laravel::Result<View> {
+pub async fn doc_types_edit(
+    Params(id): Params<i64>,
+    Query(query): Query<DocTypeEditQuery>,
+    session: Session,
+) -> laravel::Result<View> {
     let doc: AdminDocTypeView = db::table("doc_types")
-        .select([
-            "id",
-            "slug",
-            "name",
-            "description",
-            "output_format",
-            "input_mode",
-            "schema_json",
-            "is_active",
-        ])
+        .select(DOC_TYPE_VIEW_COLUMNS)
         .find_or_fail(id)
         .await?;
 
-    let schema_yaml = DocSchema::from_json(&doc.schema_json)
-        .and_then(|s| s.to_yaml())
-        .unwrap_or_else(|_| doc.schema_json.clone());
+    let schema = DocSchema::from_json(&doc.schema_json).ok();
+    let schema_yaml = schema
+        .as_ref()
+        .and_then(|s| s.to_yaml().ok())
+        .unwrap_or_else(|| doc.schema_json.clone());
 
-    let templates: Vec<AdminTemplateMetaView> = db::table("doc_templates")
-        .select(["id", "doc_type_id", "version", "filename", "format", "is_active"])
+    let mut templates: Vec<AdminTemplateMetaView> = db::table("doc_templates")
+        .select(TEMPLATE_META_COLUMNS)
         .filter(col("doc_type_id").eq(id))
         .order_by(col("format").asc())
         .order_by(col("version").desc())
+        .order_by(col("id").desc())
         .get()
         .await?;
+    for t in &mut templates {
+        if t.label.is_none() {
+            t.label = Some(label_from_filename(&t.filename));
+        }
+    }
+    let label_of = |t: &AdminTemplateMetaView| t.label.clone().unwrap_or_default();
+    let output_format = OutputFormat::from_str_loose(&doc.output_format);
+    let tpl_format = output_format.template_format();
 
-    // Load active Typst template source for inline editing in the browser
-    let active_typst_row: Option<TemplateDownloadRow> = db::table("doc_templates")
-        .select(["filename", "format", "doc_type_id", "content_bytes"])
-        .filter(
-            col("doc_type_id").eq(id)
-                & col("format").eq("typst")
-                & col("is_active").eq(true),
-        )
-        .order_by(col("version").desc())
-        .first()
-        .await?;
-    let active_typst_source = active_typst_row
-        .as_ref()
-        .and_then(|r| String::from_utf8(r.content_bytes.clone()).ok())
-        .unwrap_or_else(|| STARTER_D2P_TYPST.to_string());
-    let active_typst_filename = active_typst_row
-        .map(|r| r.filename)
+    // Upload form: prefilled with the newest active template of the output format, so uploading a
+    // fixed file replaces it unless the admin types another label.
+    let upload_label = templates
+        .iter()
+        .filter(|t| t.is_active && t.format == tpl_format)
+        .max_by_key(|t| (t.version, t.id))
+        .map(label_of)
+        .unwrap_or_default();
+
+    // Inline editor: the chosen Typst template, else the newest active one, else the newest one.
+    let typst_templates: Vec<AdminTemplateMetaView> = templates
+        .iter()
+        .filter(|t| t.format == "typst")
+        .cloned()
+        .collect();
+    let newest = |active_only: bool| {
+        typst_templates
+            .iter()
+            .filter(|t| !active_only || t.is_active)
+            .max_by_key(|t| (t.version, t.id))
+    };
+    let editor_template = query
+        .template
+        .and_then(|tid| typst_templates.iter().find(|t| t.id == tid))
+        .or_else(|| newest(true))
+        .or_else(|| newest(false));
+    let editor_template_id = editor_template.map(|t| t.id);
+    let editor_label = editor_template
+        .map(label_of)
+        .unwrap_or_else(|| STARTER_LABEL.to_string());
+    let editor_filename = editor_template
+        .map(|t| t.filename.clone())
         .unwrap_or_else(|| format!("{}.typ", doc.slug));
+    let editor_source = match editor_template_id {
+        Some(tid) => {
+            let bytes: Option<Vec<u8>> = db::table("doc_templates")
+                .filter(col("id").eq(tid))
+                .value("content_bytes")
+                .await?;
+            bytes.and_then(|b| String::from_utf8(b).ok())
+        }
+        None => None,
+    }
+    .unwrap_or_else(|| STARTER_D2P_TYPST.to_string());
+
+    // Filename pattern form: placeholders and an example computed here (WIB now, sample creator).
+    let schema = schema.unwrap_or_default();
+    let filename_pattern = schema
+        .filename_template
+        .clone()
+        .unwrap_or_else(|| DEFAULT_FILENAME_TEMPLATE.to_string());
+    let filename_placeholders = filename_placeholders(&schema);
+    let mut example_labels: Vec<(String, i64)> = templates
+        .iter()
+        .filter(|t| t.is_active && t.format == tpl_format)
+        .map(|t| (label_of(t), t.id))
+        .collect();
+    example_labels.sort();
+    let example_template = example_labels
+        .into_iter()
+        .next()
+        .map(|(label, _)| label)
+        .unwrap_or_else(|| STARTER_LABEL.to_string());
+    let ts = wib_timestamp(chrono::Utc::now());
+    let sample_fields: BTreeMap<String, String> = schema
+        .fields
+        .iter()
+        .map(|f| {
+            let sample = f.placeholder.clone().unwrap_or_else(|| f.label.clone());
+            (f.key.clone(), sample)
+        })
+        .collect();
+    let vars = FilenameVars {
+        slug: &doc.slug,
+        versi: doc.version,
+        template: &example_template,
+        ts: &ts,
+        pembuat: "Nama Pembuat",
+        username: "username",
+    };
+    let filename_example = schema.render_filename(&vars, &sample_fields, output_format.extension());
 
     let flash_ok: Option<String> = session.get("flash_ok");
     let flash_error: Option<String> = session.get("flash_error");
@@ -594,12 +839,103 @@ pub async fn doc_types_edit(Params(id): Params<i64>, session: Session) -> larave
             doc,
             schema_yaml,
             templates,
-            active_typst_source,
-            active_typst_filename,
+            upload_label,
+            typst_templates,
+            editor_template_id,
+            editor_label,
+            editor_filename,
+            editor_source,
+            filename_pattern,
+            filename_placeholders,
+            filename_example,
             flash_ok,
             flash_error,
         },
     ))
+}
+
+/// Built-in filename placeholders, this schema's field keys, then the legacy ones.
+fn filename_placeholders(schema: &DocSchema) -> Vec<FilenamePlaceholderView> {
+    let item = |name: &str, description: &str| FilenamePlaceholderView {
+        name: format!("{{{name}}}"),
+        description: description.to_string(),
+    };
+    let mut list = vec![
+        item("slug", "slug versi ini"),
+        item("versi", "nomor versi"),
+        item("template", "label template yang dipilih"),
+        item("tanggal", "tanggal WIB, misalnya 21-12-2026"),
+        item("jam", "jam WIB, misalnya 14-19"),
+        item("pembuat", "nama pembuat dari whitelist"),
+        item("username", "username platform pembuat"),
+    ];
+    list.extend(
+        schema
+            .fields
+            .iter()
+            .map(|f| item(&f.key, &format!("isian \"{}\"", f.label))),
+    );
+    list.push(item("date", "lama: sama dengan {tanggal}-{jam}"));
+    list.push(item("date_only", "lama: sama dengan {tanggal}"));
+    list
+}
+
+/// Save the filename pattern into `schema_json`. Unknown placeholders are refused (listed in the
+/// flash error, old pattern kept); an empty pattern resets to [`DEFAULT_FILENAME_TEMPLATE`].
+pub async fn doc_types_filename(
+    Params(id): Params<i64>,
+    session: Session,
+    request: Request,
+) -> laravel::Result<Redirect> {
+    let form = request.parse::<FilenamePatternInput>()?;
+    let back = Redirect::to(format!("/admin/doc-types/{id}"));
+    let doc: AdminDocTypeView = db::table("doc_types")
+        .select(DOC_TYPE_VIEW_COLUMNS)
+        .find_or_fail(id)
+        .await?;
+    let mut schema = match DocSchema::from_json(&doc.schema_json) {
+        Ok(s) => s,
+        Err(e) => {
+            session.flash(
+                "flash_error",
+                format!("Schema tersimpan tidak bisa dibaca: {e}"),
+            );
+            return Ok(back);
+        }
+    };
+
+    let typed = form.filename_template.unwrap_or_default();
+    let pattern = match typed.trim() {
+        "" => DEFAULT_FILENAME_TEMPLATE.to_string(),
+        p => p.to_string(),
+    };
+    let unknown = schema.unknown_filename_placeholders(&pattern);
+    if !unknown.is_empty() {
+        let list = unknown
+            .iter()
+            .map(|u| format!("{{{u}}}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        session.flash(
+            "flash_error",
+            format!(
+                "Placeholder tidak dikenal: {list}. Periksa ejaannya atau pakai placeholder dari \
+                 daftar. Pola lama tetap dipakai."
+            ),
+        );
+        return Ok(back);
+    }
+
+    schema.filename_template = Some(pattern.clone());
+    let schema_json = schema
+        .to_json_pretty()
+        .map_err(|e| laravel::Error::msg(e.to_string()))?;
+    db::table("doc_types")
+        .filter(col("id").eq(id))
+        .update(values! { schema_json: schema_json, updated_at: laravel::now() })
+        .await?;
+    session.flash("flash_ok", format!("Pola nama file disimpan: {pattern}"));
+    Ok(back)
 }
 
 pub async fn doc_types_update(
@@ -611,7 +947,7 @@ pub async fn doc_types_update(
     let schema = match DocSchema::from_json_or_yaml(&form.schema_text) {
         Ok(s) => s,
         Err(e) => {
-            session.flash("flash_error", format!("Schema tidak valid: {e}"));
+            session.flash("flash_error", schema_error_message(&e));
             return Ok(Redirect::to(format!("/admin/doc-types/{id}")));
         }
     };
@@ -662,7 +998,24 @@ pub async fn doc_types_delete(
     Ok(Redirect::to("/admin/doc-types"))
 }
 
+/// Flash text for a schema the admin tried to save. [`SchemaError::Invalid`] already starts with
+/// "Schema tidak valid:" (and, for a reserved field key, suggests a rename); parse errors get it.
+fn schema_error_message(e: &SchemaError) -> String {
+    match e {
+        SchemaError::Invalid(_) => e.to_string(),
+        _ => format!("Schema tidak valid: {e}"),
+    }
+}
+
 // ==================== TEMPLATES ====================
+
+/// Label typed by the admin, or the filename without extension when left empty.
+fn label_or_filename(typed: Option<&str>, filename: &str) -> String {
+    match typed.map(str::trim) {
+        Some(label) if !label.is_empty() => label.to_string(),
+        _ => label_from_filename(filename),
+    }
+}
 
 pub async fn templates_upload(
     Params(doc_type_id): Params<i64>,
@@ -686,7 +1039,7 @@ pub async fn templates_upload(
         return Ok(Redirect::to(format!("/admin/doc-types/{doc_type_id}")));
     }
 
-    let label = label_from_filename(&filename);
+    let label = label_or_filename(form.label.as_deref(), &filename);
     let (_, version) =
         save_new_template(doc_type_id, &filename, tpl_format, &label, bytes.to_vec())
             .await
@@ -710,7 +1063,10 @@ pub async fn templates_upload(
 
     session.flash(
         "flash_ok",
-        format!("Template '{filename}' (v{version}) berhasil diunggah dan diaktifkan."),
+        format!(
+            "Template '{filename}' (v{version}, label \"{label}\") berhasil diunggah dan \
+             diaktifkan. Template aktif lain berlabel sama dinonaktifkan."
+        ),
     );
     Ok(Redirect::to(format!("/admin/doc-types/{doc_type_id}")))
 }
@@ -727,20 +1083,52 @@ pub async fn templates_save_typst(
         return Ok(Redirect::to(format!("/admin/doc-types/{doc_type_id}")));
     }
 
-    let raw_name = form
-        .filename
+    // The template being edited must belong to this version and be Typst.
+    let edited: Option<AdminTemplateMetaView> = match form
+        .template_id
         .as_deref()
-        .unwrap_or("template.typ")
-        .trim();
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        None => None,
+        Some(raw) => {
+            let found: Option<AdminTemplateMetaView> = match raw.parse::<i64>() {
+                Ok(tid) => {
+                    db::table("doc_templates")
+                        .select(TEMPLATE_META_COLUMNS)
+                        .filter(col("id").eq(tid))
+                        .first()
+                        .await?
+                }
+                Err(_) => None,
+            };
+            match found {
+                Some(t) if t.doc_type_id == doc_type_id && t.format == "typst" => Some(t),
+                _ => {
+                    session.flash(
+                        "flash_error",
+                        "Template yang diedit tidak ditemukan atau bukan template Typst versi ini.",
+                    );
+                    return Ok(Redirect::to(format!("/admin/doc-types/{doc_type_id}")));
+                }
+            }
+        }
+    };
+
+    let fallback_name = edited
+        .as_ref()
+        .map(|t| t.filename.clone())
+        .unwrap_or_else(|| "template.typ".to_string());
+    let raw_name = form.filename.as_deref().unwrap_or("").trim();
     let filename = if raw_name.is_empty() {
-        "template.typ".to_string()
+        fallback_name
     } else if raw_name.to_ascii_lowercase().ends_with(".typ") {
         raw_name.to_string()
     } else {
         format!("{raw_name}.typ")
     };
 
-    let label = label_from_filename(&filename);
+    let label = label_or_filename(form.label.as_deref(), &filename);
     let (_, version) =
         save_new_template(doc_type_id, &filename, "typst", &label, source.as_bytes().to_vec())
             .await
@@ -748,7 +1136,10 @@ pub async fn templates_save_typst(
 
     session.flash(
         "flash_ok",
-        format!("Template Typst '{filename}' (v{version}) berhasil disimpan & diaktifkan."),
+        format!(
+            "Template Typst '{filename}' (v{version}, label \"{label}\") berhasil disimpan & \
+             diaktifkan."
+        ),
     );
     Ok(Redirect::to(format!("/admin/doc-types/{doc_type_id}")))
 }
@@ -769,31 +1160,68 @@ pub async fn templates_delete(
     Ok(Redirect::to(format!("/admin/doc-types/{}", row.doc_type_id)))
 }
 
+/// Old route: same as [`templates_toggle`] now that several templates may be active.
 pub async fn templates_activate(
+    params: Params<i64>,
+    session: Session,
+) -> laravel::Result<Redirect> {
+    templates_toggle(params, session).await
+}
+
+/// Turn one template on or off without touching the other templates of its version.
+pub async fn templates_toggle(
     Params(template_id): Params<i64>,
     session: Session,
 ) -> laravel::Result<Redirect> {
-    let row: TemplateDownloadRow = db::table("doc_templates")
-        .select(["filename", "format", "doc_type_id", "content_bytes"])
+    let row: AdminTemplateMetaView = db::table("doc_templates")
+        .select(TEMPLATE_META_COLUMNS)
         .find_or_fail(template_id)
         .await?;
-    let now = laravel::now();
-    db::table("doc_templates")
-        .filter(
-            col("doc_type_id").eq(row.doc_type_id)
-                & col("format").eq(&row.format),
-        )
-        .update(values! { is_active: false, updated_at: now.clone() })
-        .await?;
+    let active = !row.is_active;
     db::table("doc_templates")
         .filter(col("id").eq(template_id))
-        .update(values! { is_active: true, updated_at: now })
+        .update(values! { is_active: active, updated_at: laravel::now() })
+        .await?;
+    let label = row
+        .label
+        .clone()
+        .unwrap_or_else(|| label_from_filename(&row.filename));
+    let state = if active {
+        "diaktifkan"
+    } else {
+        "dinonaktifkan"
+    };
+    session.flash("flash_ok", format!("Template \"{label}\" {state}."));
+    Ok(Redirect::to(format!(
+        "/admin/doc-types/{}",
+        row.doc_type_id
+    )))
+}
+
+/// Rename a template; an empty label falls back to its filename without extension.
+pub async fn templates_label(
+    Params(template_id): Params<i64>,
+    session: Session,
+    request: Request,
+) -> laravel::Result<Redirect> {
+    let form = request.parse::<TemplateLabelInput>()?;
+    let row: AdminTemplateMetaView = db::table("doc_templates")
+        .select(TEMPLATE_META_COLUMNS)
+        .find_or_fail(template_id)
+        .await?;
+    let label = label_or_filename(form.label.as_deref(), &row.filename);
+    db::table("doc_templates")
+        .filter(col("id").eq(template_id))
+        .update(values! { label: label.clone(), updated_at: laravel::now() })
         .await?;
     session.flash(
         "flash_ok",
-        format!("Template '{}' diaktifkan.", row.filename),
+        format!("Label template diubah menjadi \"{label}\"."),
     );
-    Ok(Redirect::to(format!("/admin/doc-types/{}", row.doc_type_id)))
+    Ok(Redirect::to(format!(
+        "/admin/doc-types/{}",
+        row.doc_type_id
+    )))
 }
 
 pub async fn templates_download(Params(template_id): Params<i64>) -> laravel::Result<Download> {

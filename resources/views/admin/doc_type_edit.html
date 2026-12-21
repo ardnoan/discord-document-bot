@@ -3,10 +3,18 @@
 {% block content %}
   <div class="page-head">
     <div>
-      <h1 class="page-title">{{ doc.name }} <span class="code-chip" style="font-size:14px; vertical-align:middle;">{{ doc.slug }}</span></h1>
-      <p class="page-sub">Kelola template Word/PDF, editor Typst inline, serta alur input &amp; schema bot.</p>
+      <h1 class="page-title">{{ doc.name }} <span class="code-chip" style="font-size:14px; vertical-align:middle;">v{{ doc.version }}</span> <span class="code-chip" style="font-size:14px; vertical-align:middle;">{{ doc.slug }}</span></h1>
+      <p class="page-sub">
+        Keluarga <span class="code-chip">{{ doc.family or doc.slug }}</span> ·
+        {% if doc.is_active %}<span class="badge badge-ok">Aktif</span>{% else %}<span class="badge badge-err">Nonaktif</span>{% endif %}
+        · Kelola template Word/PDF, editor Typst inline, pola nama file, serta alur input &amp; schema bot.
+      </p>
     </div>
     <div class="row">
+      <form class="inline-form" method="POST" action="/admin/doc-types/{{ doc.id }}/new-version" onsubmit="return confirm('Buat versi baru dari v{{ doc.version }}? Versi baru dibuat nonaktif.')">
+        {{ csrf_field() }}
+        <button class="btn btn-secondary" type="submit">Buat versi baru</button>
+      </form>
       <a class="btn btn-secondary" href="/admin/doc-types">Kembali</a>
     </div>
   </div>
@@ -22,7 +30,9 @@
           <span class="code-chip">{% raw %}{{generated_by_username}}{% endraw %}</span>
           <span class="code-chip">{% raw %}{{generated_by_role}}{% endraw %}</span>
           <span class="code-chip">{% raw %}{{generated_date}}{% endraw %}</span>
+          <span class="code-chip">{% raw %}{{generated_time}}{% endraw %}</span>
           <span class="code-chip">{% raw %}{{generated_at}}{% endraw %}</span>
+          (waktu WIB: <code>21/12/2026</code>, <code>14:19</code>, <code>21/12/2026 14:19 WIB</code>)
         </p>
       </div>
     </div>
@@ -31,10 +41,16 @@
       • <strong>.docx (Word):</strong> edit desain bebas di Microsoft Word / Google Docs, gunakan blok <code>{% raw %}{{#photos}} [gambar dummy] {{/photos}}{% endraw %}</code> (atau <code>{% raw %}{{#section:KEY}}{% endraw %}</code>).<br>
       • <strong>.typ (PDF Typst):</strong> upload file <code>.typ</code> atau edit langsung di editor inline bawah (baca via <code>inputs.generated_by</code>, <code>inputs.creator.name</code>, <code>inputs.photos</code>).
     </p>
+    <p class="muted" style="margin-top:0;">
+      Satu versi boleh punya beberapa template aktif; user memilihnya di menu <code>/start</code>.
+      Upload dengan <strong>label yang sama</strong> mengganti template aktif berlabel itu; isi label lain untuk menambah template.
+      Label kosong = nama file tanpa ekstensi.
+    </p>
     <form method="POST" action="/admin/doc-types/{{ doc.id }}/templates" enctype="multipart/form-data">
       {{ csrf_field() }}
       <div class="row" style="background:var(--surface-soft); border:1px dashed var(--border-strong); padding:14px; border-radius:10px;">
         <input type="file" name="template_file" accept=".typ,.docx" required style="max-width:340px;">
+        <input type="text" name="label" value="{{ upload_label }}" placeholder="Label (kosong = nama file)" maxlength="100" style="max-width:260px;" aria-label="Label template">
         <label style="display:inline-flex; align-items:center; gap:6px; margin:0; font-weight:500;">
           <input type="checkbox" name="sync_format" value="1" checked>
           Otomatis sesuaikan format output ke file ini
@@ -51,6 +67,7 @@
             <tr>
               <th>Format</th>
               <th>Versi</th>
+              <th>Label</th>
               <th>Nama File</th>
               <th>Status</th>
               <th style="text-align:right;">Aksi</th>
@@ -67,22 +84,36 @@
                   {% endif %}
                 </td>
                 <td><span class="code-chip">v{{ t.version }}</span></td>
+                <td>
+                  <form class="inline-form" method="POST" action="/admin/templates/{{ t.id }}/label">
+                    {{ csrf_field() }}
+                    <input type="text" name="label" value="{{ t.label }}" maxlength="100" style="max-width:220px;" aria-label="Label template {{ t.filename }}">
+                    <button class="btn btn-sm btn-secondary" type="submit">Simpan</button>
+                  </form>
+                </td>
                 <td style="font-weight:500;">{{ t.filename }}</td>
                 <td>
                   {% if t.is_active %}
                     <span class="badge badge-ok">Aktif</span>
                   {% else %}
-                    <span class="badge">Arsip</span>
+                    <span class="badge">Nonaktif</span>
                   {% endif %}
                 </td>
                 <td>
                   <div class="row" style="justify-content:flex-end;">
                     <a class="btn btn-sm btn-secondary" href="/admin/templates/{{ t.id }}/download">Download</a>
-                    {% if not t.is_active %}
-                      <form class="inline-form" method="POST" action="/admin/templates/{{ t.id }}/activate">
-                        {{ csrf_field() }}
+                    {% if t.format == 'typst' %}
+                      <a class="btn btn-sm btn-secondary" href="/admin/doc-types/{{ doc.id }}?template={{ t.id }}#editor">Edit</a>
+                    {% endif %}
+                    <form class="inline-form" method="POST" action="/admin/templates/{{ t.id }}/toggle">
+                      {{ csrf_field() }}
+                      {% if t.is_active %}
+                        <button class="btn btn-sm btn-secondary" type="submit">Nonaktifkan</button>
+                      {% else %}
                         <button class="btn btn-sm btn-primary" type="submit">Aktifkan</button>
-                      </form>
+                      {% endif %}
+                    </form>
+                    {% if not t.is_active %}
                       <form class="inline-form" method="POST" action="/admin/templates/{{ t.id }}/delete" onsubmit="return confirm('Hapus versi template ini?')">
                         {{ csrf_field() }}
                         <button class="btn btn-sm btn-danger" type="submit">Hapus</button>
@@ -100,19 +131,40 @@
     {% endif %}
   </div>
 
-  <div class="card">
+  <div class="card" id="editor">
     <div class="card-head">
       <div>
         <h2 class="card-title">2. Editor Inline Template PDF (Typst)</h2>
-        <p class="card-sub">Ubah margin, tinggi gambar (<code>height: 82mm</code> ≈ 3 gambar/halaman), atau tampilkan nama pembuat dengan <code>#inputs.generated_by</code>.</p>
+        <p class="card-sub">Ubah margin, tinggi gambar (<code>height: 82mm</code> ≈ 3 gambar/halaman), atau tampilkan nama pembuat dengan <code>#inputs.generated_by</code> dan waktu dengan <code>#inputs.generated_date #inputs.generated_time WIB</code>.</p>
       </div>
     </div>
+    {% if typst_templates %}
+      <form method="GET" action="/admin/doc-types/{{ doc.id }}#editor" class="row" style="margin-bottom:12px;">
+        <label for="edit_template" style="margin:0;">Template yang diedit</label>
+        <select id="edit_template" name="template" style="max-width:360px;" onchange="this.form.submit()">
+          {% for t in typst_templates %}
+            <option value="{{ t.id }}" {% if t.id == editor_template_id %}selected{% endif %}>{{ t.label }} · v{{ t.version }}{% if not t.is_active %} (nonaktif){% endif %}</option>
+          {% endfor %}
+        </select>
+        <button class="btn btn-sm btn-secondary" type="submit">Muat</button>
+      </form>
+    {% endif %}
     <form method="POST" action="/admin/doc-types/{{ doc.id }}/templates/typst">
       {{ csrf_field() }}
-      <label for="typ_filename">Nama File Template</label>
-      <input id="typ_filename" name="filename" type="text" value="{{ active_typst_filename }}" placeholder="{{ doc.slug }}.typ">
+      {% if editor_template_id %}<input type="hidden" name="template_id" value="{{ editor_template_id }}">{% endif %}
+      <div class="form-grid">
+        <div>
+          <label for="typ_label">Label Template</label>
+          <input id="typ_label" name="label" type="text" value="{{ editor_label }}" maxlength="100" placeholder="Kosong = nama file">
+        </div>
+        <div>
+          <label for="typ_filename">Nama File Template</label>
+          <input id="typ_filename" name="filename" type="text" value="{{ editor_filename }}" placeholder="{{ doc.slug }}.typ">
+        </div>
+      </div>
+      <p class="muted" style="margin:6px 0 0;">Label sama = mengganti template ini. Label lain = menambah template aktif baru.</p>
       <label for="typst_source">Source Typst (<code>.typ</code>)</label>
-      <textarea id="typst_source" name="typst_source" rows="15" class="mono" required>{{ active_typst_source }}</textarea>
+      <textarea id="typst_source" name="typst_source" rows="15" class="mono" required>{{ editor_source }}</textarea>
       <div style="margin-top: 14px;">
         <button class="btn btn-primary" type="submit">Simpan &amp; Aktifkan Versi Baru</button>
       </div>
@@ -122,7 +174,38 @@
   <div class="card">
     <div class="card-head">
       <div>
-        <h2 class="card-title">3. Pengaturan Alur &amp; Schema (YAML / JSON)</h2>
+        <h2 class="card-title">3. Pola Nama File</h2>
+        <p class="card-sub">Nama file dokumen yang dikirim bot. Karakter selain huruf, angka, <code>-</code>, <code>_</code> diganti <code>-</code>. Kosongkan untuk kembali ke bawaan <code>{{ "{slug}-{tanggal}-{jam}" }}</code>.</p>
+      </div>
+    </div>
+    <form method="POST" action="/admin/doc-types/{{ doc.id }}/filename">
+      {{ csrf_field() }}
+      <label for="filename_template">Pola</label>
+      <input id="filename_template" name="filename_template" type="text" class="mono" value="{{ filename_pattern }}" maxlength="200">
+      <p class="muted" style="margin:6px 0 0;">
+        Contoh hasil sekarang (WIB): <span class="code-chip">{{ filename_example }}</span>
+      </p>
+      <p class="muted" style="margin:6px 0 0;">
+        Placeholder:
+        {% for p in filename_placeholders %}
+          <span class="code-chip" title="{{ p.description }}">{{ p.name }}</span>
+        {% endfor %}
+      </p>
+      <ul class="muted" style="margin:6px 0 0; font-size:12.5px;">
+        {% for p in filename_placeholders %}
+          <li><code>{{ p.name }}</code> — {{ p.description }}</li>
+        {% endfor %}
+      </ul>
+      <div style="margin-top: 14px;">
+        <button class="btn btn-primary" type="submit">Simpan Pola Nama File</button>
+      </div>
+    </form>
+  </div>
+
+  <div class="card">
+    <div class="card-head">
+      <div>
+        <h2 class="card-title">4. Pengaturan Alur &amp; Schema (YAML / JSON)</h2>
         <p class="card-sub">Mode <strong>Free</strong>: langsung upload foto → Create Doc. Mode <strong>Guided</strong>: tanya metadata &amp; section foto.</p>
       </div>
     </div>

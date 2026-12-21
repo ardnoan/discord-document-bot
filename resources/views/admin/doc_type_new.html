@@ -41,13 +41,27 @@
       <input id="description" name="description" type="text" placeholder="Keterangan yang ditampilkan ke user saat memilih dokumen di Discord">
 
       <label for="schema_text">Schema YAML / JSON (opsional — kosongkan jika mode Free tanpa field tambahan)</label>
-      <textarea id="schema_text" name="schema_text" rows="10" class="mono" placeholder="fields: []&#10;photo_sections: []&#10;image_rules:&#10;  max_width_px: 1600&#10;  jpeg_quality: 85&#10;  max_photos_per_doc: 30&#10;filename_template: &quot;{slug}-{generated_by}-{date}&quot;"></textarea>
+      <textarea id="schema_text" name="schema_text" rows="10" class="mono" placeholder="fields: []&#10;photo_sections: []&#10;image_rules:&#10;  max_width_px: 1600&#10;  jpeg_quality: 85&#10;  max_photos_per_doc: 30&#10;filename_template: &quot;{slug}-{pembuat}-{tanggal}-{jam}&quot;"></textarea>
       <p class="muted" style="margin:6px 0 0;">
-        Tips: variabel pembuat otomatis dari whitelist Discord ID tersedia di template &amp; nama file:
+        Tips: variabel pembuat (dari whitelist Discord ID) dan waktu WIB untuk isi template:
         <span class="code-chip">{% raw %}{{generated_by}}{% endraw %}</span>
         <span class="code-chip">{% raw %}{{generated_by_id}}{% endraw %}</span>
         <span class="code-chip">{% raw %}{{generated_by_username}}{% endraw %}</span>
         <span class="code-chip">{% raw %}{{generated_date}}{% endraw %}</span>
+        <span class="code-chip">{% raw %}{{generated_time}}{% endraw %}</span>
+        <span class="code-chip">{% raw %}{{generated_at}}{% endraw %}</span>
+      </p>
+      <p class="muted" style="margin:6px 0 0;">
+        Placeholder <code>filename_template</code> (nama file):
+        <span class="code-chip">{slug}</span>
+        <span class="code-chip">{versi}</span>
+        <span class="code-chip">{template}</span>
+        <span class="code-chip">{tanggal}</span>
+        <span class="code-chip">{jam}</span>
+        <span class="code-chip">{pembuat}</span>
+        <span class="code-chip">{username}</span>
+        plus kunci isian (<code>fields</code>). Lama: <span class="code-chip">{date}</span> = <code>{tanggal}-{jam}</code>, <span class="code-chip">{date_only}</span> = <code>{tanggal}</code>.
+        Bawaan: <code>{slug}-{tanggal}-{jam}</code>. Pola nama file juga bisa diatur di halaman edit setelah disimpan.
       </p>
 
       <div class="row" style="margin-top: 20px;">

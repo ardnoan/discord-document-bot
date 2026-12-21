@@ -20,10 +20,17 @@ pub fn routes(route: &mut Router) {
         route.post("/admin/doc-types/{id}", admin::doc_types_update);
         route.post("/admin/doc-types/{id}/toggle", admin::doc_types_toggle);
         route.post("/admin/doc-types/{id}/delete", admin::doc_types_delete);
+        route.post(
+            "/admin/doc-types/{id}/new-version",
+            admin::doc_types_new_version,
+        );
+        route.post("/admin/doc-types/{id}/filename", admin::doc_types_filename);
 
         route.post("/admin/doc-types/{id}/templates", admin::templates_upload);
         route.post("/admin/doc-types/{id}/templates/typst", admin::templates_save_typst);
         route.post("/admin/templates/{id}/activate", admin::templates_activate);
+        route.post("/admin/templates/{id}/toggle", admin::templates_toggle);
+        route.post("/admin/templates/{id}/label", admin::templates_label);
         route.post("/admin/templates/{id}/delete", admin::templates_delete);
         route.get("/admin/templates/{id}/download", admin::templates_download);
 

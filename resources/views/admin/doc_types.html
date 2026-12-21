@@ -14,66 +14,82 @@
 
   <div class="card">
     <div class="card-head">
-      <h2 class="card-title">Daftar Tipe Dokumen ({{ docs | length }})</h2>
+      <h2 class="card-title">Daftar Tipe Dokumen ({{ doc_count }} versi)</h2>
     </div>
-    {% if docs %}
+    {% if families %}
       <div class="table-wrap">
         <table>
           <thead>
             <tr>
+              <th>Versi</th>
               <th>Slug</th>
               <th>Nama Dokumen</th>
               <th>Output</th>
               <th>Mode Input</th>
+              <th>Template Aktif</th>
               <th>Status</th>
               <th style="text-align:right;">Aksi</th>
             </tr>
           </thead>
-          <tbody>
-            {% for d in docs %}
+          {% for f in families %}
+            <tbody>
               <tr>
-                <td><span class="code-chip">{{ d.slug }}</span></td>
-                <td>
-                  <div style="font-weight:600; color:var(--text);">{{ d.name }}</div>
-                  {% if d.description %}<div class="muted" style="font-size:12.5px;">{{ d.description }}</div>{% endif %}
-                </td>
-                <td>
-                  {% if d.output_format == 'pdf' %}
-                    <span class="badge badge-pdf">PDF</span>
-                  {% else %}
-                    <span class="badge badge-docx">DOCX</span>
-                  {% endif %}
-                </td>
-                <td>
-                  {% if d.input_mode == 'free' %}
-                    <span class="badge badge-indigo">Free</span>
-                  {% else %}
-                    <span class="badge">Guided</span>
-                  {% endif %}
-                </td>
-                <td>
-                  {% if d.is_active %}
-                    <span class="badge badge-ok">Aktif</span>
-                  {% else %}
-                    <span class="badge badge-err">Nonaktif</span>
-                  {% endif %}
-                </td>
-                <td>
-                  <div class="row" style="justify-content:flex-end;">
-                    <a class="btn btn-sm btn-primary" href="/admin/doc-types/{{ d.id }}">Edit &amp; Template</a>
-                    <form class="inline-form" method="POST" action="/admin/doc-types/{{ d.id }}/toggle">
-                      {{ csrf_field() }}
-                      <button class="btn btn-sm btn-secondary" type="submit">{% if d.is_active %}Nonaktifkan{% else %}Aktifkan{% endif %}</button>
-                    </form>
-                    <form class="inline-form" method="POST" action="/admin/doc-types/{{ d.id }}/delete" onsubmit="return confirm('Hapus tipe dokumen ini beserta semua templatenya?')">
-                      {{ csrf_field() }}
-                      <button class="btn btn-sm btn-danger" type="submit">Hapus</button>
-                    </form>
-                  </div>
+                <td colspan="8" style="background:var(--surface-soft); font-weight:650;">
+                  Keluarga <span class="code-chip">{{ f.family }}</span>
+                  <span class="muted" style="font-weight:500;">· {{ f.versions | length }} versi</span>
                 </td>
               </tr>
-            {% endfor %}
-          </tbody>
+              {% for d in f.versions %}
+                <tr>
+                  <td><span class="code-chip">v{{ d.version }}</span></td>
+                  <td><span class="code-chip">{{ d.slug }}</span></td>
+                  <td>
+                    <div style="font-weight:600; color:var(--text);">{{ d.name }}</div>
+                    {% if d.description %}<div class="muted" style="font-size:12.5px;">{{ d.description }}</div>{% endif %}
+                  </td>
+                  <td>
+                    {% if d.output_format == 'pdf' %}
+                      <span class="badge badge-pdf">PDF</span>
+                    {% else %}
+                      <span class="badge badge-docx">DOCX</span>
+                    {% endif %}
+                  </td>
+                  <td>
+                    {% if d.input_mode == 'free' %}
+                      <span class="badge badge-indigo">Free</span>
+                    {% else %}
+                      <span class="badge">Guided</span>
+                    {% endif %}
+                  </td>
+                  <td>{{ d.active_templates }}</td>
+                  <td>
+                    {% if d.is_active %}
+                      <span class="badge badge-ok">Aktif</span>
+                    {% else %}
+                      <span class="badge badge-err">Nonaktif</span>
+                    {% endif %}
+                  </td>
+                  <td>
+                    <div class="row" style="justify-content:flex-end;">
+                      <a class="btn btn-sm btn-primary" href="/admin/doc-types/{{ d.id }}">Edit &amp; Template</a>
+                      <form class="inline-form" method="POST" action="/admin/doc-types/{{ d.id }}/toggle">
+                        {{ csrf_field() }}
+                        <button class="btn btn-sm btn-secondary" type="submit">{% if d.is_active %}Nonaktifkan{% else %}Aktifkan{% endif %}</button>
+                      </form>
+                      <form class="inline-form" method="POST" action="/admin/doc-types/{{ d.id }}/new-version" onsubmit="return confirm('Buat versi baru dari v{{ d.version }}? Versi baru dibuat nonaktif.')">
+                        {{ csrf_field() }}
+                        <button class="btn btn-sm btn-secondary" type="submit">Buat versi baru</button>
+                      </form>
+                      <form class="inline-form" method="POST" action="/admin/doc-types/{{ d.id }}/delete" onsubmit="return confirm('Hapus versi ini beserta semua templatenya?')">
+                        {{ csrf_field() }}
+                        <button class="btn btn-sm btn-danger" type="submit">Hapus</button>
+                      </form>
+                    </div>
+                  </td>
+                </tr>
+              {% endfor %}
+            </tbody>
+          {% endfor %}
         </table>
       </div>
     {% else %}

@@ -876,7 +876,8 @@ async fn admin_save_rejects_reserved_field_key(app: Application) -> laravel::Res
     let sess = json!({ "admin_authed": true });
     let reserved = "fields:\n  - key: tanggal\n    label: Tanggal\n";
 
-    app.post(&format!("/admin/doc-types/{v1_id}"))
+    let resp = app
+        .post(&format!("/admin/doc-types/{v1_id}"))
         .with_session(sess.clone())
         .form(&[
             ("name", "D2P"),
@@ -885,15 +886,22 @@ async fn admin_save_rejects_reserved_field_key(app: Application) -> laravel::Res
             ("input_mode", "free"),
             ("schema_text", reserved),
         ])
-        .await
-        .assert_redirect_to(&format!("/admin/doc-types/{v1_id}"));
+        .await;
+    resp.assert_redirect_to(&format!("/admin/doc-types/{v1_id}"));
+    let error = flash_error_of(&resp);
+    assert!(
+        error.contains("\"tanggal\"") && error.contains("tanggal_kerja"),
+        "{error}"
+    );
+    assert_eq!(error.matches("Schema tidak valid").count(), 1, "{error}");
     let after: Option<String> = db::table("doc_types")
         .filter(col("id").eq(v1_id))
         .value("schema_json")
         .await?;
     assert_eq!(after, before);
 
-    app.post("/admin/doc-types")
+    let resp = app
+        .post("/admin/doc-types")
         .with_session(sess)
         .form(&[
             ("slug", "kunci-bawaan"),
@@ -903,8 +911,9 @@ async fn admin_save_rejects_reserved_field_key(app: Application) -> laravel::Res
             ("input_mode", "free"),
             ("schema_text", reserved),
         ])
-        .await
-        .assert_redirect_to("/admin/doc-types");
+        .await;
+    resp.assert_redirect_to("/admin/doc-types");
+    assert!(flash_error_of(&resp).contains("tanggal_kerja"));
     assert!(
         !db::table("doc_types")
             .filter(col("slug").eq("kunci-bawaan"))
@@ -1395,5 +1404,409 @@ async fn status_mentions_version_and_template(app: Application) -> laravel::Resu
     let content = content_of(&resp);
     assert!(content.contains("v1"), "{content}");
     assert!(content.contains("Foto saja (3 per halaman)"), "{content}");
+    Ok(())
+}
+
+// ==================== Task 5: admin versions, labels, filename pattern ====================
+
+fn admin_session() -> Value {
+    json!({ "admin_authed": true })
+}
+
+fn flash_error_of(resp: &TestResponse) -> String {
+    resp.session("flash_error")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+#[derive(db::FromRow)]
+struct VersionInfo {
+    id: i64,
+    slug: String,
+    is_active: bool,
+}
+
+async fn version_row(family: &str, version: i32) -> laravel::Result<Option<VersionInfo>> {
+    db::table("doc_types")
+        .select(["id", "slug", "is_active"])
+        .filter(col("family").eq(family) & col("version").eq(version))
+        .first()
+        .await
+}
+
+async fn template_active(template_id: i64) -> laravel::Result<bool> {
+    let active: Option<bool> = db::table("doc_templates")
+        .filter(col("id").eq(template_id))
+        .value("is_active")
+        .await?;
+    Ok(active.unwrap_or_else(|| panic!("template {template_id} missing")))
+}
+
+async fn template_label(template_id: i64) -> laravel::Result<Option<String>> {
+    db::table("doc_templates")
+        .filter(col("id").eq(template_id))
+        .value("label")
+        .await
+}
+
+async fn stored_schema(doc_type_id: i64) -> laravel::Result<app::domain::schema::DocSchema> {
+    let json: Option<String> = db::table("doc_types")
+        .filter(col("id").eq(doc_type_id))
+        .value("schema_json")
+        .await?;
+    Ok(app::domain::schema::DocSchema::from_json(&json.expect("schema")).expect("valid schema"))
+}
+
+#[laravel::test]
+async fn new_version_clones_inactive_with_templates(app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let v2_id = doc_type_id_by_slug("d2p-v2").await?;
+    let v2_tpl = active_template_id(v2_id, "typst").await?;
+    let v2_bytes: Option<Vec<u8>> = db::table("doc_templates")
+        .filter(col("id").eq(v2_tpl))
+        .value("content_bytes")
+        .await?;
+
+    let resp = app
+        .post(&format!("/admin/doc-types/{v2_id}/new-version"))
+        .with_session(admin_session())
+        .await;
+    let v3 = version_row("d2p", 3).await?.expect("d2p v3");
+    resp.assert_redirect_to(&format!("/admin/doc-types/{}", v3.id));
+    assert_eq!(v3.slug, "d2p-v3");
+    assert!(!v3.is_active, "a new version starts inactive");
+    assert_eq!(active_labels(v3.id, "typst").await?, vec!["Nama + tanggal"]);
+    let v3_bytes: Option<Vec<u8>> = db::table("doc_templates")
+        .filter(col("doc_type_id").eq(v3.id))
+        .value("content_bytes")
+        .await?;
+    assert_eq!(v3_bytes, v2_bytes);
+    // The source version is untouched.
+    assert_eq!(active_labels(v2_id, "typst").await?, vec!["Nama + tanggal"]);
+
+    // Second quick click: the next number, not a clash.
+    app.post(&format!("/admin/doc-types/{v2_id}/new-version"))
+        .with_session(admin_session())
+        .await
+        .assert_redirect();
+    let v4 = version_row("d2p", 4).await?.expect("d2p v4");
+    assert_eq!(v4.slug, "d2p-v4");
+    assert!(!v4.is_active);
+    Ok(())
+}
+
+#[laravel::test]
+async fn new_version_clash_flashes_error(app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let v1_id = doc_type_id_by_slug("d2p").await?;
+    // Another family already owns slug `d2p-v3`.
+    let now = laravel::now();
+    db::table("doc_types")
+        .insert(values! {
+            slug: "d2p-v3",
+            name: "Lain",
+            description: "",
+            output_format: "pdf",
+            input_mode: "free",
+            schema_json: "{}",
+            is_active: true,
+            family: "lain",
+            version: 1,
+            created_at: now.clone(),
+            updated_at: now,
+        })
+        .await?;
+    let before = db::table("doc_types").count().await?;
+    let templates_before = db::table("doc_templates").count().await?;
+
+    let resp = app
+        .post(&format!("/admin/doc-types/{v1_id}/new-version"))
+        .with_session(admin_session())
+        .await;
+    resp.assert_redirect_to("/admin/doc-types");
+    let error = flash_error_of(&resp);
+    assert!(error.contains("sudah dipakai"), "{error}");
+    assert_eq!(db::table("doc_types").count().await?, before);
+    assert_eq!(db::table("doc_templates").count().await?, templates_before);
+    Ok(())
+}
+
+#[laravel::test]
+async fn template_toggle_is_independent(app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let v1_id = doc_type_id_by_slug("d2p").await?;
+    let foto = active_template_id(v1_id, "typst").await?;
+    let (lain, _) = bot_handler::save_new_template(
+        v1_id,
+        "lain.typ",
+        "typst",
+        "Lain",
+        b"#import sys: inputs\n".to_vec(),
+    )
+    .await?;
+    assert!(template_active(foto).await? && template_active(lain).await?);
+
+    app.post(&format!("/admin/templates/{lain}/toggle"))
+        .with_session(admin_session())
+        .await
+        .assert_redirect_to(&format!("/admin/doc-types/{v1_id}"));
+    assert!(!template_active(lain).await?);
+    assert!(
+        template_active(foto).await?,
+        "the other template stays active"
+    );
+
+    app.post(&format!("/admin/templates/{lain}/toggle"))
+        .with_session(admin_session())
+        .await;
+    assert!(template_active(lain).await? && template_active(foto).await?);
+
+    // The old activate route toggles too, without touching other templates.
+    app.post(&format!("/admin/templates/{foto}/activate"))
+        .with_session(admin_session())
+        .await
+        .assert_redirect_to(&format!("/admin/doc-types/{v1_id}"));
+    assert!(!template_active(foto).await?);
+    assert!(template_active(lain).await?);
+    Ok(())
+}
+
+#[laravel::test]
+async fn template_labels_from_admin(app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let v1_id = doc_type_id_by_slug("d2p").await?;
+    let foto = active_template_id(v1_id, "typst").await?;
+
+    // Upload form is prefilled with the newest active template label of the output format.
+    let page = app
+        .get(&format!("/admin/doc-types/{v1_id}"))
+        .with_session(admin_session())
+        .await;
+    page.assert_ok()
+        .assert_view_has("upload_label", "Foto saja (3 per halaman)");
+
+    // Same label: replaces that template.
+    app.post(&format!("/admin/doc-types/{v1_id}/templates"))
+        .with_session(admin_session())
+        .attach(
+            "template_file",
+            laravel::http::client::Attachment::from_data(
+                b"#import sys: inputs\n".to_vec(),
+                "baru.typ",
+            ),
+        )
+        .form(&[("label", "Foto saja (3 per halaman)"), ("sync_format", "1")])
+        .await
+        .assert_redirect_to(&format!("/admin/doc-types/{v1_id}"));
+    assert!(!template_active(foto).await?);
+    assert_eq!(
+        active_labels(v1_id, "typst").await?,
+        vec!["Foto saja (3 per halaman)"]
+    );
+
+    // Empty label: the filename without extension, as an additional template.
+    app.post(&format!("/admin/doc-types/{v1_id}/templates"))
+        .with_session(admin_session())
+        .attach(
+            "template_file",
+            laravel::http::client::Attachment::from_data(
+                b"#import sys: inputs\n".to_vec(),
+                "laporan.typ",
+            ),
+        )
+        .form(&[("label", "  ")])
+        .await
+        .assert_redirect_to(&format!("/admin/doc-types/{v1_id}"));
+    assert_eq!(
+        active_labels(v1_id, "typst").await?,
+        vec!["Foto saja (3 per halaman)", "laporan"]
+    );
+
+    // Rename a template; an empty label falls back to its filename.
+    let laporan = active_template_id(v1_id, "typst").await?;
+    app.post(&format!("/admin/templates/{laporan}/label"))
+        .with_session(admin_session())
+        .form(&[("label", "Laporan harian")])
+        .await
+        .assert_redirect_to(&format!("/admin/doc-types/{v1_id}"));
+    assert_eq!(
+        template_label(laporan).await?.as_deref(),
+        Some("Laporan harian")
+    );
+    app.post(&format!("/admin/templates/{laporan}/label"))
+        .with_session(admin_session())
+        .form(&[("label", "")])
+        .await;
+    assert_eq!(template_label(laporan).await?.as_deref(), Some("laporan"));
+    Ok(())
+}
+
+#[laravel::test]
+async fn inline_editor_edits_chosen_template(app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let v1_id = doc_type_id_by_slug("d2p").await?;
+    let v2_id = doc_type_id_by_slug("d2p-v2").await?;
+    let foto = active_template_id(v1_id, "typst").await?;
+    let (lain, _) = bot_handler::save_new_template(
+        v1_id,
+        "lain.typ",
+        "typst",
+        "Lain",
+        b"// sumber lain\n#import sys: inputs\n".to_vec(),
+    )
+    .await?;
+
+    let page = app
+        .get(&format!("/admin/doc-types/{v1_id}?template={lain}"))
+        .with_session(admin_session())
+        .await;
+    page.assert_ok()
+        .assert_view_has("editor_template_id", lain)
+        .assert_view_has("editor_label", "Lain")
+        .assert_see("// sumber lain");
+
+    let lain_str = lain.to_string();
+    app.post(&format!("/admin/doc-types/{v1_id}/templates/typst"))
+        .with_session(admin_session())
+        .form(&[
+            ("template_id", lain_str.as_str()),
+            ("label", "Lain"),
+            ("filename", "lain.typ"),
+            ("typst_source", "// lain v2\n#import sys: inputs\n"),
+        ])
+        .await
+        .assert_redirect_to(&format!("/admin/doc-types/{v1_id}"));
+    assert!(
+        !template_active(lain).await?,
+        "same label replaces the edited template"
+    );
+    assert!(template_active(foto).await?, "other labels are untouched");
+    assert_eq!(
+        active_labels(v1_id, "typst").await?,
+        vec!["Foto saja (3 per halaman)", "Lain"]
+    );
+
+    // A template of another version is refused.
+    let v2_tpl = active_template_id(v2_id, "typst").await?.to_string();
+    let resp = app
+        .post(&format!("/admin/doc-types/{v1_id}/templates/typst"))
+        .with_session(admin_session())
+        .form(&[
+            ("template_id", v2_tpl.as_str()),
+            ("label", "Curian"),
+            ("filename", "x.typ"),
+            ("typst_source", "#import sys: inputs\n"),
+        ])
+        .await;
+    resp.assert_redirect_to(&format!("/admin/doc-types/{v1_id}"));
+    assert!(!flash_error_of(&resp).is_empty());
+    assert!(
+        !active_labels(v1_id, "typst")
+            .await?
+            .contains(&"Curian".to_string())
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn filename_pattern_saved_and_previewed(app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let v1_id = doc_type_id_by_slug("d2p").await?;
+    let url = format!("/admin/doc-types/{v1_id}/filename");
+
+    app.post(&url)
+        .with_session(admin_session())
+        .form(&[("filename_template", "{slug}-{pembuat}-{tanggal}")])
+        .await
+        .assert_redirect_to(&format!("/admin/doc-types/{v1_id}"));
+    assert_eq!(
+        stored_schema(v1_id).await?.filename_template.as_deref(),
+        Some("{slug}-{pembuat}-{tanggal}")
+    );
+
+    let page = app
+        .get(&format!("/admin/doc-types/{v1_id}"))
+        .with_session(admin_session())
+        .await;
+    page.assert_ok();
+    let example = page
+        .view_data("filename_example")
+        .and_then(Value::as_str)
+        .expect("filename_example")
+        .to_string();
+    assert!(example.starts_with("d2p-Nama-Pembuat-"), "{example}");
+    assert!(example.ends_with(".pdf"), "{example}");
+    page.assert_see(&example)
+        .assert_see("{tanggal}")
+        .assert_see("{versi}");
+
+    // Unknown placeholders are refused and listed; the old pattern stays.
+    let resp = app
+        .post(&url)
+        .with_session(admin_session())
+        .form(&[("filename_template", "{slug}-{tangal}-{x_y}")])
+        .await;
+    resp.assert_redirect_to(&format!("/admin/doc-types/{v1_id}"));
+    let error = flash_error_of(&resp);
+    assert!(
+        error.contains("{tangal}") && error.contains("{x_y}"),
+        "{error}"
+    );
+    assert_eq!(
+        stored_schema(v1_id).await?.filename_template.as_deref(),
+        Some("{slug}-{pembuat}-{tanggal}")
+    );
+
+    // Empty resets to the default.
+    app.post(&url)
+        .with_session(admin_session())
+        .form(&[("filename_template", "  ")])
+        .await
+        .assert_redirect_to(&format!("/admin/doc-types/{v1_id}"));
+    assert_eq!(
+        stored_schema(v1_id).await?.filename_template.as_deref(),
+        Some(app::domain::schema::DEFAULT_FILENAME_TEMPLATE)
+    );
+
+    // Field keys of this version are allowed.
+    let guided = r#"{"fields":[{"key":"project_name","label":"Nama Project"}]}"#;
+    db::table("doc_types")
+        .filter(col("id").eq(v1_id))
+        .update(values! { schema_json: guided })
+        .await?;
+    app.post(&url)
+        .with_session(admin_session())
+        .form(&[("filename_template", "{slug}-{project_name}-{date}")])
+        .await;
+    assert_eq!(
+        stored_schema(v1_id).await?.filename_template.as_deref(),
+        Some("{slug}-{project_name}-{date}")
+    );
+    let schema = stored_schema(v1_id).await?;
+    assert_eq!(schema.fields.len(), 1, "fields are kept");
+    Ok(())
+}
+
+#[laravel::test]
+async fn doc_types_index_groups_versions(app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let page = app
+        .get("/admin/doc-types")
+        .with_session(admin_session())
+        .await;
+    page.assert_ok()
+        .assert_see("v1")
+        .assert_see("v2")
+        .assert_see("Buat versi baru")
+        .assert_see("/new-version");
+    let families = page.view_data("families").expect("families");
+    assert_eq!(families.as_array().map(Vec::len), Some(1), "{families}");
+    assert_eq!(families[0]["family"], "d2p");
+    let versions = families[0]["versions"].as_array().expect("versions");
+    assert_eq!(versions.len(), 2);
+    assert_eq!(versions[0]["version"], 1);
+    assert_eq!(versions[1]["version"], 2);
+    assert_eq!(versions[1]["active_templates"], 1);
     Ok(())
 }

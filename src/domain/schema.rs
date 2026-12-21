@@ -303,6 +303,21 @@ impl DocSchema {
         self.photo_sections.iter().find(|s| s.key == key)
     }
 
+    /// Placeholders in a filename `pattern` that are neither built-ins ([`RESERVED_FIELD_KEYS`])
+    /// nor this schema's field keys, without duplicates, in order of first appearance.
+    pub fn unknown_filename_placeholders(&self, pattern: &str) -> Vec<String> {
+        let re_placeholder = Regex::new(r"\{([a-zA-Z0-9_-]+)\}").expect("valid regex");
+        let mut unknown: Vec<String> = Vec::new();
+        for caps in re_placeholder.captures_iter(pattern) {
+            let name = &caps[1];
+            let known = RESERVED_FIELD_KEYS.contains(&name) || self.find_field(name).is_some();
+            if !known && !unknown.iter().any(|u| u == name) {
+                unknown.push(name.to_string());
+            }
+        }
+        unknown
+    }
+
     /// Build a safe output filename from `filename_template` (default `{slug}-{tanggal}-{jam}`).
     ///
     /// Placeholder: `{slug}` `{versi}` `{template}` `{tanggal}` `{jam}` `{pembuat}`
@@ -605,6 +620,30 @@ photo_sections:
         assert_eq!(
             default.render_filename(&sample_vars("d2p", &ts), &fields, "pdf"),
             "d2p-21-12-2026-14-19.pdf"
+        );
+    }
+
+    #[test]
+    fn unknown_filename_placeholders_lists_only_unknown() {
+        let schema = DocSchema {
+            fields: vec![FieldDef {
+                key: "project_name".into(),
+                label: "Nama Project".into(),
+                required: false,
+                placeholder: None,
+            }],
+            ..Default::default()
+        };
+        assert!(
+            schema
+                .unknown_filename_placeholders(
+                    "{slug}-{versi}-{template}-{tanggal}-{jam}-{pembuat}-{username}-{date}-{date_only}-{project_name}"
+                )
+                .is_empty()
+        );
+        assert_eq!(
+            schema.unknown_filename_placeholders("{slug}-{tangal}-{x}-{tangal}"),
+            vec!["tangal".to_string(), "x".to_string()]
         );
     }
 }
