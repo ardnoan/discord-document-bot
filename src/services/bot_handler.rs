@@ -426,9 +426,18 @@ async fn handle_component(
             .as_ref()
             .and_then(|d| d["values"][0].as_str())
             .unwrap_or("");
-        let (content, rows) = start_session_for_choice(&user.id, value).await?;
+        // The ephemeral `/start` menu is replaced by the first step, so it can't be picked
+        // again (a second pick would silently cancel this draft). The `!start` menu is a
+        // channel message others may use too, so it stays and gets an ephemeral reply.
+        let response = match start_session_for_choice(&user.id, value).await? {
+            Some((content, rows)) if interaction.from_ephemeral_message() => {
+                discord::update_message_response(&content, &rows)
+            }
+            Some((content, rows)) => discord::msg_response(&content, &rows, true),
+            None => discord::msg_response(CHOICE_UNAVAILABLE, &[], true),
+        };
         return Ok(InteractionOutcome {
-            response: discord::msg_response(&content, &rows, true),
+            response,
             deferred: None,
         });
     }
@@ -815,25 +824,28 @@ async fn start_session_for_slug(
             schema,
             status,
             step_key,
-        } => Ok(render_step_prompt(
-            &doc_type,
-            &schema,
-            status,
-            step_key.as_deref(),
-        )),
+        } => {
+            let title = session_title(&doc_type, None).await?;
+            Ok(render_step_prompt(
+                &title,
+                &schema,
+                status,
+                step_key.as_deref(),
+            ))
+        }
         StartOutcome::Unavailable => Ok(unavailable()),
     }
 }
 
 /// Choice from the `/start` menu (`pilih:<doc_type_id>:<template_id>`): start a draft pinned to
-/// that template, with the version and template label in the prompt title.
+/// that template, with the version and template label in the prompt title. `None` when the
+/// choice is no longer available.
 async fn start_session_for_choice(
     discord_user_id: &str,
     choice: &str,
-) -> Result<(String, Vec<Vec<ButtonDef>>)> {
-    let unavailable = || (CHOICE_UNAVAILABLE.to_string(), Vec::new());
+) -> Result<Option<(String, Vec<Vec<ButtonDef>>)>> {
     let Some((doc_type_id, template_id)) = catalog::parse_choice_id(choice) else {
-        return Ok(unavailable());
+        return Ok(None);
     };
     match catalog::start_session(discord_user_id, doc_type_id, Some(template_id)).await? {
         StartOutcome::Started {
@@ -843,14 +855,14 @@ async fn start_session_for_choice(
             step_key,
         } => {
             let title = session_title(&doc_type, Some(template_id)).await?;
-            Ok(render_step_prompt_titled(
+            Ok(Some(render_step_prompt(
                 &title,
                 &schema,
                 status,
                 step_key.as_deref(),
-            ))
+            )))
         }
-        StartOutcome::Unavailable => Ok(unavailable()),
+        StartOutcome::Unavailable => Ok(None),
     }
 }
 
@@ -870,16 +882,8 @@ async fn session_title(doc_type: &DocTypeRow, template_id: Option<i64>) -> Resul
     })
 }
 
+/// `title` is the session's [`session_title`], so every step names the version and template.
 fn render_step_prompt(
-    doc_type: &DocTypeRow,
-    schema: &DocSchema,
-    status: &str,
-    step_key: Option<&str>,
-) -> (String, Vec<Vec<ButtonDef>>) {
-    render_step_prompt_titled(&doc_type.name, schema, status, step_key)
-}
-
-fn render_step_prompt_titled(
     title: &str,
     schema: &DocSchema,
     status: &str,
@@ -1012,8 +1016,9 @@ async fn submit_field_value(
         })
         .await?;
 
+    let title = session_title(&doc_type, session.template_id).await?;
     Ok(render_step_prompt(
-        &doc_type,
+        &title,
         &schema,
         next_status,
         next_step.as_deref(),
@@ -1056,8 +1061,9 @@ async fn skip_current_field(discord_user_id: &str) -> Result<(String, Vec<Vec<Bu
         })
         .await?;
 
+    let title = session_title(&doc_type, session.template_id).await?;
     Ok(render_step_prompt(
-        &doc_type,
+        &title,
         &schema,
         next_status,
         next_step.as_deref(),
@@ -1090,8 +1096,9 @@ async fn move_to_section(
                 updated_at: laravel::now(),
             })
             .await?;
+        let title = session_title(&doc_type, session.template_id).await?;
         Ok(render_step_prompt(
-            &doc_type,
+            &title,
             &schema,
             STATUS_COLLECTING_PHOTOS,
             Some(&sec_key),

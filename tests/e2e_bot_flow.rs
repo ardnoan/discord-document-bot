@@ -1407,6 +1407,118 @@ async fn status_mentions_version_and_template(app: Application) -> laravel::Resu
     Ok(())
 }
 
+#[laravel::test]
+async fn later_step_prompts_keep_version_and_template(app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let schema_json = json!({
+        "fields": [
+            { "key": "project_name", "label": "Nama Project", "required": true },
+            { "key": "notes", "label": "Catatan", "required": false }
+        ],
+        "photo_sections": [
+            { "key": "pre_check", "label": "Pre-Check", "min_photos": 1 },
+            { "key": "approval", "label": "Approval", "min_photos": 1 }
+        ]
+    })
+    .to_string();
+    let now = laravel::now();
+    let uat_id: i64 = db::table("doc_types")
+        .insert_get_id(
+            values! {
+                slug: "uat-v2",
+                name: "UAT Evidence",
+                description: "",
+                output_format: "pdf",
+                input_mode: "guided",
+                schema_json: schema_json,
+                is_active: true,
+                family: "uat",
+                version: 2,
+                created_at: now.clone(),
+                updated_at: now,
+            },
+            "id",
+        )
+        .await?;
+    let src = b"#import sys: inputs\n".to_vec();
+    let (lama, _) =
+        bot_handler::save_new_template(uat_id, "lama.typ", "typst", "Lama", src.clone()).await?;
+    bot_handler::save_new_template(uat_id, "baru.typ", "typst", "Baru", src).await?;
+
+    // Pinned to the older template, so the header must not fall back to the newest one.
+    let header = "UAT Evidence v2 · Lama";
+    let first =
+        post_signed_interaction(&app, &select_choice(&catalog::choice_id(uat_id, lama))).await;
+    let content = content_of(&first);
+    assert!(content.contains(header), "{content}");
+
+    let submit = admin_interaction(
+        5,
+        json!({
+            "custom_id": "modal_field:project_name",
+            "components": [{ "type": 1, "components": [{ "custom_id": "field_value", "value": "IBSS" }] }]
+        }),
+    );
+    let button = |id: &str| admin_interaction(3, json!({ "custom_id": id, "component_type": 2 }));
+    let steps = [
+        ("submit", submit, "Catatan"),
+        ("skip", button("skip_field"), "Pre-Check"),
+        ("next", button("next_section"), "Approval"),
+        ("prev", button("prev_section"), "Pre-Check"),
+    ];
+    for (step, payload, expected) in steps {
+        let resp = post_signed_interaction(&app, &payload).await;
+        resp.assert_ok();
+        let content = content_of(&resp);
+        assert!(content.contains(header), "{step}: {content}");
+        assert!(content.contains(expected), "{step}: {content}");
+    }
+
+    // Old button: no pinned template → the newest active label.
+    let resp = post_signed_interaction(&app, &button("start_doc:uat-v2")).await;
+    let content = content_of(&resp);
+    assert!(content.contains("UAT Evidence v2 · Baru"), "{content}");
+    Ok(())
+}
+
+#[laravel::test]
+async fn ephemeral_start_menu_is_replaced_after_choice(app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let v2_id = doc_type_id_by_slug("d2p-v2").await?;
+    let v2_tpl = active_template_id(v2_id, "typst").await?;
+    let choice = catalog::choice_id(v2_id, v2_tpl);
+
+    // /start menu (ephemeral message): the step prompt replaces the menu.
+    let mut pick = select_choice(&choice);
+    pick["message"] = json!({ "id": "555", "flags": 64 });
+    let resp = post_signed_interaction(&app, &pick).await;
+    resp.assert_ok();
+    let body = resp.json();
+    assert_eq!(body["type"], 7, "{body}");
+    assert!(content_of(&resp).contains("v2 · Nama + tanggal"), "{body}");
+    assert_eq!(
+        body["data"]["components"][0]["components"][0]["custom_id"],
+        "create_doc"
+    );
+
+    // `!start` menu (normal channel message): a fresh ephemeral reply, the menu stays.
+    let mut pick = select_choice(&choice);
+    pick["message"] = json!({ "id": "556", "flags": 0 });
+    let resp = post_signed_interaction(&app, &pick).await;
+    let body = resp.json();
+    assert_eq!(body["type"], CALLBACK_CHANNEL_MESSAGE, "{body}");
+    assert_eq!(body["data"]["flags"], 64);
+
+    // Unavailable choice on the ephemeral menu: an ephemeral error, the menu stays.
+    let mut pick = select_choice("pilih:x:1");
+    pick["message"] = json!({ "id": "557", "flags": 64 });
+    let resp = post_signed_interaction(&app, &pick).await;
+    let body = resp.json();
+    assert_eq!(body["type"], CALLBACK_CHANNEL_MESSAGE, "{body}");
+    assert_eq!(body["data"]["flags"], 64);
+    Ok(())
+}
+
 // ==================== Task 5: admin versions, labels, filename pattern ====================
 
 fn admin_session() -> Value {

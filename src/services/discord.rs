@@ -16,6 +16,7 @@ pub const INTERACTION_MODAL_SUBMIT: u8 = 5;
 pub const CALLBACK_PONG: u8 = 1;
 pub const CALLBACK_CHANNEL_MESSAGE: u8 = 4;
 pub const CALLBACK_DEFERRED_CHANNEL_MESSAGE: u8 = 5;
+pub const CALLBACK_UPDATE_MESSAGE: u8 = 7;
 pub const CALLBACK_MODAL: u8 = 9;
 
 // Message flags
@@ -156,6 +157,9 @@ pub struct DiscordInteraction {
     pub member: Option<DiscordMember>,
     pub user: Option<DiscordUser>,
     pub data: Option<Value>,
+    /// The message a component sits on (component interactions only).
+    #[serde(default)]
+    pub message: Option<Value>,
 }
 
 impl DiscordInteraction {
@@ -163,6 +167,14 @@ impl DiscordInteraction {
         self.user
             .as_ref()
             .or_else(|| self.member.as_ref().and_then(|m| m.user.as_ref()))
+    }
+
+    /// Whether the component that was used sits on an ephemeral message.
+    pub fn from_ephemeral_message(&self) -> bool {
+        self.message
+            .as_ref()
+            .and_then(|m| m["flags"].as_u64())
+            .is_some_and(|flags| flags & FLAG_EPHEMERAL != 0)
     }
 }
 
@@ -248,6 +260,18 @@ pub fn msg_response(content: &str, rows: &[Vec<ButtonDef>], ephemeral: bool) -> 
     json!({
         "type": CALLBACK_CHANNEL_MESSAGE,
         "data": data,
+    })
+}
+
+/// Edit the message the component sits on: its content and components are replaced
+/// (an empty `rows` removes them).
+pub fn update_message_response(content: &str, rows: &[Vec<ButtonDef>]) -> Value {
+    json!({
+        "type": CALLBACK_UPDATE_MESSAGE,
+        "data": {
+            "content": truncate_str(content, 1950),
+            "components": build_components(rows),
+        },
     })
 }
 
