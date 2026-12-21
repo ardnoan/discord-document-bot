@@ -24,6 +24,18 @@ pub fn initial_step(input_mode: InputMode, schema: &DocSchema) -> (&'static str,
     }
 }
 
+/// The collecting status a draft on step `current_step_key` belongs in: fields while that step
+/// is one of the schema's fields, photos otherwise (also when the schema can't be read).
+pub fn collecting_status_for_step(
+    schema: Option<&DocSchema>,
+    current_step_key: Option<&str>,
+) -> &'static str {
+    match (schema, current_step_key) {
+        (Some(schema), Some(key)) if schema.find_field(key).is_some() => STATUS_COLLECTING_FIELDS,
+        _ => STATUS_COLLECTING_PHOTOS,
+    }
+}
+
 /// Given the field key that was just answered (or skipped), return the next `(status, current_step_key)`.
 pub fn advance_after_field(
     schema: &DocSchema,

@@ -30,6 +30,13 @@ const CREATE_DOC_PENDING: &str = "Sedang menyusun dokumen…";
 const CREATE_DOC_DONE: &str = "Dokumen selesai ✓ — file dikirim di bawah.";
 /// Answer to Create Doc while a job for the same draft still runs.
 const CREATE_DOC_BUSY: &str = "Dokumen sedang disusun.";
+/// Answer to a "Coba lagi" button whose draft was cancelled, completed or replaced.
+const DRAFT_INACTIVE: &str = "Draft ini sudah tidak aktif. Jalankan /start lagi.";
+/// `custom_id` prefix of "Coba lagi": `create_doc:<session_id>` retries that one draft.
+const CREATE_DOC_RETRY_PREFIX: &str = "create_doc:";
+/// A draft `generating` for longer than this lost its job (the process died mid-generation),
+/// so Create Doc may claim it again.
+const STALE_CLAIM_MINUTES: i64 = 15;
 /// Answer to a button or modal of a step the draft has already moved past.
 const STEP_STALE: &str = "Langkah ini sudah lewat. Lanjutkan dari pesan terbaru.";
 
@@ -62,14 +69,23 @@ fn step_reply(reply: StepReply, replace_source: bool) -> InteractionOutcome {
 
 /// What replaces the Create Doc message when generation fails. From a button the message has
 /// lost its buttons, so it gets a "Coba lagi" button, but only when the draft is back to
-/// collecting (`retryable`), so pressing it can succeed.
-fn create_doc_failure_reply(err: &str, from_button: bool, retryable: bool) -> (String, ButtonRows) {
+/// collecting (`retryable`), so pressing it can succeed. It names the draft, so a later `/start`
+/// can't make it build another one.
+fn create_doc_failure_reply(
+    err: &str,
+    from_button: bool,
+    retryable: bool,
+    session_id: i64,
+) -> (String, ButtonRows) {
     if !from_button || !retryable {
         return (format!("Gagal membuat dokumen: {err}"), Vec::new());
     }
     (
         format!("Gagal membuat dokumen: {err}\n\nDraft Anda tetap tersimpan. Tekan **Coba lagi**."),
-        vec![vec![ButtonDef::success("Coba lagi", "create_doc")]],
+        vec![vec![ButtonDef::success(
+            "Coba lagi",
+            format!("{CREATE_DOC_RETRY_PREFIX}{session_id}"),
+        )]],
     )
 }
 
@@ -189,8 +205,12 @@ pub async fn run_deferred_job(dc: &DiscordClient, job: DeferredJob) {
                     retryable = failure.retryable,
                     "Deferred create_doc failed"
                 );
-                let (content, rows) =
-                    create_doc_failure_reply(&failure.message, from_button, failure.retryable);
+                let (content, rows) = create_doc_failure_reply(
+                    &failure.message,
+                    from_button,
+                    failure.retryable,
+                    claim.session_id,
+                );
                 edit_original_or_warn(dc, &app_id, &token, &content, &rows).await;
             }
         }
@@ -409,7 +429,7 @@ async fn handle_slash_command(
             })
         }
         "create_doc" => {
-            let claim = match claim_for_create_doc(&user.id).await? {
+            let claim = match claim_for_create_doc(&user.id, None).await? {
                 Ok(claim) => claim,
                 Err(err_msg) => {
                     return Ok(InteractionOutcome {
@@ -581,6 +601,11 @@ async fn handle_component(
 
     // Every successful click replaces the message it sat on, so a used button can't be pressed
     // again; notices are ephemeral and leave that message as it is.
+    if let Some(id) = custom_id.strip_prefix(CREATE_DOC_RETRY_PREFIX) {
+        // An id that can't be parsed matches no draft, so it gets the same notice.
+        let target = Some(id.parse::<i64>().unwrap_or(0));
+        return create_doc_from_button(interaction, user, target, replace).await;
+    }
     match custom_id {
         // Buttons sent before the skip button named its field.
         "skip_field" => Ok(step_reply(
@@ -589,30 +614,39 @@ async fn handle_component(
         )),
         "prev_section" => Ok(step_reply(move_to_section(&user.id, false).await?, replace)),
         "next_section" => Ok(step_reply(move_to_section(&user.id, true).await?, replace)),
-        "create_doc" => {
-            let claim = match claim_for_create_doc(&user.id).await? {
-                Ok(claim) => claim,
-                Err(err_msg) => return Ok(step_reply(Err(err_msg), replace)),
-            };
-            let response = if replace {
-                discord::update_message_response(CREATE_DOC_PENDING, &[])
-            } else {
-                discord::msg_response(CREATE_DOC_PENDING, &[], true)
-            };
-            Ok(InteractionOutcome {
-                response,
-                deferred: Some(DeferredJob::CreateDoc {
-                    app_id: interaction.application_id,
-                    token: interaction.token,
-                    user,
-                    claim,
-                    from_button: true,
-                }),
-            })
-        }
+        "create_doc" => create_doc_from_button(interaction, user, None, replace).await,
         "cancel_doc" => Ok(step_reply(cancel_active_session(&user.id).await?, replace)),
         _ => Ok(step_reply(Err("Tombol tidak dikenal.".into()), replace)),
     }
+}
+
+/// Create Doc (or "Coba lagi" for draft `target`) from a button: claim the draft, show
+/// `CREATE_DOC_PENDING` in place of the step, and generate in the background.
+async fn create_doc_from_button(
+    interaction: DiscordInteraction,
+    user: DiscordUser,
+    target: Option<i64>,
+    replace: bool,
+) -> Result<InteractionOutcome> {
+    let claim = match claim_for_create_doc(&user.id, target).await? {
+        Ok(claim) => claim,
+        Err(err_msg) => return Ok(step_reply(Err(err_msg), replace)),
+    };
+    let response = if replace {
+        discord::update_message_response(CREATE_DOC_PENDING, &[])
+    } else {
+        discord::msg_response(CREATE_DOC_PENDING, &[], true)
+    };
+    Ok(InteractionOutcome {
+        response,
+        deferred: Some(DeferredJob::CreateDoc {
+            app_id: interaction.application_id,
+            token: interaction.token,
+            user,
+            claim,
+            from_button: true,
+        }),
+    })
 }
 
 async fn handle_modal_submit(
@@ -705,7 +739,7 @@ pub async fn handle_gateway_message(
                 return Ok(());
             }
             "!create_doc" | "!done" => {
-                let claim = match claim_for_create_doc(&msg.author.id).await? {
+                let claim = match claim_for_create_doc(&msg.author.id, None).await? {
                     Ok(claim) => claim,
                     Err(err) => {
                         dc.send_channel_message(&msg.channel_id, &err, &[]).await?;
@@ -1495,18 +1529,41 @@ fn doc_caption(doc: &GeneratedDocument, doc_name: &str) -> String {
 }
 
 /// Validate the user's draft and move it to `generating` in one conditional UPDATE, so of two
-/// fast Create Doc clicks only one starts a job. `Err` is the notice for the user.
+/// fast Create Doc clicks only one starts a job. `target` is the draft of a "Coba lagi" button;
+/// `None` is the user's active draft. `Err` is the notice for the user.
 async fn claim_for_create_doc(
     discord_user_id: &str,
+    target: Option<i64>,
 ) -> Result<std::result::Result<CreateDocClaim, String>> {
-    let Some(session) = get_active_session(discord_user_id).await? else {
-        let latest_status: Option<String> = db::table("doc_sessions")
-            .filter(col("discord_user_id").eq(discord_user_id))
-            .order_by(col("id").desc())
-            .value("status")
-            .await?;
-        if latest_status.as_deref() == Some(STATUS_GENERATING) {
+    let mut latest = db::table("doc_sessions").filter(col("discord_user_id").eq(discord_user_id));
+    if let Some(id) = target {
+        latest = latest.filter(col("id").eq(id));
+    }
+    let latest: Option<DocSessionRow> = latest.order_by(col("id").desc()).first().await?;
+    if let Some(stuck) = latest.as_ref().filter(|s| s.status == STATUS_GENERATING) {
+        release_stale_claim(stuck).await?;
+    }
+    let session = match target {
+        None => get_active_session(discord_user_id).await?,
+        Some(id) => {
+            let collecting = [STATUS_COLLECTING_FIELDS, STATUS_COLLECTING_PHOTOS];
+            db::table("doc_sessions")
+                .filter(
+                    col("id").eq(id)
+                        & col("discord_user_id").eq(discord_user_id)
+                        & col("status").is_in(collecting),
+                )
+                .first()
+                .await?
+        }
+    };
+    let Some(session) = session else {
+        // A job for this draft still runs (or a click just took over a stale one).
+        if latest.is_some_and(|s| s.status == STATUS_GENERATING) {
             return Ok(Err(CREATE_DOC_BUSY.into()));
+        }
+        if target.is_some() {
+            return Ok(Err(DRAFT_INACTIVE.into()));
         }
         return Ok(Err(
             "Belum ada draft aktif. Gunakan `/start` terlebih dahulu.".into(),
@@ -1530,6 +1587,43 @@ async fn claim_for_create_doc(
         session_id: session.id,
         resume_status: session.status,
     }))
+}
+
+/// The collecting status `session` goes back to when its claim is dropped.
+pub(crate) async fn resume_status(session: &DocSessionRow) -> Result<&'static str> {
+    let schema_json: Option<String> = db::table("doc_types")
+        .filter(col("id").eq(session.doc_type_id))
+        .value("schema_json")
+        .await?;
+    let schema = schema_json.and_then(|json| DocSchema::from_json(&json).ok());
+    Ok(session_machine::collecting_status_for_step(
+        schema.as_ref(),
+        session.current_step_key.as_deref(),
+    ))
+}
+
+/// Put a `generating` draft whose claim is older than `STALE_CLAIM_MINUTES` back to collecting,
+/// so it can be claimed again. Claims, releases and completions all set `updated_at`, so a job
+/// that is still running is never taken over.
+async fn release_stale_claim(session: &DocSessionRow) -> Result<()> {
+    use laravel::time::{Dates, ToSpan};
+    let cutoff = laravel::now().minus(STALE_CLAIM_MINUTES.minutes());
+    let status = resume_status(session).await?;
+    let released = db::table("doc_sessions")
+        .filter(
+            col("id").eq(session.id)
+                & col("status").eq(STATUS_GENERATING)
+                & col("updated_at").lt(cutoff),
+        )
+        .update(values! {
+            status: status,
+            updated_at: laravel::now(),
+        })
+        .await?;
+    if released > 0 {
+        tracing::warn!(session_id = session.id, "Released a stale create_doc claim");
+    }
+    Ok(())
 }
 
 /// Put a claimed draft back to collecting. `false` when it is no longer `generating` (gone,
@@ -1928,7 +2022,7 @@ mod tests {
 
     #[test]
     fn create_doc_failure_from_button_offers_retry() {
-        let (content, rows) = create_doc_failure_reply("Typst error", true, true);
+        let (content, rows) = create_doc_failure_reply("Typst error", true, true, 42);
         assert!(
             content.contains("Gagal membuat dokumen: Typst error"),
             "{content}"
@@ -1936,11 +2030,12 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].len(), 1);
         assert_eq!(rows[0][0].label, "Coba lagi");
-        assert_eq!(rows[0][0].custom_id, "create_doc");
+        // It retries that draft, not whatever draft is active when it is pressed.
+        assert_eq!(rows[0][0].custom_id, "create_doc:42");
         assert_eq!(rows[0][0].style, discord::BTN_SUCCESS);
 
         // `/create_doc` made a new message; no button there, as before.
-        let (content, rows) = create_doc_failure_reply("Typst error", false, true);
+        let (content, rows) = create_doc_failure_reply("Typst error", false, true, 42);
         assert_eq!(content, "Gagal membuat dokumen: Typst error");
         assert!(rows.is_empty());
     }
@@ -1948,7 +2043,8 @@ mod tests {
     #[test]
     fn create_doc_failure_without_draft_offers_no_retry() {
         // The draft is gone (or could not be put back), so "Coba lagi" could never succeed.
-        let (content, rows) = create_doc_failure_reply("Draft aktif tidak ditemukan.", true, false);
+        let (content, rows) =
+            create_doc_failure_reply("Draft aktif tidak ditemukan.", true, false, 42);
         assert!(
             content.contains("Draft aktif tidak ditemukan."),
             "{content}"

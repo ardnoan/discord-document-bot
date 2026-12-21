@@ -314,9 +314,14 @@ pub fn msg_response_select(content: &str, select: &SelectDef, ephemeral: bool) -
     resp
 }
 
+/// Mentions a public message may ping: none, since its caption carries text users typed.
+fn no_mentions() -> Value {
+    json!({ "parse": [] })
+}
+
 /// `payload_json` of a followup carrying a file: no `flags`, so everyone in the channel sees it.
 pub fn followup_file_payload(content: &str) -> Value {
-    json!({ "content": truncate_str(content, 1950) })
+    json!({ "content": truncate_str(content, 1950), "allowed_mentions": no_mentions() })
 }
 
 pub fn deferred_response(ephemeral: bool) -> Value {
@@ -578,6 +583,7 @@ impl DiscordClient {
         let payload = json!({
             "content": truncate_str(content, 1950),
             "components": [],
+            "allowed_mentions": no_mentions(),
         });
         let file_part = Part::bytes(bytes)
             .file_name(filename.to_string())
@@ -699,7 +705,7 @@ impl DiscordClient {
         bytes: Vec<u8>,
     ) -> Result<()> {
         let url = format!("{DISCORD_API_BASE}/channels/{channel_id}/messages");
-        let payload = json!({ "content": truncate_str(content, 1950) });
+        let payload = followup_file_payload(content);
         let file_part = Part::bytes(bytes)
             .file_name(filename.to_string())
             .mime_str(mime_type)
@@ -906,5 +912,11 @@ mod tests {
         let payload = followup_file_payload("**D2P** selesai!");
         assert_eq!(payload["content"], "**D2P** selesai!");
         assert!(payload.get("flags").is_none(), "{payload}");
+        // A public caption never pings anyone, whatever a filled-in field says.
+        assert_eq!(
+            payload["allowed_mentions"],
+            json!({ "parse": [] }),
+            "{payload}"
+        );
     }
 }

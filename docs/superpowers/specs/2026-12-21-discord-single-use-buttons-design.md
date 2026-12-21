@@ -33,8 +33,22 @@ dua kali. User ingin "satu tombol, satu aksi".
     bawah." tanpa tombol.
   - Draft baru ditandai `completed` setelah file sampai di Discord. Kalau penyusunan atau
     pengiriman gagal, draft dikembalikan ke status pengumpulan dan `@original` diganti dengan
-    pesan error serta tombol "Coba lagi" (`create_doc`). Tombol itu hanya muncul kalau draft
-    memang bisa dicoba lagi (misalnya tidak untuk "Draft aktif tidak ditemukan").
+    pesan error serta tombol "Coba lagi" (`create_doc:<session_id>`). Tombol itu hanya muncul
+    kalau draft memang bisa dicoba lagi (misalnya tidak untuk "Draft aktif tidak ditemukan").
+    "Coba lagi" hanya mengklaim draft yang namanya ada di tombol itu. Draft itu harus milik user
+    yang menekan dan masih dalam status pengumpulan. Kalau tidak, user mendapat balasan ephemeral
+    "Draft ini sudah tidak aktif. Jalankan /start lagi.", jadi tombol lama tidak menyusun draft
+    baru hasil `/start`. Tombol `create_doc` biasa di pesan langkah tetap memakai draft aktif.
+  - Draft yang macet di `generating` (proses mati di tengah penyusunan) dipulihkan dengan dua cara:
+    - `bot:seed`, yang berjalan sebelum server di setiap deploy, mengembalikan semua draft
+      `generating` ke `collecting_fields` (kalau langkahnya field) atau `collecting_photos`.
+      Jumlahnya dicatat di satu baris log INFO.
+    - Create Doc boleh mengklaim draft `generating` yang `updated_at`-nya lebih dari 15 menit
+      lalu, dengan UPDATE bersyarat. Klaim, pelepasan, dan penyelesaian selalu memperbarui
+      `updated_at`, jadi klaim yang masih baru tetap dibalas "Dokumen sedang disusun.".
+  - Caption publik (followup file, file `!create_doc`, dan edit `@original` dengan file) dikirim
+    dengan `allowed_mentions: {"parse": []}`. Isian user seperti `@everyone` tidak memanggil
+    siapa pun.
   - `/create_doc` tetap seperti sekarang: deferred type 5 publik, lalu file mengisi pesan itu.
 - **Pengecualian:** menu `!start` yang dikirim ke channel (pesan non-ephemeral, `message.flags`
   tanpa 64) tetap bisa dipakai banyak orang. Memilih dari menu itu dibalas type 4 ephemeral,

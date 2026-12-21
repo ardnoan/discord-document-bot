@@ -1846,6 +1846,187 @@ async fn create_doc_claims_the_draft_once(app: Application) -> laravel::Result<(
     Ok(())
 }
 
+async fn insert_session(
+    doc_type_id: i64,
+    status: &str,
+    step: Option<&str>,
+) -> laravel::Result<i64> {
+    let now = laravel::now();
+    db::table("doc_sessions")
+        .insert_get_id(
+            values! {
+                discord_user_id: ADMIN_KEY,
+                doc_type_id: doc_type_id,
+                status: status,
+                current_step_key: step,
+                fields_data: "{}",
+                created_at: now.clone(),
+                updated_at: now,
+            },
+            "id",
+        )
+        .await
+}
+
+async fn session_status(id: i64) -> laravel::Result<String> {
+    let status: Option<String> = db::table("doc_sessions")
+        .filter(col("id").eq(id))
+        .value("status")
+        .await?;
+    Ok(status.expect("session"))
+}
+
+/// Pretend the draft was last touched `minutes` ago.
+async fn age_session(id: i64, minutes: i64) -> laravel::Result<()> {
+    use laravel::time::{Dates, ToSpan};
+    db::table("doc_sessions")
+        .filter(col("id").eq(id))
+        .update(values! { updated_at: laravel::now().minus(minutes.minutes()) })
+        .await?;
+    Ok(())
+}
+
+#[laravel::test]
+async fn startup_resets_stuck_generating_sessions(_app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    guided_uat_choice("uat").await?;
+    let uat = doc_type_id_by_slug("uat").await?;
+    let d2p = doc_type_id_by_slug("d2p").await?;
+    // A deploy killed these jobs mid-generation; nothing will ever release them.
+    let on_field = insert_session(uat, "generating", Some("project_name")).await?;
+    let on_section = insert_session(uat, "generating", Some("pre_check")).await?;
+    let free = insert_session(d2p, "generating", None).await?;
+    let done = insert_session(d2p, "completed", None).await?;
+    for id in [on_field, on_section, free] {
+        age_session(id, 1).await?;
+    }
+
+    seeder::ensure_seeded().await?;
+
+    assert_eq!(session_status(on_field).await?, "collecting_fields");
+    assert_eq!(session_status(on_section).await?, "collecting_photos");
+    assert_eq!(session_status(free).await?, "collecting_photos");
+    assert_eq!(session_status(done).await?, "completed");
+    use laravel::time::{Dates, ToSpan};
+    let touched = db::table("doc_sessions")
+        .filter(
+            col("id").is_in([on_field, on_section, free])
+                & col("updated_at").gt(laravel::now().minus(30.seconds())),
+        )
+        .count()
+        .await?;
+    assert_eq!(touched, 3);
+    Ok(())
+}
+
+#[laravel::test]
+async fn stale_generating_draft_can_be_claimed_again(app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    post_signed_interaction(&app, &click("start_doc:d2p"))
+        .await
+        .assert_ok();
+    upload_one_photo(&app).await;
+    let draft = latest_session().await?;
+    // The job's process died: the draft stays `generating` and is never released.
+    let first = handle_direct(click("create_doc")).await?;
+    assert!(first.deferred.is_some());
+    drop(first);
+
+    // A job that may still be running keeps its claim.
+    age_session(draft.id, 14).await?;
+    let out = handle_direct(click("create_doc")).await?;
+    assert_ephemeral_notice("fresh claim", &out.response);
+    assert_eq!(out.response["data"]["content"], "Dokumen sedang disusun.");
+    assert!(out.deferred.is_none());
+
+    // After 15 minutes it can be claimed again.
+    age_session(draft.id, 16).await?;
+    let out = handle_direct(click("create_doc")).await?;
+    assert_replaces("stale claim", &out.response, "Sedang menyusun dokumen");
+    assert!(out.deferred.is_some());
+    assert_eq!(session_status(draft.id).await?, "generating");
+
+    // That claim is fresh again, so a second click waits for it.
+    let again = handle_direct(admin_interaction(2, json!({ "name": "create_doc" }))).await?;
+    assert_eq!(again.response["data"]["content"], "Dokumen sedang disusun.");
+    assert!(again.deferred.is_none());
+
+    // Its job can still give the draft back.
+    bot_handler::abandon_deferred_job(out.deferred.unwrap()).await;
+    assert_eq!(session_status(draft.id).await?, draft.status);
+    Ok(())
+}
+
+#[laravel::test]
+async fn retry_button_targets_its_own_draft(app: Application) -> laravel::Result<()> {
+    const INACTIVE: &str = "Draft ini sudah tidak aktif. Jalankan /start lagi.";
+    seeder::ensure_seeded().await?;
+    post_signed_interaction(&app, &click("start_doc:d2p"))
+        .await
+        .assert_ok();
+    upload_one_photo(&app).await;
+    let first = latest_session().await?;
+
+    // "Coba lagi" of this draft claims exactly this draft.
+    let retry = handle_direct(click(&format!("create_doc:{}", first.id))).await?;
+    assert_replaces("retry", &retry.response, "Sedang menyusun dokumen");
+    assert!(matches!(
+        retry.deferred,
+        Some(bot_handler::DeferredJob::CreateDoc {
+            from_button: true,
+            ..
+        })
+    ));
+    assert_eq!(session_status(first.id).await?, "generating");
+    bot_handler::abandon_deferred_job(retry.deferred.unwrap()).await;
+
+    // A new `/start` replaced that draft: its old "Coba lagi" must not build the new one.
+    post_signed_interaction(&app, &click("start_doc:d2p"))
+        .await
+        .assert_ok();
+    upload_one_photo(&app).await;
+    let second = latest_session().await?;
+    assert_ne!(second.id, first.id);
+    let stale = handle_direct(click(&format!("create_doc:{}", first.id))).await?;
+    assert_ephemeral_notice("old draft", &stale.response);
+    assert_eq!(stale.response["data"]["content"], INACTIVE);
+    assert!(stale.deferred.is_none());
+    assert_eq!(session_status(second.id).await?, second.status);
+
+    // Another user's draft, an unknown id or a broken id: refused the same way.
+    let now = laravel::now();
+    db::table("discord_users")
+        .insert(values! {
+            discord_user_id: "424242424242",
+            username: "teman",
+            full_name: "Teman",
+            role: "user",
+            is_allowed: true,
+            created_at: now.clone(),
+            updated_at: now,
+        })
+        .await?;
+    let mut other = click(&format!("create_doc:{}", second.id));
+    other["user"] = json!({ "id": "424242424242", "username": "teman" });
+    for (step, payload) in [
+        ("other user", other),
+        ("unknown id", click("create_doc:999999")),
+        ("broken id", click("create_doc:abc")),
+    ] {
+        let out = handle_direct(payload).await?;
+        assert_ephemeral_notice(step, &out.response);
+        assert_eq!(out.response["data"]["content"], INACTIVE, "{step}");
+        assert!(out.deferred.is_none(), "{step}");
+    }
+    assert_eq!(session_status(second.id).await?, second.status);
+
+    // The step's own Create Doc button keeps working on the active draft.
+    let plain = handle_direct(click("create_doc")).await?;
+    assert_replaces("plain", &plain.response, "Sedang menyusun dokumen");
+    assert_eq!(session_status(second.id).await?, "generating");
+    Ok(())
+}
+
 /// A component interaction coming from a public channel message (`!status`, Gateway prompts).
 fn public_click(custom_id: &str) -> Value {
     let mut payload = click(custom_id);

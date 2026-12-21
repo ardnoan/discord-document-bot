@@ -2,7 +2,9 @@ use laravel::db::{self, Transaction, col, values};
 
 use crate::config::services::BotSettings;
 use crate::domain::schema::PortableDocConfig;
-use crate::services::bot_handler::label_from_filename;
+use crate::domain::session_machine::STATUS_GENERATING;
+use crate::services::bot_handler::{label_from_filename, resume_status};
+use crate::services::doc_service::DocSessionRow;
 use crate::services::docx_gen::build_starter_docx;
 
 pub const STARTER_D2P_SCHEMA_YAML: &str = include_str!("../../resources/templates/d2p_schema.yaml");
@@ -19,6 +21,8 @@ pub const D2P_V2_TYPST_LABEL: &str = "Nama + tanggal";
 /// 2. If `doc_types` is empty, seeds D2P v1 (`d2p`, both starter templates `.typ` PDF and
 ///    `.docx` Word) and D2P v2 (`d2p-v2`, Typst template "Nama + tanggal").
 /// 3. Fills template labels that are still NULL; labels already set are never changed.
+/// 4. Puts drafts left `generating` by a job that died with the previous process back to
+///    collecting, so Create Doc works on them again.
 pub async fn ensure_seeded() -> laravel::Result<()> {
     let settings = laravel::config().section::<BotSettings>().clone();
     let admin_id = settings.bootstrap_admin_discord_id.trim();
@@ -58,7 +62,26 @@ pub async fn ensure_seeded() -> laravel::Result<()> {
     // (the seeder only seeds an empty table and would not retry).
     db::transaction(async |tx| seed_fresh_install(tx).await).await?;
 
-    fill_missing_template_labels().await
+    fill_missing_template_labels().await?;
+    reset_stuck_generating_sessions().await
+}
+
+async fn reset_stuck_generating_sessions() -> laravel::Result<()> {
+    let stuck: Vec<DocSessionRow> = db::table("doc_sessions")
+        .filter(col("status").eq(STATUS_GENERATING))
+        .get()
+        .await?;
+    for session in &stuck {
+        let status = resume_status(session).await?;
+        db::table("doc_sessions")
+            .filter(col("id").eq(session.id) & col("status").eq(STATUS_GENERATING))
+            .update(values! { status: status, updated_at: laravel::now() })
+            .await?;
+    }
+    if !stuck.is_empty() {
+        tracing::info!(count = stuck.len(), "Reset drafts stuck in generating");
+    }
+    Ok(())
 }
 
 /// Seed D2P v1 (both starter templates) and D2P v2 when `doc_types` is empty. Queries through
