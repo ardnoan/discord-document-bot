@@ -116,7 +116,8 @@
       <a class="btn small line" href="/admin/logs">Lihat semua log</a>
     </div>
     {% if recent_logs %}
-      <div class="table-wrap">
+      <p class="table-hint">Geser tabel ke samping untuk melihat kolom lain.</p>
+      <div class="table-wrap" tabindex="0" role="region" aria-label="Tabel dokumen terbaru">
         <table>
           <thead>
             <tr>

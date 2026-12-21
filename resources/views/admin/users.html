@@ -39,7 +39,8 @@
   <section class="box">
     <h2>Daftar user ({{ users | length }})</h2>
     {% if users %}
-      <div class="table-wrap">
+      <p class="table-hint">Geser tabel ke samping untuk melihat kolom lain.</p>
+      <div class="table-wrap" tabindex="0" role="region" aria-label="Tabel user whitelist">
         <table>
           <thead>
             <tr>

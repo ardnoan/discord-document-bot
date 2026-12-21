@@ -22,7 +22,8 @@
   <section class="box">
     <h2>Riwayat dokumen ({{ logs | length }})</h2>
     {% if logs %}
-      <div class="table-wrap">
+      <p class="table-hint">Geser tabel ke samping untuk melihat kolom lain.</p>
+      <div class="table-wrap" tabindex="0" role="region" aria-label="Tabel riwayat dokumen">
         <table>
           <thead>
             <tr>

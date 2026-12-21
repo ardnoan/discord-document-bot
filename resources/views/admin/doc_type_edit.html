@@ -267,6 +267,7 @@
     <details class="advanced" id="advanced-details">
       <summary>Mode lanjutan: YAML/JSON</summary>
       <p class="hint">Mode <strong>Free</strong>: user langsung upload foto lalu Create Doc. Mode <strong>Guided</strong>: bot menanyakan isian dan foto per bagian. Pola nama file tidak ada di sini; atur di panel Pola nama file.</p>
+      <p class="hint">Formulir ini terpisah dari editor <a href="#fields-editor">Isian dan bagian foto</a> di atas: perubahan yang belum disimpan di sana tidak ikut tersimpan, dan sebaliknya.</p>
       <form method="POST" action="/admin/doc-types/{{ doc.id }}">
         {{ csrf_field() }}
         <div class="form-grid">
@@ -296,7 +297,7 @@
         <label for="schema_text">Schema (<code>fields</code>, <code>photo_sections</code>, <code>image_rules</code>)</label>
         <textarea id="schema_text" name="schema_text" rows="14" class="mono" spellcheck="false" required>{{ schema_yaml }}</textarea>
         <div class="form-actions">
-          <button class="btn" type="submit">Simpan perubahan</button>
+          <button class="btn" type="submit">Simpan dari YAML</button>
         </div>
       </form>
       <p class="hint vars">

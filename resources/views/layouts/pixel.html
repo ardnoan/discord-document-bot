@@ -194,6 +194,8 @@
 
     /* ---- Tabel ---- */
     .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+    /* Petunjuk geser hanya di layar sempit, tempat kolom kanan terpotong. */
+    .table-hint { display: none; margin: 0 0 8px; color: var(--abu); font-size: 15px; }
     table { width: 100%; border-collapse: collapse; }
     th, td { text-align: left; vertical-align: top; padding: 10px 12px; }
     th { color: var(--abu); font-weight: 600; white-space: nowrap; border-bottom: 2px solid var(--abu-tua); }
@@ -220,7 +222,15 @@
     input:focus, select:focus, textarea:focus { outline: 3px solid var(--kuning); outline-offset: 0; }
     ::placeholder { color: var(--abu); opacity: 1; }
     input[type="checkbox"], input[type="radio"] { accent-color: var(--rust); width: 18px; height: 18px; }
-    input[type="file"] { font: inherit; max-width: 100%; }
+    input[type="file"] { font: inherit; max-width: 100%; color: var(--krem); }
+    input[type="file"]:hover { box-shadow: none; }
+    /* Tombol "pilih file" bawaan browser ikut gaya tombol garis. */
+    input[type="file"]::file-selector-button {
+      font: 10px/1.4 var(--f-pixel); color: var(--krem); background: transparent;
+      border: 0; border-radius: 0; padding: 8px 10px 9px; margin-right: 12px; cursor: pointer;
+      box-shadow: inset 0 0 0 3px var(--abu);
+    }
+    input[type="file"]:hover::file-selector-button { box-shadow: inset 0 0 0 3px var(--krem); }
     textarea.mono, .mono, code, pre, .code-chip { font-family: var(--f-code); }
     textarea.mono { font-size: 14px; line-height: 1.55; }
     code, .code-chip { font-size: .85em; background: var(--malam); color: var(--krem); padding: 1px 6px; }
@@ -329,6 +339,7 @@
       .btn { white-space: normal; max-width: 100%; }
       .erow-fields.fields, .erow-fields.photo_sections { grid-template-columns: minmax(0, 1fr); }
       .erow-check label.check { padding: 12px 0 0; }
+      .table-hint { display: block; }
     }
     @media (prefers-reduced-motion: reduce) {
       *, *::before, *::after { animation: none !important; transition: none !important; }

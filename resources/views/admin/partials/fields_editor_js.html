@@ -183,6 +183,8 @@
 
     function showError(message, focusId) {
       if (!errorBox) { alert(message); return; }
+      // Flash sukses dari simpan sebelumnya sudah basi begitu ada galat baru.
+      document.querySelectorAll('.dialog.ok').forEach(function (el) { el.hidden = true; });
       errorBox.querySelector('p').textContent = message;
       errorBox.hidden = false;
       var target = focusId && document.getElementById(focusId);
@@ -241,15 +243,24 @@
       };
     }
 
-    function errorText(data, status) {
-      if (data && data.error) return data.error;
-      if (data && data.errors) {
-        var all = [];
-        Object.keys(data.errors).forEach(function (k) { all = all.concat(data.errors[k]); });
-        if (all.length) return all.join(' ');
+    // Pesan gagal simpan. `error`/`errors` hanya dipercaya untuk 422 (penolakan validasi dari
+    // handler); status lain diberi teks sendiri supaya admin tahu langkah berikutnya.
+    function errorText(r) {
+      var data = r.data;
+      if (r.sessionExpired) return 'Sesi login habis. Muat ulang halaman lalu login lagi.';
+      if (r.status === 422) {
+        if (data && data.error) return data.error;
+        if (data && data.errors) {
+          var all = [];
+          Object.keys(data.errors).forEach(function (k) { all = all.concat(data.errors[k]); });
+          if (all.length) return all.join(' ');
+        }
       }
+      if (r.status === 419 || r.status === 403) return 'Sesi formulir kedaluwarsa. Muat ulang halaman lalu coba lagi.';
+      if (r.status === 401) return 'Sesi login habis. Muat ulang halaman lalu login lagi.';
+      if (r.status >= 500) return 'Server error. Coba lagi sebentar.';
       if (data && data.message) return data.message;
-      return 'Gagal menyimpan (status ' + status + '). Muat ulang halaman lalu coba lagi.';
+      return 'Gagal menyimpan (status ' + r.status + '). Muat ulang halaman lalu coba lagi.';
     }
 
     // Untuk panel Preview: schema dari baris saat ini (belum disimpan) sebagai teks JSON, atau
@@ -281,6 +292,10 @@
         body: new URLSearchParams(body),
         credentials: 'same-origin'
       }).then(function (res) {
+        // Sesi habis: middleware auth mengalihkan ke /admin/login, fetch mengikuti dan mendapat HTML.
+        var type = res.headers.get('Content-Type') || '';
+        var expired = (res.redirected && /\/admin\/login/.test(res.url)) || /text\/html/i.test(type);
+        if (expired) return { ok: false, status: res.status, data: null, sessionExpired: true };
         return res.json().then(
           function (data) { return { ok: res.ok, status: res.status, data: data }; },
           function () { return { ok: false, status: res.status, data: null }; }
@@ -288,7 +303,7 @@
       }).then(function (r) {
         if (r.ok && r.data && r.data.redirect) { location.assign(r.data.redirect); return; }
         done();
-        showError(errorText(r.data, r.status));
+        showError(errorText(r));
       }, function () {
         done();
         showError('Server tidak bisa dihubungi. Periksa koneksi lalu coba lagi. Isian di formulir tidak hilang.');
