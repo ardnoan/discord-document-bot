@@ -2963,3 +2963,165 @@ async fn label_and_filename_pattern_length_limits(app: Application) -> laravel::
     );
     Ok(())
 }
+
+// ==================== Admin RPG UI: doc type pages ====================
+
+/// Text inside `<textarea id="{id}" ...>…</textarea>` of a rendered page.
+fn textarea_content(html: &str, id: &str) -> String {
+    let start = html
+        .find(&format!("id=\"{id}\""))
+        .unwrap_or_else(|| panic!("textarea #{id} missing"));
+    let open_end = start + html[start..].find('>').expect("textarea tag end") + 1;
+    let close = open_end + html[open_end..].find("</textarea>").expect("textarea close");
+    html[open_end..close].to_string()
+}
+
+#[laravel::test]
+async fn edit_yaml_hides_filename_template(app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let v1_id = doc_type_id_by_slug("d2p").await?;
+    app.post(&format!("/admin/doc-types/{v1_id}/filename"))
+        .with_session(admin_session())
+        .form(&[("filename_template", "{slug}-{pembuat}-{tanggal}")])
+        .await
+        .assert_redirect_to(&format!("/admin/doc-types/{v1_id}"));
+
+    let page = app
+        .get(&format!("/admin/doc-types/{v1_id}"))
+        .with_session(admin_session())
+        .await;
+    page.assert_ok();
+    let yaml = page
+        .view_data("schema_yaml")
+        .and_then(Value::as_str)
+        .expect("schema_yaml")
+        .to_string();
+    assert!(!yaml.contains("filename_template"), "{yaml}");
+    assert!(yaml.contains("image_rules"), "{yaml}");
+    let html = page.text();
+    let textarea = textarea_content(&html, "schema_text");
+    assert!(!textarea.contains("filename_template"), "{textarea}");
+    // The pattern lives in its own panel.
+    assert!(
+        html.contains("value=\"{slug}-{pembuat}-{tanggal}\""),
+        "pattern input missing"
+    );
+    // Panels in the planned order, with the slots for later tasks.
+    let order = [
+        "id=\"versi\"",
+        "id=\"templates\"",
+        "id=\"editor\"",
+        "id=\"fields-editor\"",
+        "id=\"filename\"",
+        "id=\"preview-panel\"",
+        "id=\"advanced\"",
+    ];
+    let positions: Vec<usize> = order
+        .iter()
+        .map(|m| html.find(m).unwrap_or_else(|| panic!("{m} missing")))
+        .collect();
+    assert!(positions.windows(2).all(|w| w[0] < w[1]), "{positions:?}");
+
+    // Saving the shown YAML (no filename_template) keeps the stored pattern.
+    let resp = app
+        .post(&format!("/admin/doc-types/{v1_id}"))
+        .with_session(admin_session())
+        .form(&update_form(&yaml))
+        .await;
+    assert!(flash_error_of(&resp).is_empty(), "{}", flash_error_of(&resp));
+    assert_eq!(
+        stored_schema(v1_id).await?.filename_template.as_deref(),
+        Some("{slug}-{pembuat}-{tanggal}")
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn edit_page_renders_edge_versions(app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let now = laravel::now();
+    // No family, no templates.
+    let bare_id: i64 = db::table("doc_types")
+        .insert_get_id(
+            values! {
+                slug: "tanpa-keluarga",
+                name: "Tanpa Keluarga",
+                description: Option::<String>::None,
+                output_format: "docx",
+                input_mode: "guided",
+                schema_json: "{}",
+                is_active: false,
+                family: Option::<String>::None,
+                version: 1,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            },
+            "id",
+        )
+        .await?;
+    // Templates whose label is NULL.
+    let null_label_id: i64 = db::table("doc_types")
+        .insert_get_id(
+            values! {
+                slug: "label-null",
+                name: "Label Null",
+                description: "x",
+                output_format: "pdf",
+                input_mode: "free",
+                schema_json: "{}",
+                is_active: true,
+                family: Option::<String>::None,
+                version: 1,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            },
+            "id",
+        )
+        .await?;
+    for (filename, format) in [("lama.typ", "typst"), ("lama.docx", "docx")] {
+        db::table("doc_templates")
+            .insert(values! {
+                doc_type_id: null_label_id,
+                version: 1,
+                filename: filename,
+                format: format,
+                content_bytes: b"#import sys: inputs\n".to_vec(),
+                is_active: true,
+                label: Option::<String>::None,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            })
+            .await?;
+    }
+
+    for id in [bare_id, null_label_id] {
+        let page = app
+            .get(&format!("/admin/doc-types/{id}"))
+            .with_session(admin_session())
+            .await;
+        page.assert_ok();
+        let html = page.text();
+        assert!(html.contains("id=\"fields-editor\""), "doc type {id}");
+        assert!(html.contains("id=\"preview-panel\""), "doc type {id}");
+    }
+    let bare = app
+        .get(&format!("/admin/doc-types/{bare_id}"))
+        .with_session(admin_session())
+        .await;
+    bare.assert_see("tanpa-keluarga").assert_see("Belum ada template");
+    app.get(&format!("/admin/doc-types/{null_label_id}"))
+        .with_session(admin_session())
+        .await
+        .assert_see("lama.typ")
+        .assert_see("value=\"lama\"");
+
+    let list = app
+        .get("/admin/doc-types")
+        .with_session(admin_session())
+        .await;
+    list.assert_ok()
+        .assert_see(&format!("/admin/doc-types/{bare_id}#preview-panel"))
+        .assert_see(&format!("/admin/doc-types/{null_label_id}#preview-panel"))
+        .assert_see("tanpa-keluarga");
+    Ok(())
+}

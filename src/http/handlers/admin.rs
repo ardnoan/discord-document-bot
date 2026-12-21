@@ -744,6 +744,35 @@ pub async fn doc_types_store(session: Session, request: Request) -> laravel::Res
     Ok(Redirect::to(format!("/admin/doc-types/{id}")))
 }
 
+/// YAML for the "Mode lanjutan" textarea: the schema without `filename_template`, which has its
+/// own panel. Saving YAML without that key keeps the stored pattern, so a stale page cannot
+/// overwrite it. An unparsable schema is shown as stored (minus the key when it is a JSON object).
+fn schema_yaml_for_form(schema: Option<&DocSchema>, raw_json: &str) -> String {
+    #[derive(Serialize)]
+    struct FormSchema<'a> {
+        fields: &'a [crate::domain::schema::FieldDef],
+        photo_sections: &'a [crate::domain::schema::PhotoSectionDef],
+        image_rules: &'a crate::domain::schema::ImageRules,
+    }
+    if let Some(s) = schema {
+        let shown = FormSchema {
+            fields: &s.fields,
+            photo_sections: &s.photo_sections,
+            image_rules: &s.image_rules,
+        };
+        if let Ok(yaml) = yaml_serde::to_string(&shown) {
+            return yaml;
+        }
+    }
+    match serde_json::from_str::<serde_json::Value>(raw_json) {
+        Ok(serde_json::Value::Object(mut map)) => {
+            map.remove("filename_template");
+            serde_json::to_string_pretty(&map).unwrap_or_else(|_| raw_json.to_string())
+        }
+        _ => raw_json.to_string(),
+    }
+}
+
 pub async fn doc_types_edit(
     Params(id): Params<i64>,
     Query(query): Query<DocTypeEditQuery>,
@@ -755,10 +784,7 @@ pub async fn doc_types_edit(
         .await?;
 
     let schema = DocSchema::from_json(&doc.schema_json).ok();
-    let schema_yaml = schema
-        .as_ref()
-        .and_then(|s| s.to_yaml().ok())
-        .unwrap_or_else(|| doc.schema_json.clone());
+    let schema_yaml = schema_yaml_for_form(schema.as_ref(), &doc.schema_json);
 
     let mut templates: Vec<AdminTemplateMetaView> = db::table("doc_templates")
         .select(TEMPLATE_META_COLUMNS)

@@ -1,49 +1,56 @@
 {% extends "layouts.admin" %}
-{% block title %}Buat Tipe Dokumen Baru{% endblock %}
+{% block title %}Buat tipe dokumen{% endblock %}
 {% block content %}
   <div class="page-head">
     <div>
-      <h1 class="page-title">Buat Tipe Dokumen Baru</h1>
-      <p class="page-sub">Template minimal siap pakai akan otomatis dibuatkan — Anda bisa langsung upload file Word/Typst setelah menyimpan.</p>
+      <h1 class="page-title">Buat tipe dokumen</h1>
+      <p class="page-sub">Template minimal langsung dibuatkan saat disimpan. Setelah itu Anda bisa upload file Word/Typst atau mengedit template di halaman edit.</p>
     </div>
-    <a class="btn btn-secondary" href="/admin/doc-types">Kembali</a>
+    <a class="btn line" href="/admin/doc-types">Kembali</a>
   </div>
 
-  <div class="card">
-    <form method="POST" action="/admin/doc-types">
-      {{ csrf_field() }}
+  <form method="POST" action="/admin/doc-types">
+    {{ csrf_field() }}
+    <section class="box">
+      <h2>Identitas dokumen</h2>
       <div class="form-grid">
         <div>
-          <label for="slug">Slug (unik, huruf kecil &amp; strip)</label>
-          <input id="slug" name="slug" type="text" required autofocus placeholder="Contoh: berita-acara, uat, laporan-harian">
+          <label for="slug">Slug (unik, huruf kecil dan strip)</label>
+          <input id="slug" name="slug" type="text" class="mono" required autofocus placeholder="berita-acara">
         </div>
         <div>
-          <label for="name">Nama Dokumen</label>
-          <input id="name" name="name" type="text" required placeholder="Contoh: Berita Acara UAT">
+          <label for="name">Nama dokumen</label>
+          <input id="name" name="name" type="text" required placeholder="Berita Acara UAT">
         </div>
         <div>
-          <label for="output_format">Format Output Utama</label>
+          <label for="output_format">Format output</label>
           <select id="output_format" name="output_format">
-            <option value="pdf">PDF (Typst pure-Rust)</option>
-            <option value="docx">DOCX (Microsoft Word)</option>
+            <option value="pdf">PDF (template Typst)</option>
+            <option value="docx">DOCX (template Word)</option>
           </select>
         </div>
         <div>
-          <label for="input_mode">Mode Input Bot</label>
+          <label for="input_mode">Mode input bot</label>
           <select id="input_mode" name="input_mode">
-            <option value="free">Free (Langsung Upload Foto → Create Doc)</option>
-            <option value="guided">Guided (Tanya Metadata + Foto per Bagian)</option>
+            <option value="free">Free: langsung upload foto, lalu Create Doc</option>
+            <option value="guided">Guided: tanya isian dan foto per bagian</option>
           </select>
         </div>
       </div>
+      <label for="description">Deskripsi singkat (opsional)</label>
+      <input id="description" name="description" type="text" placeholder="Tampil ke user saat memilih dokumen di Discord">
+    </section>
 
-      <label for="description">Deskripsi Singkat (opsional)</label>
-      <input id="description" name="description" type="text" placeholder="Keterangan yang ditampilkan ke user saat memilih dokumen di Discord">
-
-      <label for="schema_text">Schema YAML / JSON (opsional — kosongkan jika mode Free tanpa field tambahan)</label>
-      <textarea id="schema_text" name="schema_text" rows="10" class="mono" placeholder="fields: []&#10;photo_sections: []&#10;image_rules:&#10;  max_width_px: 1600&#10;  jpeg_quality: 85&#10;  max_photos_per_doc: 30&#10;filename_template: &quot;{slug}-{pembuat}-{tanggal}-{jam}&quot;"></textarea>
-      <p class="muted" style="margin:6px 0 0;">
-        Tips: variabel pembuat (dari whitelist Discord ID) dan waktu WIB untuk isi template:
+    <section class="box">
+      <h2>Isian dan bagian foto</h2>
+      <p class="hint">Kosongkan untuk mode Free tanpa isian tambahan. Pola nama file diatur di halaman edit setelah disimpan.</p>
+      <details class="advanced">
+        <summary>Mode lanjutan: YAML/JSON</summary>
+        <label for="schema_text">Schema (<code>fields</code>, <code>photo_sections</code>, <code>image_rules</code>)</label>
+        <textarea id="schema_text" name="schema_text" rows="10" class="mono" placeholder="fields: []&#10;photo_sections: []&#10;image_rules:&#10;  max_width_px: 1600&#10;  jpeg_quality: 85&#10;  max_photos_per_doc: 30"></textarea>
+      </details>
+      <p class="hint vars">
+        Variabel pembuat dan waktu WIB untuk isi template:
         <span class="code-chip">{% raw %}{{generated_by}}{% endraw %}</span>
         <span class="code-chip">{% raw %}{{generated_by_id}}{% endraw %}</span>
         <span class="code-chip">{% raw %}{{generated_by_username}}{% endraw %}</span>
@@ -51,23 +58,11 @@
         <span class="code-chip">{% raw %}{{generated_time}}{% endraw %}</span>
         <span class="code-chip">{% raw %}{{generated_at}}{% endraw %}</span>
       </p>
-      <p class="muted" style="margin:6px 0 0;">
-        Placeholder <code>filename_template</code> (nama file):
-        <span class="code-chip">{slug}</span>
-        <span class="code-chip">{versi}</span>
-        <span class="code-chip">{template}</span>
-        <span class="code-chip">{tanggal}</span>
-        <span class="code-chip">{jam}</span>
-        <span class="code-chip">{pembuat}</span>
-        <span class="code-chip">{username}</span>
-        plus kunci isian (<code>fields</code>). Lama: <span class="code-chip">{date}</span> = <code>{tanggal}-{jam}</code>, <span class="code-chip">{date_only}</span> = <code>{tanggal}</code>.
-        Bawaan: <code>{slug}-{tanggal}-{jam}</code>. Pola nama file juga bisa diatur di halaman edit setelah disimpan.
-      </p>
+    </section>
 
-      <div class="row" style="margin-top: 20px;">
-        <button class="btn btn-primary" type="submit">Simpan &amp; Lanjut ke Upload Template</button>
-        <a class="btn btn-secondary" href="/admin/doc-types">Batal</a>
-      </div>
-    </form>
-  </div>
+    <div class="form-actions">
+      <button class="btn" type="submit">Simpan dan lanjut ke template</button>
+      <a class="btn line" href="/admin/doc-types">Batal</a>
+    </div>
+  </form>
 {% endblock %}

@@ -23,12 +23,6 @@
       --f-pixel: "Press Start 2P", ui-monospace, monospace;
       --f-body: "Pixelify Sans", ui-monospace, monospace;
       --f-code: ui-monospace, "Cascadia Mono", Consolas, "Liberation Mono", monospace;
-      /* Nama lama yang masih dipakai style inline halaman tipe dokumen (dirapikan di Task 2). */
-      --text: var(--krem);
-      --muted: var(--abu);
-      --surface-soft: var(--malam);
-      --border-strong: var(--abu-tua);
-      --err-fg: var(--merah);
       color-scheme: dark;
     }
     *, *::before, *::after { box-sizing: border-box; }
@@ -237,28 +231,36 @@
     details > summary { cursor: pointer; color: var(--biru); }
     .err-text { color: var(--merah); margin-top: 6px; }
 
-    /* ---- Nama kelas lama (halaman tipe dokumen, diganti di Task 2) ---- */
-    .card {
-      background: var(--hitam); margin: 4px 4px 30px; padding: 18px 20px 20px;
-      box-shadow: 0 -4px 0 0 var(--krem), 0 4px 0 0 var(--krem), -4px 0 0 0 var(--krem), 4px 0 0 0 var(--krem);
+    /* ---- Tipe dokumen: baris versi & template ---- */
+    .ver { font: 12px/1 var(--f-pixel); color: var(--biru); white-space: nowrap; }
+    .ver.big { font-size: 16px; vertical-align: middle; }
+    .list .ver-title, .list .ver-tags { margin: 0; color: var(--krem); }
+    .ver-title { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
+    .ver-name { font-weight: 600; }
+    .list .ver-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-top: 8px; }
+    .ver-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; max-width: 470px; }
+    .tpl-file { font-family: var(--f-code); font-size: 15px; overflow-wrap: anywhere; }
+    .label-form { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0 0; }
+    .label-form input { flex: 1 1 180px; max-width: 300px; }
+    .sub-title { margin: 26px 0 10px; font: 10px/1.6 var(--f-pixel); color: var(--krem); }
+    .facts { display: flex; flex-wrap: wrap; gap: 10px 30px; margin: 0 0 12px; }
+    .facts dt { color: var(--abu); font-size: 15px; }
+    .facts dd { margin: 2px 0 0; }
+    label.check { display: flex; align-items: center; gap: 8px; font-weight: 400; }
+    .pick-form .row select { flex: 1 1 220px; max-width: 420px; width: auto; }
+    .example { margin: 8px 0 0; color: var(--abu); overflow-wrap: anywhere; }
+    .hint.vars { margin-top: 14px; line-height: 2; }
+    .ph-list { list-style: none; margin: 8px 0 0; padding: 0; color: var(--abu); }
+    .ph-list li { margin: 4px 0; }
+    details.placeholders { margin-top: 10px; }
+    details.advanced > summary {
+      list-style: none; font: 12px/1.6 var(--f-pixel); color: var(--kuning);
     }
-    .card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px 16px; flex-wrap: wrap; margin-bottom: 14px; }
-    .card-title { margin: 0; font: 12px/1.6 var(--f-pixel); color: var(--kuning); }
-    .card-sub { margin: 8px 0 0; color: var(--abu); }
-    .btn-secondary { background: var(--biru); color: #000; text-shadow: none; box-shadow: inset -3px -3px 0 0 var(--biru-tua); }
-    .btn-secondary:hover { color: #000; }
-    .btn-danger { background: var(--merah); box-shadow: inset -3px -3px 0 0 var(--merah-tua); }
-    .btn-sm { padding: 8px 10px 9px; }
-    .badge {
-      display: inline-block; vertical-align: middle; white-space: nowrap;
-      font: 10px/1 var(--f-pixel); text-transform: uppercase;
-      padding: 6px 7px 5px; background: var(--abu-tua); color: var(--krem);
-    }
-    .badge-ok { background: var(--hijau-tua); }
-    .badge-err { background: var(--merah); color: #000; }
-    .badge-warn { background: var(--kuning); color: #000; }
-    .badge-pdf, .badge-docx { background: transparent; box-shadow: inset 0 0 0 2px var(--krem); }
-    .badge-indigo { background: transparent; color: var(--biru); box-shadow: inset 0 0 0 2px var(--biru); }
+    details.advanced > summary::-webkit-details-marker { display: none; }
+    details.advanced > summary::before { content: "▶ "; content: "▶ " / ""; color: var(--rust); }
+    details.advanced[open] > summary::before { content: "▼ "; content: "▼ " / ""; }
+    details.advanced[open] > summary { margin-bottom: 14px; }
+    textarea.mono { resize: vertical; }
 
     /* ---- Layar sempit ---- */
     @media (max-width: 960px) {
@@ -273,11 +275,12 @@
       }
       .main { padding: 22px 16px 44px; }
       .page-title { font-size: 26px; }
-      .box, .card { padding: 14px 14px 16px; }
+      .box { padding: 14px 14px 16px; }
       .stats { gap: 0 14px; }
       .stat { padding: 12px; }
       .stat-val { font-size: 28px; }
       .list > li { grid-template-columns: 1fr; }
+      .ver-actions { justify-content: flex-start; max-width: none; }
     }
     @media (prefers-reduced-motion: reduce) {
       *, *::before, *::after { animation: none !important; transition: none !important; }

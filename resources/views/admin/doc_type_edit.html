@@ -1,152 +1,127 @@
 {% extends "layouts.admin" %}
-{% block title %}Edit {{ doc.name }}{% endblock %}
+{% block title %}Edit {{ doc.name }} v{{ doc.version }}{% endblock %}
 {% block content %}
   <div class="page-head">
     <div>
-      <h1 class="page-title">{{ doc.name }} <span class="code-chip" style="font-size:14px; vertical-align:middle;">v{{ doc.version }}</span> <span class="code-chip" style="font-size:14px; vertical-align:middle;">{{ doc.slug }}</span></h1>
-      <p class="page-sub">
-        Keluarga <span class="code-chip">{{ doc.family or doc.slug }}</span> ·
-        {% if doc.is_active %}<span class="badge badge-ok">Aktif</span>{% else %}<span class="badge badge-err">Nonaktif</span>{% endif %}
-        · Kelola template Word/PDF, editor Typst inline, pola nama file, serta alur input &amp; schema bot.
-      </p>
+      <h1 class="page-title">{{ doc.name }} <span class="ver big">v{{ doc.version }}</span></h1>
+      <p class="page-sub">Atur template, isian, pola nama file, dan lihat contoh dokumen versi ini.</p>
     </div>
-    <div class="row">
-      <form class="inline-form" method="POST" action="/admin/doc-types/{{ doc.id }}/new-version" onsubmit="return confirm('Buat versi baru dari v{{ doc.version }}? Versi baru dibuat nonaktif.')">
-        {{ csrf_field() }}
-        <button class="btn btn-secondary" type="submit">Buat versi baru</button>
-      </form>
-      <a class="btn btn-secondary" href="/admin/doc-types">Kembali</a>
-    </div>
+    <a class="btn line" href="/admin/doc-types">Kembali</a>
   </div>
 
-  <div class="card">
-    <div class="card-head">
-      <div>
-        <h2 class="card-title">1. Upload &amp; Kelola Template (.typ atau .docx)</h2>
-        <p class="card-sub">
-          Variabel pembuat otomatis dari <strong>whitelist Discord ID</strong>:
-          <span class="code-chip">{% raw %}{{generated_by}}{% endraw %}</span>
-          <span class="code-chip">{% raw %}{{generated_by_id}}{% endraw %}</span>
-          <span class="code-chip">{% raw %}{{generated_by_username}}{% endraw %}</span>
-          <span class="code-chip">{% raw %}{{generated_by_role}}{% endraw %}</span>
-          <span class="code-chip">{% raw %}{{generated_date}}{% endraw %}</span>
-          <span class="code-chip">{% raw %}{{generated_time}}{% endraw %}</span>
-          <span class="code-chip">{% raw %}{{generated_at}}{% endraw %}</span>
-          (waktu WIB: <code>21/12/2026</code>, <code>14:19</code>, <code>21/12/2026 14:19 WIB</code>)
-        </p>
+  <section class="box" id="versi" aria-labelledby="versi-h">
+    <div class="box-head">
+      <h2 id="versi-h">Info versi</h2>
+      <div class="row">
+        <a class="btn small secondary" href="#preview-panel">Preview</a>
+        <form class="inline-form" method="POST" action="/admin/doc-types/{{ doc.id }}/new-version" onsubmit="return confirm('Buat versi baru dari v{{ doc.version }}? Versi baru dibuat nonaktif.')">
+          {{ csrf_field() }}
+          <button class="btn small" type="submit">Buat versi baru</button>
+        </form>
       </div>
     </div>
+    <dl class="facts">
+      <div><dt>Keluarga</dt><dd><span class="code-chip">{{ doc.family or doc.slug }}</span></dd></div>
+      <div><dt>Slug</dt><dd><span class="code-chip">{{ doc.slug }}</span></dd></div>
+      <div><dt>Status</dt><dd>{% if doc.is_active %}<span class="tag on">Aktif</span>{% else %}<span class="tag off">Nonaktif</span>{% endif %}</dd></div>
+      <div><dt>Output</dt><dd><span class="tag line">{% if doc.output_format == 'pdf' %}PDF{% else %}DOCX{% endif %}</span></dd></div>
+      <div><dt>Mode input</dt><dd><span class="tag info">{% if doc.input_mode == 'free' %}Free{% else %}Guided{% endif %}</span></dd></div>
+    </dl>
+    {% if doc.description %}<p class="hint">{{ doc.description }}</p>{% endif %}
+  </section>
 
-    <p class="muted" style="margin-top:0;">
-      • <strong>.docx (Word):</strong> edit desain bebas di Microsoft Word / Google Docs, gunakan blok <code>{% raw %}{{#photos}} [gambar dummy] {{/photos}}{% endraw %}</code> (atau <code>{% raw %}{{#section:KEY}}{% endraw %}</code>).<br>
-      • <strong>.typ (PDF Typst):</strong> upload file <code>.typ</code> atau edit langsung di editor inline bawah (baca via <code>inputs.generated_by</code>, <code>inputs.creator.name</code>, <code>inputs.photos</code>).
-    </p>
-    <p class="muted" style="margin-top:0;">
+  <section class="box" id="templates" aria-labelledby="templates-h">
+    <h2 id="templates-h">Template</h2>
+    <p class="hint">
       Satu versi boleh punya beberapa template aktif; user memilihnya di menu <code>/start</code>.
-      Upload dengan <strong>label yang sama</strong> mengganti template aktif berlabel itu; isi label lain untuk menambah template.
-      Label kosong = nama file tanpa ekstensi.
+      Upload dengan label yang sama mengganti template aktif berlabel itu, label lain menambah template baru.
+      Label kosong berarti nama file tanpa ekstensi.
     </p>
-    <form method="POST" action="/admin/doc-types/{{ doc.id }}/templates" enctype="multipart/form-data">
+    <form class="upload" method="POST" action="/admin/doc-types/{{ doc.id }}/templates" enctype="multipart/form-data">
       {{ csrf_field() }}
-      <div class="row" style="background:var(--surface-soft); border:1px dashed var(--border-strong); padding:14px; border-radius:10px;">
-        <input type="file" name="template_file" accept=".typ,.docx" required style="max-width:340px;">
-        <input type="text" name="label" value="{{ upload_label }}" placeholder="Label (kosong = nama file)" maxlength="100" style="max-width:260px;" aria-label="Label template">
-        <label style="display:inline-flex; align-items:center; gap:6px; margin:0; font-weight:500;">
-          <input type="checkbox" name="sync_format" value="1" checked>
-          Otomatis sesuaikan format output ke file ini
-        </label>
-        <button class="btn btn-primary" type="submit">Upload &amp; Aktifkan</button>
+      <div class="form-grid">
+        <div>
+          <label for="template_file">File template (<code>.typ</code> atau <code>.docx</code>)</label>
+          <input id="template_file" type="file" name="template_file" accept=".typ,.docx" required>
+        </div>
+        <div>
+          <label for="upload_label">Label</label>
+          <input id="upload_label" type="text" name="label" value="{{ upload_label }}" placeholder="Kosong = nama file" maxlength="100">
+        </div>
+      </div>
+      <label class="check">
+        <input type="checkbox" name="sync_format" value="1" checked>
+        Sesuaikan format output ke file ini
+      </label>
+      <div class="form-actions">
+        <button class="btn" type="submit">Upload dan aktifkan</button>
       </div>
     </form>
 
-    <h3 style="margin: 22px 0 12px; font-size:14px; font-weight:650;">Riwayat Versi Template</h3>
+    <h3 class="sub-title">Daftar template</h3>
     {% if templates %}
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Format</th>
-              <th>Versi</th>
-              <th>Label</th>
-              <th>Nama File</th>
-              <th>Status</th>
-              <th style="text-align:right;">Aksi</th>
-            </tr>
-          </thead>
-          <tbody>
-            {% for t in templates %}
-              <tr>
-                <td>
-                  {% if t.format == 'typst' %}
-                    <span class="badge badge-pdf">Typst (PDF)</span>
-                  {% else %}
-                    <span class="badge badge-docx">Word (DOCX)</span>
-                  {% endif %}
-                </td>
-                <td><span class="code-chip">v{{ t.version }}</span></td>
-                <td>
-                  <form class="inline-form" method="POST" action="/admin/templates/{{ t.id }}/label">
-                    {{ csrf_field() }}
-                    <input type="text" name="label" value="{{ t.label }}" maxlength="100" style="max-width:220px;" aria-label="Label template {{ t.filename }}">
-                    <button class="btn btn-sm btn-secondary" type="submit">Simpan</button>
-                  </form>
-                </td>
-                <td style="font-weight:500;">{{ t.filename }}</td>
-                <td>
-                  {% if t.is_active %}
-                    <span class="badge badge-ok">Aktif</span>
-                  {% else %}
-                    <span class="badge">Nonaktif</span>
-                  {% endif %}
-                </td>
-                <td>
-                  <div class="row" style="justify-content:flex-end;">
-                    <a class="btn btn-sm btn-secondary" href="/admin/templates/{{ t.id }}/download">Download</a>
-                    {% if t.format == 'typst' %}
-                      <a class="btn btn-sm btn-secondary" href="/admin/doc-types/{{ doc.id }}?template={{ t.id }}#editor">Edit</a>
-                    {% endif %}
-                    <form class="inline-form" method="POST" action="/admin/templates/{{ t.id }}/toggle">
-                      {{ csrf_field() }}
-                      {% if t.is_active %}
-                        <button class="btn btn-sm btn-secondary" type="submit">Nonaktifkan</button>
-                      {% else %}
-                        <button class="btn btn-sm btn-primary" type="submit">Aktifkan</button>
-                      {% endif %}
-                    </form>
-                    {% if not t.is_active %}
-                      <form class="inline-form" method="POST" action="/admin/templates/{{ t.id }}/delete" onsubmit="return confirm('Hapus versi template ini?')">
-                        {{ csrf_field() }}
-                        <button class="btn btn-sm btn-danger" type="submit">Hapus</button>
-                      </form>
-                    {% endif %}
-                  </div>
-                </td>
-              </tr>
-            {% endfor %}
-          </tbody>
-        </table>
-      </div>
+      <ul class="list tpl-list">
+        {% for t in templates %}
+          <li>
+            <div class="tpl-main">
+              <p class="ver-title">
+                <span class="tag line">{% if t.format == 'typst' %}Typst{% else %}Word{% endif %}</span>
+                <span class="ver">v{{ t.version }}</span>
+                <span class="tpl-file">{{ t.filename }}</span>
+                {% if t.is_active %}<span class="tag on">Aktif</span>{% else %}<span class="tag off">Nonaktif</span>{% endif %}
+              </p>
+              <form class="label-form" method="POST" action="/admin/templates/{{ t.id }}/label">
+                {{ csrf_field() }}
+                <input type="text" name="label" value="{{ t.label }}" maxlength="100" aria-label="Label template {{ t.filename }}">
+                <button class="btn small secondary" type="submit">Simpan label</button>
+              </form>
+            </div>
+            <div class="ver-actions">
+              <a class="btn small line" href="/admin/templates/{{ t.id }}/download">Unduh</a>
+              {% if t.format == 'typst' %}
+                <a class="btn small line" href="/admin/doc-types/{{ doc.id }}?template={{ t.id }}#editor">Edit</a>
+              {% endif %}
+              <form class="inline-form" method="POST" action="/admin/templates/{{ t.id }}/toggle">
+                {{ csrf_field() }}
+                {% if t.is_active %}
+                  <button class="btn small line" type="submit">Nonaktifkan</button>
+                {% else %}
+                  <button class="btn small" type="submit">Aktifkan</button>
+                {% endif %}
+              </form>
+              {% if not t.is_active %}
+                <form class="inline-form" method="POST" action="/admin/templates/{{ t.id }}/delete" onsubmit="return confirm('Hapus versi template ini?')">
+                  {{ csrf_field() }}
+                  <button class="btn small danger" type="submit">Hapus</button>
+                </form>
+              {% endif %}
+            </div>
+          </li>
+        {% endfor %}
+      </ul>
     {% else %}
-      <p class="muted">Belum ada template yang diunggah untuk tipe dokumen ini.</p>
+      <p class="empty">Belum ada template untuk versi ini. Upload file di atas atau simpan dari editor Typst di bawah.</p>
     {% endif %}
-  </div>
+  </section>
 
-  <div class="card" id="editor">
-    <div class="card-head">
-      <div>
-        <h2 class="card-title">2. Editor Inline Template PDF (Typst)</h2>
-        <p class="card-sub">Ubah margin, tinggi gambar (<code>height: 82mm</code> ≈ 3 gambar/halaman), atau tampilkan nama pembuat dengan <code>#inputs.generated_by</code> dan waktu dengan <code>#inputs.generated_date #inputs.generated_time WIB</code>.</p>
-      </div>
-    </div>
+  <section class="box" id="editor" aria-labelledby="editor-h">
+    <h2 id="editor-h">Editor Typst</h2>
+    <p class="hint">
+      Ubah margin atau tinggi gambar (<code>height: 82mm</code> kira-kira 3 gambar per halaman).
+      Data tersedia lewat <code>inputs</code>: <code>inputs.generated_by</code>, <code>inputs.creator.name</code>,
+      <code>inputs.generated_date</code>, <code>inputs.generated_time</code>, <code>inputs.photos</code>.
+    </p>
     {% if typst_templates %}
-      <form method="GET" action="/admin/doc-types/{{ doc.id }}#editor" class="row" style="margin-bottom:12px;">
-        <label for="edit_template" style="margin:0;">Template yang diedit</label>
-        <select id="edit_template" name="template" style="max-width:360px;" onchange="this.form.submit()">
-          {% for t in typst_templates %}
-            <option value="{{ t.id }}" {% if t.id == editor_template_id %}selected{% endif %}>{{ t.label }} · v{{ t.version }}{% if not t.is_active %} (nonaktif){% endif %}</option>
-          {% endfor %}
-        </select>
-        <button class="btn btn-sm btn-secondary" type="submit">Muat</button>
+      <form method="GET" action="/admin/doc-types/{{ doc.id }}#editor" class="pick-form">
+        <label for="edit_template">Template yang diedit</label>
+        <div class="row">
+          <select id="edit_template" name="template" onchange="this.form.submit()">
+            {% for t in typst_templates %}
+              <option value="{{ t.id }}" {% if t.id == editor_template_id %}selected{% endif %}>{{ t.label }} · v{{ t.version }}{% if not t.is_active %} (nonaktif){% endif %}</option>
+            {% endfor %}
+          </select>
+          <button class="btn small line" type="submit">Muat</button>
+        </div>
       </form>
     {% endif %}
     <form method="POST" action="/admin/doc-types/{{ doc.id }}/templates/typst">
@@ -154,92 +129,102 @@
       {% if editor_template_id %}<input type="hidden" name="template_id" value="{{ editor_template_id }}">{% endif %}
       <div class="form-grid">
         <div>
-          <label for="typ_label">Label Template</label>
+          <label for="typ_label">Label template</label>
           <input id="typ_label" name="label" type="text" value="{{ editor_label }}" maxlength="100" placeholder="Kosong = nama file">
         </div>
         <div>
-          <label for="typ_filename">Nama File Template</label>
-          <input id="typ_filename" name="filename" type="text" value="{{ editor_filename }}" placeholder="{{ doc.slug }}.typ">
+          <label for="typ_filename">Nama file template</label>
+          <input id="typ_filename" name="filename" type="text" class="mono" value="{{ editor_filename }}" placeholder="{{ doc.slug }}.typ">
         </div>
       </div>
-      <p class="muted" style="margin:6px 0 0;">Label sama = mengganti template ini. Label lain = menambah template aktif baru.</p>
+      <p class="hint">Label sama mengganti template ini. Label lain menambah template aktif baru.</p>
       <label for="typst_source">Source Typst (<code>.typ</code>)</label>
-      <textarea id="typst_source" name="typst_source" rows="15" class="mono" required>{{ editor_source }}</textarea>
-      <div style="margin-top: 14px;">
-        <button class="btn btn-primary" type="submit">Simpan &amp; Aktifkan Versi Baru</button>
+      <textarea id="typst_source" name="typst_source" rows="16" class="mono" spellcheck="false" required>{{ editor_source }}</textarea>
+      <div class="form-actions">
+        <button class="btn" type="submit">Simpan dan aktifkan versi baru</button>
       </div>
     </form>
-  </div>
+  </section>
 
-  <div class="card">
-    <div class="card-head">
-      <div>
-        <h2 class="card-title">3. Pola Nama File</h2>
-        <p class="card-sub">Nama file dokumen yang dikirim bot. Karakter selain huruf, angka, <code>-</code>, <code>_</code> diganti <code>-</code>. Kosongkan untuk kembali ke bawaan <code>{{ "{slug}-{tanggal}-{jam}" }}</code>.</p>
-      </div>
-    </div>
+  <section class="box" id="fields-editor" aria-labelledby="fields-h">
+    <h2 id="fields-h">Isian dan bagian foto</h2>
+    <p class="hint">Isian, bagian foto, dan aturan gambar untuk sementara diubah lewat <a href="#advanced">Mode lanjutan: YAML/JSON</a> di bagian bawah.</p>
+  </section>
+
+  <section class="box" id="filename" aria-labelledby="filename-h">
+    <h2 id="filename-h">Pola nama file</h2>
+    <p class="hint">Nama file dokumen yang dikirim bot. Karakter selain huruf, angka, <code>-</code>, dan <code>_</code> diganti <code>-</code>. Kosongkan untuk kembali ke bawaan <code>{{ "{slug}-{tanggal}-{jam}" }}</code>.</p>
     <form method="POST" action="/admin/doc-types/{{ doc.id }}/filename">
       {{ csrf_field() }}
       <label for="filename_template">Pola</label>
       <input id="filename_template" name="filename_template" type="text" class="mono" value="{{ filename_pattern }}" maxlength="200">
-      <p class="muted" style="margin:6px 0 0;">
-        Contoh hasil sekarang (WIB): <span class="code-chip">{{ filename_example }}</span>
-      </p>
-      <p class="muted" style="margin:6px 0 0;">
-        Placeholder:
-        {% for p in filename_placeholders %}
-          <span class="code-chip" title="{{ p.description }}">{{ p.name }}</span>
-        {% endfor %}
-      </p>
-      <ul class="muted" style="margin:6px 0 0; font-size:12.5px;">
-        {% for p in filename_placeholders %}
-          <li><code>{{ p.name }}</code> — {{ p.description }}</li>
-        {% endfor %}
-      </ul>
-      <div style="margin-top: 14px;">
-        <button class="btn btn-primary" type="submit">Simpan Pola Nama File</button>
+      <p class="example">Contoh hasil sekarang (WIB): <span class="code-chip">{{ filename_example }}</span></p>
+      <details class="placeholders">
+        <summary>Placeholder yang bisa dipakai ({{ filename_placeholders | length }})</summary>
+        <ul class="ph-list">
+          {% for p in filename_placeholders %}
+            <li><span class="code-chip">{{ p.name }}</span> {{ p.description }}</li>
+          {% endfor %}
+        </ul>
+      </details>
+      <div class="form-actions">
+        <button class="btn" type="submit">Simpan pola nama file</button>
       </div>
     </form>
-  </div>
+  </section>
 
-  <div class="card">
-    <div class="card-head">
-      <div>
-        <h2 class="card-title">4. Pengaturan Alur &amp; Schema (YAML / JSON)</h2>
-        <p class="card-sub">Mode <strong>Free</strong>: langsung upload foto → Create Doc. Mode <strong>Guided</strong>: tanya metadata &amp; section foto.</p>
-      </div>
-    </div>
-    <form method="POST" action="/admin/doc-types/{{ doc.id }}">
-      {{ csrf_field() }}
-      <div class="form-grid">
-        <div>
-          <label for="name">Nama Dokumen</label>
-          <input id="name" name="name" type="text" required value="{{ doc.name }}">
+  <section class="box" id="preview-panel" aria-labelledby="preview-h">
+    <h2 id="preview-h">Preview</h2>
+    <p class="hint">Dokumen contoh dari versi ini akan tampil di sini.</p>
+  </section>
+
+  <section class="box" id="advanced">
+    <details class="advanced">
+      <summary>Mode lanjutan: YAML/JSON</summary>
+      <p class="hint">Mode <strong>Free</strong>: user langsung upload foto lalu Create Doc. Mode <strong>Guided</strong>: bot menanyakan isian dan foto per bagian. Pola nama file tidak ada di sini; atur di panel Pola nama file.</p>
+      <form method="POST" action="/admin/doc-types/{{ doc.id }}">
+        {{ csrf_field() }}
+        <div class="form-grid">
+          <div>
+            <label for="name">Nama dokumen</label>
+            <input id="name" name="name" type="text" required value="{{ doc.name }}">
+          </div>
+          <div>
+            <label for="output_format">Format output</label>
+            <select id="output_format" name="output_format">
+              <option value="pdf" {% if doc.output_format == 'pdf' %}selected{% endif %}>PDF (template Typst)</option>
+              <option value="docx" {% if doc.output_format == 'docx' %}selected{% endif %}>DOCX (template Word)</option>
+            </select>
+          </div>
+          <div>
+            <label for="input_mode">Mode input bot</label>
+            <select id="input_mode" name="input_mode">
+              <option value="free" {% if doc.input_mode == 'free' %}selected{% endif %}>Free: langsung upload foto</option>
+              <option value="guided" {% if doc.input_mode == 'guided' %}selected{% endif %}>Guided: isian dan foto per bagian</option>
+            </select>
+          </div>
+          <div>
+            <label for="description">Deskripsi</label>
+            <input id="description" name="description" type="text" value="{{ doc.description or '' }}">
+          </div>
         </div>
-        <div>
-          <label for="output_format">Format Output Aktif</label>
-          <select id="output_format" name="output_format">
-            <option value="pdf" {% if doc.output_format == 'pdf' %}selected{% endif %}>PDF (Typst .typ)</option>
-            <option value="docx" {% if doc.output_format == 'docx' %}selected{% endif %}>DOCX (Word .docx)</option>
-          </select>
+        <label for="schema_text">Schema (<code>fields</code>, <code>photo_sections</code>, <code>image_rules</code>)</label>
+        <textarea id="schema_text" name="schema_text" rows="14" class="mono" spellcheck="false" required>{{ schema_yaml }}</textarea>
+        <div class="form-actions">
+          <button class="btn" type="submit">Simpan perubahan</button>
         </div>
-        <div>
-          <label for="input_mode">Mode Input Bot</label>
-          <select id="input_mode" name="input_mode">
-            <option value="free" {% if doc.input_mode == 'free' %}selected{% endif %}>Free (Langsung Upload Foto)</option>
-            <option value="guided" {% if doc.input_mode == 'guided' %}selected{% endif %}>Guided (Metadata + Section Foto)</option>
-          </select>
-        </div>
-        <div>
-          <label for="description">Deskripsi</label>
-          <input id="description" name="description" type="text" value="{{ doc.description or '' }}">
-        </div>
-      </div>
-      <label for="schema_text">Schema YAML / JSON (<code>fields</code>, <code>photo_sections</code>, <code>image_rules</code>, <code>filename_template</code>)</label>
-      <textarea id="schema_text" name="schema_text" rows="12" class="mono" required>{{ schema_yaml }}</textarea>
-      <div style="margin-top: 14px;">
-        <button class="btn btn-primary" type="submit">Simpan Perubahan</button>
-      </div>
-    </form>
-  </div>
+      </form>
+      <p class="hint vars">
+        Variabel pembuat dan waktu WIB untuk template Word:
+        <span class="code-chip">{% raw %}{{generated_by}}{% endraw %}</span>
+        <span class="code-chip">{% raw %}{{generated_by_id}}{% endraw %}</span>
+        <span class="code-chip">{% raw %}{{generated_by_username}}{% endraw %}</span>
+        <span class="code-chip">{% raw %}{{generated_by_role}}{% endraw %}</span>
+        <span class="code-chip">{% raw %}{{generated_date}}{% endraw %}</span>
+        <span class="code-chip">{% raw %}{{generated_time}}{% endraw %}</span>
+        <span class="code-chip">{% raw %}{{generated_at}}{% endraw %}</span>.
+        Foto: blok <code>{% raw %}{{#photos}} … {{/photos}}{% endraw %}</code> atau <code>{% raw %}{{#section:KEY}}{% endraw %}</code>.
+      </p>
+    </details>
+  </section>
 {% endblock %}
