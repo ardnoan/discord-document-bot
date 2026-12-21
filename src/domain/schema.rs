@@ -1,9 +1,24 @@
 use std::collections::{BTreeMap, HashSet};
 
-use chrono::Utc;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::domain::clock::DocTimestamp;
+
+/// Pola nama file bawaan kalau schema tidak menentukan `filename_template`.
+pub const DEFAULT_FILENAME_TEMPLATE: &str = "{slug}-{tanggal}-{jam}";
+
+/// Nilai placeholder nama file yang tidak berasal dari isian dokumen.
+#[derive(Debug, Clone, Copy)]
+pub struct FilenameVars<'a> {
+    pub slug: &'a str,
+    pub versi: i32,
+    pub template: &'a str,
+    pub ts: &'a DocTimestamp,
+    pub pembuat: &'a str,
+    pub username: &'a str,
+}
 
 #[derive(Debug, Error)]
 pub enum SchemaError {
@@ -252,19 +267,30 @@ impl DocSchema {
         self.photo_sections.iter().find(|s| s.key == key)
     }
 
-    /// Build a safe output filename from `filename_template` (or default `{slug}-{date}`).
+    /// Build a safe output filename from `filename_template` (default `{slug}-{tanggal}-{jam}`).
+    ///
+    /// Placeholder: `{slug}` `{versi}` `{template}` `{tanggal}` `{jam}` `{pembuat}`
+    /// `{username}`, `{date}` lama (= `{tanggal}-{jam}`), plus kunci isian dokumen.
     pub fn render_filename(
         &self,
-        slug: &str,
+        vars: &FilenameVars,
         fields: &BTreeMap<String, String>,
         ext: &str,
     ) -> String {
         let tpl = self
             .filename_template
             .as_deref()
-            .unwrap_or("{slug}-{date}");
-        let date_str = Utc::now().format("%Y%m%d-%H%M").to_string();
-        let mut out = tpl.replace("{slug}", slug).replace("{date}", &date_str);
+            .unwrap_or(DEFAULT_FILENAME_TEMPLATE);
+        let date_str = format!("{}-{}", vars.ts.date_file, vars.ts.time_file);
+        let mut out = tpl
+            .replace("{slug}", vars.slug)
+            .replace("{versi}", &vars.versi.to_string())
+            .replace("{template}", vars.template)
+            .replace("{tanggal}", &vars.ts.date_file)
+            .replace("{jam}", &vars.ts.time_file)
+            .replace("{pembuat}", vars.pembuat)
+            .replace("{username}", vars.username)
+            .replace("{date}", &date_str);
         for (k, v) in fields {
             out = out.replace(&format!("{{{k}}}"), v);
         }
@@ -287,7 +313,7 @@ impl DocSchema {
             .trim_matches('-')
             .to_string();
         let final_base = if base.is_empty() {
-            format!("{slug}-{date_str}")
+            format!("{}-{date_str}", vars.slug)
         } else {
             base
         };
@@ -333,6 +359,7 @@ pub fn validate_key(key: &str, kind: &str) -> Result<(), SchemaError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::clock::wib_timestamp;
 
     #[test]
     fn parses_yaml_portable_config() {
@@ -378,7 +405,72 @@ photo_sections:
         };
         let mut fields = BTreeMap::new();
         fields.insert("project_name".into(), "Billing API / v2.1!".into());
-        let name = schema.render_filename("d2p", &fields, "pdf");
+        let ts = sample_ts();
+        let name = schema.render_filename(&sample_vars("d2p", &ts), &fields, "pdf");
         assert_eq!(name, "d2p-Billing-API-v2-1.pdf");
+    }
+
+    fn sample_ts() -> DocTimestamp {
+        use chrono::TimeZone;
+        let utc = chrono::Utc.with_ymd_and_hms(2026, 12, 21, 7, 19, 0);
+        wib_timestamp(utc.unwrap())
+    }
+
+    fn sample_vars<'a>(slug: &'a str, ts: &'a DocTimestamp) -> FilenameVars<'a> {
+        FilenameVars {
+            slug,
+            versi: 1,
+            template: "d2p_starter.typ",
+            ts,
+            pembuat: "Ardi Noan",
+            username: "ardi",
+        }
+    }
+
+    #[test]
+    fn filename_placeholders_render() {
+        let ts = sample_ts();
+        let fields = BTreeMap::new();
+
+        let schema = DocSchema {
+            filename_template: Some("{slug}-v{versi}-{template}-{tanggal}-{jam}-{pembuat}".into()),
+            ..Default::default()
+        };
+        let vars = FilenameVars {
+            slug: "d2p-v2",
+            versi: 2,
+            template: "Nama + tanggal",
+            ts: &ts,
+            pembuat: "Ardi Noan",
+            username: "ardi",
+        };
+        assert_eq!(
+            schema.render_filename(&vars, &fields, "pdf"),
+            "d2p-v2-v2-Nama-tanggal-21-12-2026-14-19-Ardi-Noan.pdf"
+        );
+
+        let legacy = DocSchema {
+            filename_template: Some("{date}".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            legacy.render_filename(&sample_vars("d2p", &ts), &fields, "pdf"),
+            "21-12-2026-14-19.pdf"
+        );
+
+        let user = DocSchema {
+            filename_template: Some("{username}-{date}".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            user.render_filename(&sample_vars("d2p", &ts), &fields, "pdf"),
+            "ardi-21-12-2026-14-19.pdf"
+        );
+
+        let default = DocSchema::default();
+        assert_eq!(
+            default.render_filename(&sample_vars("d2p", &ts), &fields, "pdf"),
+            "d2p-21-12-2026-14-19.pdf"
+        );
     }
 }

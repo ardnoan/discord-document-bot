@@ -6,7 +6,8 @@ use laravel::Result;
 use laravel::db::{self, col, values};
 use serde::{Deserialize, Serialize};
 
-use crate::domain::schema::{DocSchema, OutputFormat};
+use crate::domain::clock::wib_timestamp;
+use crate::domain::schema::{DocSchema, FilenameVars, OutputFormat};
 use crate::services::discord::DiscordClient;
 use crate::services::docx_gen::render_docx;
 use crate::services::image_proc::process_image;
@@ -311,12 +312,13 @@ pub async fn generate_document_for_session(
         }
     }
 
-    let now_utc = Utc::now();
+    let ts = wib_timestamp(Utc::now());
     let ctx = DocumentRenderContext {
         doc_name: doc_type.name.clone(),
         doc_slug: doc_type.slug.clone(),
-        generated_at: now_utc.format("%Y-%m-%d %H:%M UTC").to_string(),
-        generated_date: now_utc.format("%Y-%m-%d").to_string(),
+        generated_at: ts.display(),
+        generated_date: ts.date_display.clone(),
+        generated_time: ts.time_display.clone(),
         generated_by: creator.display_name.clone(),
         creator: creator.clone(),
         fields: fields.clone(),
@@ -324,6 +326,9 @@ pub async fn generate_document_for_session(
         photos: rendered_photos,
         sections,
     };
+
+    // Sampai kolom versi/label ada (Task 2): versi = 1, template = nama file template.
+    let template_name = template.filename.clone();
 
     // 4. Document render (PDF Typst or DOCX XML ZIP)
     let t_render = Instant::now();
@@ -364,10 +369,15 @@ pub async fn generate_document_for_session(
     filename_fields
         .entry("username".into())
         .or_insert_with(|| creator.username.clone());
-    filename_fields
-        .entry("date_only".into())
-        .or_insert_with(|| now_utc.format("%Y%m%d").to_string());
-    let filename = schema.render_filename(&doc_type.slug, &filename_fields, format.extension());
+    let filename_vars = FilenameVars {
+        slug: &doc_type.slug,
+        versi: 1,
+        template: &template_name,
+        ts: &ts,
+        pembuat: &creator.display_name,
+        username: &creator.username,
+    };
+    let filename = schema.render_filename(&filename_vars, &filename_fields, format.extension());
 
     tracing::info!(
         session_id = session.id,

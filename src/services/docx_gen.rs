@@ -13,7 +13,8 @@ use crate::services::typst_gen::{DocumentRenderContext, RenderPhotoItem};
 /// Pure-Rust DOCX template renderer.
 ///
 /// Supported placeholders in Word `.docx` templates:
-/// - Scalar text: `{{doc_name}}`, `{{doc_slug}}`, `{{generated_at}}`, `{{generated_by}}`,
+/// - Scalar text: `{{doc_name}}`, `{{doc_slug}}`, `{{generated_at}}`, `{{generated_date}}`,
+///   `{{generated_time}}`, `{{generated_by}}`,
 ///   and any metadata field key like `{{project_name}}`, `{{release_version}}`, etc.
 /// - Repeating photo block (all photos): `{{#photos}} ... {{/photos}}`
 /// - Repeating photo block (per section): `{{#section:KEY}} ... {{/section:KEY}}`
@@ -45,6 +46,7 @@ pub fn render_docx(template_bytes: &[u8], ctx: &DocumentRenderContext) -> Result
     scalars.insert("doc_slug".into(), ctx.doc_slug.clone());
     scalars.insert("generated_at".into(), ctx.generated_at.clone());
     scalars.insert("generated_date".into(), ctx.generated_date.clone());
+    scalars.insert("generated_time".into(), ctx.generated_time.clone());
     scalars.insert("generated_by".into(), ctx.generated_by.clone());
     scalars.insert("generated_by_name".into(), ctx.creator.display_name.clone());
     scalars.insert("generated_by_id".into(), ctx.creator.discord_id.clone());
@@ -495,8 +497,9 @@ mod tests {
         let ctx = DocumentRenderContext {
             doc_name: "D2P (Document to Production)".into(),
             doc_slug: "d2p".into(),
-            generated_at: "2026-12-19 07:00 UTC".into(),
-            generated_date: "2026-12-19".into(),
+            generated_at: "19/12/2026 14:00 WIB".into(),
+            generated_date: "19/12/2026".into(),
+            generated_time: "14:00".into(),
             generated_by: "Ani Wijaya".into(),
             creator: crate::services::typst_gen::CreatorInfo {
                 discord_id: "123456789".into(),
@@ -594,8 +597,9 @@ mod tests {
         let ctx = DocumentRenderContext {
             doc_name: "Custom Doc".into(),
             doc_slug: "custom".into(),
-            generated_at: "2026-12-19 07:00 UTC".into(),
-            generated_date: "2026-12-19".into(),
+            generated_at: "19/12/2026 14:00 WIB".into(),
+            generated_date: "19/12/2026".into(),
+            generated_time: "14:00".into(),
             generated_by: "Budi Santoso".into(),
             creator: crate::services::typst_gen::CreatorInfo {
                 discord_id: "809545341077946398".into(),

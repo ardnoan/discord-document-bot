@@ -3,7 +3,7 @@ name: "D2P (Document to Production)"
 description: "Upload foto evidence lalu Create Doc untuk menghasilkan dokumen D2P bersih."
 output_format: pdf
 input_mode: free
-filename_template: "{slug}-{date}"
+filename_template: "{slug}-{tanggal}-{jam}"
 
 fields: []
 photo_sections: []

@@ -44,6 +44,7 @@ pub struct DocumentRenderContext {
     pub doc_slug: String,
     pub generated_at: String,
     pub generated_date: String,
+    pub generated_time: String,
     pub generated_by: String,
     pub creator: CreatorInfo,
     pub fields: BTreeMap<String, String>,
@@ -128,6 +129,7 @@ pub fn render_typst_pdf(template_source: &str, ctx: &DocumentRenderContext) -> R
     inputs.insert("doc_slug".into(), ctx.doc_slug.clone().into_value());
     inputs.insert("generated_at".into(), ctx.generated_at.clone().into_value());
     inputs.insert("generated_date".into(), ctx.generated_date.clone().into_value());
+    inputs.insert("generated_time".into(), ctx.generated_time.clone().into_value());
     inputs.insert("generated_by".into(), ctx.generated_by.clone().into_value());
     inputs.insert("generated_by_name".into(), ctx.generated_by.clone().into_value());
     inputs.insert("generated_by_id".into(), ctx.creator.discord_id.clone().into_value());
@@ -181,8 +183,9 @@ mod tests {
         let ctx = DocumentRenderContext {
             doc_name: "D2P (Document to Production)".into(),
             doc_slug: "d2p".into(),
-            generated_at: "2026-12-19 07:00 UTC".into(),
-            generated_date: "2026-12-19".into(),
+            generated_at: "19/12/2026 14:00 WIB".into(),
+            generated_date: "19/12/2026".into(),
+            generated_time: "14:00".into(),
             generated_by: "Budi Santoso".into(),
             creator: CreatorInfo {
                 discord_id: "809545341077946398".into(),
