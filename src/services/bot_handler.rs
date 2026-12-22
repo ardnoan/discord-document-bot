@@ -2101,14 +2101,21 @@ mod tests {
             ),
             (
                 false,
-                RenderTimeouts { slot: long, render: Duration::from_millis(1) },
+                RenderTimeouts { slot: long, render: Duration::from_millis(100) },
                 render_limit::RENDER_TIMEOUT_MESSAGE,
             ),
         ] {
             let slots: Vec<_> = std::iter::from_fn(|| busy.then(render_limit::try_acquire)?).collect();
-            let result =
-                render_limit::with_timeouts_for_tests(timeouts, generate_claimed(&dc, &user, &claim))
-                    .await;
+            // A real render can finish within milliseconds in release builds, so slow it down.
+            let result = render_limit::RENDER_DELAY
+                .scope(
+                    Duration::from_secs(1),
+                    render_limit::with_timeouts_for_tests(
+                        timeouts,
+                        generate_claimed(&dc, &user, &claim),
+                    ),
+                )
+                .await;
             drop(slots);
             let failure = result.err().expect("the render must time out");
             assert_eq!(failure.message, expected);

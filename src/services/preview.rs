@@ -1148,9 +1148,9 @@ mod tests {
         // No file access: only the in-memory sample photos exist.
         let error = error_of(through_protocol(&child_request("#read(\".env\")", 1)));
         assert!(error.contains(".env"), "{error}");
-        let pages = "#for i in range(61) [#if i > 0 { pagebreak() } x]";
+        let pages = "#for i in range(121) [#if i > 0 { pagebreak() } x]";
         let error = error_of(through_protocol(&child_request(pages, 1)));
-        assert!(error.contains("61 halaman"), "{error}");
+        assert!(error.contains("121 halaman"), "{error}");
         let error = error_of(through_protocol(&child_request("Halo", 7)));
         assert!(error.contains("1 sampai 6"), "{error}");
         let error = error_of(answer_child_input(b"{bukan json"));

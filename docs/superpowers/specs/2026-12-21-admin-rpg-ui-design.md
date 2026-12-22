@@ -235,7 +235,7 @@ menambah jenis balasan, bukan mengubah route.
     VmPeak, VmHWM, dan VmData sesudah render, dan server mencatatnya di log. Proses anak
     yang mati tanpa hasil (kehabisan memori, sinyal, crash) menjadi 422 "Template terlalu berat
     untuk dirender (batas memori/waktu)". Di Windows dan sistem lain hanya ada batas waktu;
-  - dokumen Typst lebih dari 60 halaman ditolak setelah kompilasi, sebelum ekspor PDF (bot dan
+  - dokumen Typst lebih dari 120 halaman ditolak setelah kompilasi, sebelum ekspor PDF (bot dan
     preview);
   - template Word: tiap berkas di dalam ZIP paling besar 20 MB setelah dibuka, semuanya 30 MB;
   - maksimal 6 foto;

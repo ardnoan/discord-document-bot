@@ -338,27 +338,28 @@ pub async fn generate_document_for_session(
 
     // 4. Document render (PDF Typst or DOCX XML ZIP), in a render slot shared with admin previews.
     // Waiting for the slot and for the render are both time-limited (see `render_limit`).
-    let t_render = Instant::now();
-    let ctx_clone = ctx.clone();
-    let doc_bytes = match format {
+    // `render_ms` is measured inside the slot, so a queue does not look like a slow template.
+    let (doc_bytes, render_time) = match format {
         OutputFormat::Pdf => {
             let tpl_str = String::from_utf8(template.content_bytes)
                 .map_err(|e| lerr(format!("Template Typst (.typ) bukan teks UTF-8 valid: {e}")))?;
             render_limit::run_render(&doc_type.slug, template_id, move || {
-                render_typst_pdf(&tpl_str, &ctx_clone)
+                let started = Instant::now();
+                Ok((render_typst_pdf(&tpl_str, &ctx)?, started.elapsed()))
             })
             .await
         }
         OutputFormat::Docx => {
             let tpl_bytes = template.content_bytes;
             render_limit::run_render(&doc_type.slug, template_id, move || {
-                render_docx(&tpl_bytes, &ctx_clone)
+                let started = Instant::now();
+                Ok((render_docx(&tpl_bytes, &ctx)?, started.elapsed()))
             })
             .await
         }
     }
     .map_err(lerr)?;
-    metrics.render_ms = t_render.elapsed().as_millis() as i64;
+    metrics.render_ms = render_time.as_millis() as i64;
     metrics.output_kb = to_kb(doc_bytes.len());
     metrics.total_ms = started.elapsed().as_millis() as i64;
     metrics.recompute_bottleneck();

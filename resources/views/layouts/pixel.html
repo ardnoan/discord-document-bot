@@ -46,7 +46,7 @@
 
     .skip {
       position: absolute; left: 12px; top: -60px; z-index: 10;
-      background: var(--kuning); color: #000; padding: 10px 14px; font-weight: 600;
+      background: var(--kuning); color: #000; padding: 10px 14px;
     }
     .skip:focus { top: 12px; }
 
@@ -199,13 +199,13 @@
     .table-hint { display: none; margin: 0 0 8px; color: var(--abu); font-size: 18px; }
     table { width: 100%; border-collapse: collapse; }
     th, td { text-align: left; vertical-align: top; padding: 10px 12px; }
-    th { color: var(--abu); font-weight: 600; white-space: nowrap; border-bottom: 2px solid var(--abu-tua); }
+    th { color: var(--abu); white-space: nowrap; border-bottom: 2px solid var(--abu-tua); }
     td { border-top: 2px dashed var(--abu-tua); }
     tbody:first-of-type tr:first-child td, thead + tbody tr:first-child td { border-top: 0; }
     th:first-child, td:first-child { padding-left: 0; }
     th:last-child, td:last-child { padding-right: 0; }
     td.num, th.num { text-align: right; white-space: nowrap; }
-    .who { font-weight: 600; }
+    .who { }
     .who-sub { display: block; color: var(--abu); font-size: 15px; font-family: var(--f-code); }
     .t-actions { display: flex; gap: 8px; justify-content: flex-end; }
     .mini { width: 100%; margin-top: 8px; font-size: 18px; }
@@ -213,7 +213,7 @@
     .mini th { border-bottom: 0; }
 
     /* ---- Formulir ---- */
-    label { display: block; font-weight: 600; margin: 14px 0 6px; }
+    label { display: block; margin: 14px 0 6px; }
     input[type="text"], input[type="password"], input[type="number"], select, textarea {
       width: 100%; font: inherit; color: var(--krem); background: var(--malam);
       border: 0; border-radius: 0; padding: 9px 12px;
@@ -254,7 +254,7 @@
     .ver.big { font-size: 16px; vertical-align: middle; }
     .list .ver-title, .list .ver-tags { margin: 0; color: var(--krem); }
     .ver-title { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
-    .ver-name { font-weight: 600; }
+    .ver-name { }
     .list .ver-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-top: 8px; }
     .ver-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; max-width: 470px; }
     .tpl-file { font-family: var(--f-code); font-size: 15px; overflow-wrap: anywhere; }

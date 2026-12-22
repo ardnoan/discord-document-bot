@@ -3948,10 +3948,10 @@ async fn preview_template_cannot_read_files_or_run_long(app: Application) -> lar
     }
 
     // More than 60 pages.
-    let pages = "#set page(width: 4cm, height: 3cm)\n#for i in range(61) [#if i > 0 { pagebreak() } Hal #i]";
+    let pages = "#set page(width: 4cm, height: 3cm)\n#for i in range(121) [#if i > 0 { pagebreak() } Hal #i]";
     let resp = post_preview(&app, &url, preview_form(tpl, &[("template_source", pages)])).await;
     resp.assert_status(422);
-    assert!(preview_error_of(&resp).contains("61 halaman"), "{}", preview_error_of(&resp));
+    assert!(preview_error_of(&resp).contains("121 halaman"), "{}", preview_error_of(&resp));
     Ok(())
 }
 

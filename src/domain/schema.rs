@@ -222,10 +222,6 @@ impl DocSchema {
         Ok(serde_json::to_string_pretty(self)?)
     }
 
-    pub fn to_yaml(&self) -> Result<String, SchemaError> {
-        Ok(yaml_serde::to_string(self)?)
-    }
-
     /// Rules for saving a schema: [`Self::validate`] plus no field key may be one of
     /// [`RESERVED_FIELD_KEYS`].
     pub fn validate_for_save(&self) -> Result<(), SchemaError> {

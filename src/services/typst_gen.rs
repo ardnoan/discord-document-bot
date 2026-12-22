@@ -55,7 +55,7 @@ pub struct DocumentRenderContext {
 
 /// Halaman PDF paling banyak. Dicek setelah kompilasi dan sebelum ekspor PDF, yang memakan
 /// memori per halaman.
-pub const MAX_PAGES: usize = 60;
+pub const MAX_PAGES: usize = 120;
 
 /// Compile a Typst `.typ` template into PDF bytes purely in Rust (no external binaries).
 pub fn render_typst_pdf(template_source: &str, ctx: &DocumentRenderContext) -> Result<Vec<u8>> {
@@ -258,9 +258,9 @@ mod tests {
         let pages = |n: usize| {
             format!("#set page(width: 4cm, height: 3cm)\n#for i in range({n}) [#if i > 0 {{ pagebreak() }} Hal #i]")
         };
-        let ok = render_typst_pdf(&pages(60), &sample_ctx()).unwrap();
+        let ok = render_typst_pdf(&pages(120), &sample_ctx()).unwrap();
         assert!(ok.starts_with(b"%PDF-"));
-        let err = render_typst_pdf(&pages(61), &sample_ctx()).unwrap_err().to_string();
-        assert!(err.contains("61 halaman") && err.contains("60"), "{err}");
+        let err = render_typst_pdf(&pages(121), &sample_ctx()).unwrap_err().to_string();
+        assert!(err.contains("121 halaman") && err.contains("120"), "{err}");
     }
 }

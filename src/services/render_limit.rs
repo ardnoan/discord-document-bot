@@ -17,7 +17,7 @@ pub const RENDER_TIMEOUT: Duration = Duration::from_secs(120);
 pub const SLOT_TIMEOUT_MESSAGE: &str =
     "Server sedang sibuk membuat dokumen lain. Coba lagi sebentar.";
 pub const RENDER_TIMEOUT_MESSAGE: &str =
-    "Dokumen terlalu lama disusun. Periksa template lewat Preview di admin.";
+    "Dokumen terlalu lama disusun. Minta admin memeriksa template ini lewat Preview.";
 
 /// Batas waktu yang dipakai [`run_render`].
 #[derive(Debug, Clone, Copy)]
@@ -44,6 +44,12 @@ tokio::task_local! {
 #[doc(hidden)]
 pub async fn with_timeouts_for_tests<F: Future>(timeouts: RenderTimeouts, future: F) -> F::Output {
     TIMEOUTS_FOR_TESTS.scope(timeouts, future).await
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Jeda di dalam thread render, supaya test batas waktu tidak bergantung pada kecepatan mesin.
+    pub(crate) static RENDER_DELAY: Duration;
 }
 
 static SLOTS: Semaphore = Semaphore::const_new(RENDER_SLOTS);
@@ -88,8 +94,12 @@ pub async fn run_render<T: Send + 'static>(
         );
         anyhow::bail!(SLOT_TIMEOUT_MESSAGE);
     };
+    #[cfg(test)]
+    let delay = RENDER_DELAY.try_with(|d| *d).unwrap_or_default();
     let thread = tokio::task::spawn_blocking(move || {
         let _slot = slot;
+        #[cfg(test)]
+        std::thread::sleep(delay);
         render()
     });
     match tokio::time::timeout(timeouts.render, thread).await {

@@ -294,7 +294,7 @@
       }).then(function (res) {
         // Sesi habis: middleware auth mengalihkan ke /admin/login, fetch mengikuti dan mendapat HTML.
         var type = res.headers.get('Content-Type') || '';
-        var expired = (res.redirected && /\/admin\/login/.test(res.url)) || /text\/html/i.test(type);
+        var expired = (res.redirected && /\/admin\/login/.test(res.url)) || (res.ok && /text\/html/i.test(type));
         if (expired) return { ok: false, status: res.status, data: null, sessionExpired: true };
         return res.json().then(
           function (data) { return { ok: res.ok, status: res.status, data: data }; },
