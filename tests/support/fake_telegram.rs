@@ -109,10 +109,10 @@ impl FakeTelegram {
         self.state.calls.lock().unwrap().clone()
     }
 
-    /// All calls except polling, and forgets them.
+    /// All calls except polling and "typing…", and forgets them.
     pub fn take(&self) -> Vec<Call> {
         let mut calls = std::mem::take(&mut *self.state.calls.lock().unwrap());
-        calls.retain(|call| call.method != "getUpdates");
+        calls.retain(|call| !["getUpdates", "sendChatAction"].contains(&call.method.as_str()));
         calls
     }
 

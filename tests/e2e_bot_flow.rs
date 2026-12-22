@@ -1361,7 +1361,7 @@ async fn selecting_option_starts_session_with_template(app: Application) -> lara
     assert!(content.contains("unggah foto"), "{content}");
     assert_eq!(
         body["data"]["components"][0]["components"][0]["custom_id"],
-        "create_doc"
+        "create_doc#1"
     );
     let session = latest_session().await?;
     assert_eq!(session.doc_type_id, v2_id);
@@ -1538,7 +1538,7 @@ async fn ephemeral_start_menu_is_replaced_after_choice(app: Application) -> lara
     assert!(content_of(&resp).contains("v2 · Nama + tanggal"), "{body}");
     assert_eq!(
         body["data"]["components"][0]["components"][0]["custom_id"],
-        "create_doc"
+        "create_doc#1"
     );
 
     // `!start` menu (normal channel message): a fresh ephemeral reply, the menu stays.

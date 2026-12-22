@@ -98,7 +98,10 @@ async fn send(telegram: &FakeTelegram, updates: Vec<Value>) -> laravel::Result<V
     for work in plan(updates) {
         telegram_bot::handle(&client, &settings(), work).await?;
     }
-    Ok(telegram.take())
+    let mut calls = telegram.take();
+    // Sent at the same time as the next step, so it can arrive before or after that.
+    calls.sort_by_key(|call| call.method != "answerCallbackQuery");
+    Ok(calls)
 }
 
 fn methods(calls: &[Call]) -> Vec<&str> {
@@ -210,9 +213,12 @@ async fn a_document_is_made_from_start_to_finish(_app: Application) -> laravel::
     assert!(calls[5].buttons().is_empty());
     assert_eq!(draft_status().await?, "completed");
 
-    // Pressing it again does nothing but tell why.
+    // Pressing it again does nothing but tell why, and takes the button away.
     let calls = send(&telegram, vec![press(&create)]).await?;
-    assert_eq!(methods(&calls), ["answerCallbackQuery"]);
+    assert_eq!(
+        methods(&calls),
+        ["answerCallbackQuery", "editMessageReplyMarkup"]
+    );
     assert_eq!(calls[0].params["show_alert"], true);
     Ok(())
 }
@@ -286,7 +292,10 @@ async fn fields_are_answered_by_typing(_app: Application) -> laravel::Result<()>
     );
     // A button of an earlier step only explains itself.
     let calls = send(&telegram, vec![press("skip_field:lokasi")]).await?;
-    assert_eq!(methods(&calls), ["answerCallbackQuery"]);
+    assert_eq!(
+        methods(&calls),
+        ["answerCallbackQuery", "editMessageReplyMarkup"]
+    );
 
     let calls = send(&telegram, vec![text("halo")]).await?;
     assert!(
@@ -628,7 +637,11 @@ async fn buttons_of_an_earlier_draft_leave_the_current_one_alone(
 
     for action in ["cancel_doc", "next_section", "create_doc", "skip_field"] {
         let calls = send(&telegram, vec![press(&format!("{action}#{old}"))]).await?;
-        assert_eq!(methods(&calls), ["answerCallbackQuery"], "{action}");
+        assert_eq!(
+            methods(&calls),
+            ["answerCallbackQuery", "editMessageReplyMarkup"],
+            "{action}"
+        );
         assert_eq!(calls[0].params["show_alert"], true, "{action}");
         assert_eq!(draft_status().await?, "collecting_photos", "{action}");
     }
@@ -725,5 +738,84 @@ async fn nothing_is_dropped_without_a_word(_app: Application) -> laravel::Result
         "{}",
         calls[0].text()
     );
+    Ok(())
+}
+
+/// Ids of the messages that lost their buttons.
+fn cleared(calls: &[Call]) -> Vec<i64> {
+    calls
+        .iter()
+        .filter(|call| call.method == "editMessageReplyMarkup")
+        .map(|call| call.params["message_id"].as_i64().unwrap())
+        .collect()
+}
+
+#[laravel::test]
+async fn only_the_newest_message_has_buttons(_app: Application) -> laravel::Result<()> {
+    let telegram = ready().await?;
+    // One bot, which remembers its messages between updates.
+    let client = client(&telegram);
+    let deliver = async |update: Value| -> laravel::Result<Vec<Call>> {
+        for work in plan(vec![update]) {
+            telegram_bot::handle(&client, &settings(), work).await?;
+        }
+        Ok(telegram.take())
+    };
+    let d2p = choice(&telegram, "Foto saja").await?;
+
+    // Chosen on message 77. The fake numbers new messages from 500, the menu above was the first.
+    deliver(press(&d2p)).await?;
+    assert_eq!(cleared(&deliver(photo("A")).await?), [77]);
+    assert_eq!(cleared(&deliver(photo("B")).await?), [501]);
+    // An answer without buttons leaves them where they are.
+    assert!(cleared(&deliver(text("halo")).await?).is_empty());
+    let calls = deliver(text("/create_doc")).await?;
+    assert_eq!(cleared(&calls), [502]);
+    assert_eq!(draft_status().await?, "completed");
+
+    // Create Doc on an older message clears the newest one too, and so does typing /cancel.
+    deliver(press(&d2p)).await?;
+    deliver(photo("C")).await?;
+    let newest = client.swap_newest_prompt(BUDI, None).unwrap();
+    client.swap_newest_prompt(BUDI, Some(newest));
+    assert_eq!(cleared(&deliver(press("create_doc")).await?), [newest]);
+    deliver(press(&d2p)).await?;
+    assert_eq!(cleared(&deliver(text("/cancel")).await?), [77]);
+    assert!(cleared(&deliver(photo("D")).await?).is_empty());
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_missing_photo_is_named_and_the_draft_can_be_retried(
+    _app: Application,
+) -> laravel::Result<()> {
+    let telegram = ready().await?;
+    let d2p = choice(&telegram, "Foto saja").await?;
+    send(&telegram, vec![press(&d2p)]).await?;
+    // More than are downloaded at the same time.
+    let photos = (1..=9).map(|i| photo(&format!("F{i}"))).collect();
+    send(&telegram, photos).await?;
+
+    telegram.fail_next("getFile", 400, "Bad Request: wrong file_id");
+    let calls = send(&telegram, vec![press("create_doc")]).await?;
+    let last = calls
+        .iter()
+        .rfind(|call| call.method == "editMessageText")
+        .unwrap();
+    assert!(
+        last.text().contains("Gagal mengunduh foto #") && last.text().contains("wrong file_id"),
+        "{}",
+        last.text()
+    );
+    assert!(!methods(&calls).contains(&"sendDocument"));
+    assert_eq!(draft_status().await?, "collecting_photos");
+
+    let calls = send(&telegram, vec![press("create_doc")]).await?;
+    let sent = calls.iter().find(|call| call.method == "sendDocument");
+    let caption = sent.unwrap().params["caption"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(caption.contains("9 foto"), "{caption}");
     Ok(())
 }

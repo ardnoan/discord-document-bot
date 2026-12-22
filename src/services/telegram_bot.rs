@@ -18,7 +18,7 @@ use crate::services::flow::{
 };
 use crate::services::telegram::{
     CallbackQuery, MAX_CALLBACK_BYTES, MAX_DOWNLOAD_BYTES, MAX_POPUP_CHARS, Message,
-    TelegramClient, TelegramError, Update, to_plain,
+    TelegramClient, TelegramError, Update, User, to_plain,
 };
 use crate::services::ui::ButtonRows;
 
@@ -299,6 +299,15 @@ fn photo_in(
 
 #[doc(hidden)]
 pub async fn handle(client: &TelegramClient, settings: &BotSettings, work: Work) -> Result<()> {
+    if let Work::Message(message) | Work::Photos { first: message, .. } = &work
+        && message.chat.is_private()
+    {
+        // At once, because the answer can take a moment. Only for show, so nothing waits for it.
+        let (client, chat) = (client.clone(), message.chat.id);
+        laravel::task::spawn(async move {
+            let _ = client.show_typing(chat).await;
+        });
+    }
     let (chat, done) = match work {
         Work::Message(message) => (
             message.chat.clone(),
@@ -317,27 +326,29 @@ pub async fn handle(client: &TelegramClient, settings: &BotSettings, work: Work)
     done
 }
 
-/// The sender when they may use the bot here; otherwise they get told why not.
-async fn admit(
-    client: &TelegramClient,
-    settings: &BotSettings,
-    message: &Message,
-) -> Result<Option<Person>> {
-    let Some(user) = &message.from else {
-        return Ok(None);
-    };
-    let person = user.person();
-    if flow::check_access(settings, &person).await?.is_some() {
-        return Ok(Some(person));
-    }
+/// Tells someone who is not on the whitelist why the bot does nothing.
+async fn refuse(client: &TelegramClient, chat: i64, person: &Person) -> Result<()> {
     let text = format!(
         "Maaf, akun Telegram Anda belum diizinkan memakai bot ini.\n\nID Telegram Anda: `{}`\nMinta admin menambahkannya di web admin, menu **Whitelist**, dengan platform **Telegram**.",
-        user.id
+        Platform::id_of(&person.key)
     );
-    client
-        .send_message(message.chat.id, &text, &Vec::new())
-        .await?;
-    Ok(None)
+    client.send_message(chat, &text, &Vec::new()).await?;
+    Ok(())
+}
+
+/// Only the newest message with buttons keeps them, so it is always clear which one counts. Call
+/// this once message `now` took over, with or without buttons of its own.
+async fn retire_buttons(client: &TelegramClient, chat: i64, now: i64, has_buttons: bool) {
+    let previous = client.swap_newest_prompt(chat, has_buttons.then_some(now));
+    if let Some(old) = previous.filter(|old| *old != now) {
+        remove_buttons(client, chat, old).await;
+    }
+}
+
+async fn remove_buttons(client: &TelegramClient, chat: i64, message: i64) {
+    if let Err(err) = client.remove_buttons(chat, message).await {
+        tracing::debug!(error = %err, "Old buttons stay visible");
+    }
 }
 
 async fn handle_message(
@@ -359,20 +370,32 @@ async fn handle_message(
         }
         return Ok(());
     }
-    let Some(person) = admit(client, settings, &message).await? else {
+    let Some(person) = message.from.as_ref().map(User::person) else {
         return Ok(());
     };
     let key = &person.key;
+    let about_draft = matches!(
+        command.as_deref(),
+        None | Some("/status" | "/cancel" | "/skip")
+    );
+    let drafts = async {
+        if about_draft {
+            flow::current_drafts(key).await
+        } else {
+            Ok((None, false))
+        }
+    };
+    let (access, (draft, generating)) =
+        tokio::try_join!(flow::check_access(settings, &person), drafts)?;
+    if access.is_none() {
+        return refuse(client, chat, &person).await;
+    }
     if text.is_empty() {
         let only = "Bot ini hanya menerima foto dan teks.";
         client.send_message(chat, only, &Vec::new()).await?;
         return Ok(());
     }
-    let about_draft = matches!(
-        command.as_deref(),
-        None | Some("/status" | "/cancel" | "/skip")
-    );
-    if about_draft && flow::is_generating(key).await? {
+    if generating {
         client.send_message(chat, GENERATING, &Vec::new()).await?;
         return Ok(());
     }
@@ -381,14 +404,20 @@ async fn handle_message(
         Some("/start") => {
             let (content, select) = flow::build_start_prompt(key).await?;
             if let Some(select) = &select {
-                client.send_select(chat, &content, select).await?;
+                let menu = client.send_select(chat, &content, select).await?;
+                retire_buttons(client, chat, menu, true).await;
                 return Ok(());
             }
             (content, Vec::new())
         }
         Some("/help") => (HELP.into(), Vec::new()),
         Some("/status") => flow::build_status_prompt(key).await?,
-        Some("/cancel") => flow::reply_parts(flow::cancel_active_session(key).await?),
+        Some("/cancel") => {
+            let (content, _) = flow::reply_parts(flow::cancel_active_session(key).await?);
+            let sent = client.send_message(chat, &content, &Vec::new()).await?;
+            retire_buttons(client, chat, sent, false).await;
+            return Ok(());
+        }
         Some("/skip") => flow::reply_parts(flow::skip_current_field(key, None).await?),
         Some("/create_doc" | "/done") => match flow::claim_for_create_doc(key, None).await? {
             Ok(claim) => {
@@ -411,8 +440,7 @@ async fn handle_message(
             Vec::new(),
         ),
         None => {
-            let session = flow::get_active_session(key).await?;
-            match session {
+            match &draft {
                 Some(session) if session.status == STATUS_COLLECTING_FIELDS => {
                     flow::reply_parts(flow::submit_field_value(key, None, text).await?)
                 }
@@ -428,8 +456,25 @@ async fn handle_message(
             }
         }
     };
-    let rows = flow::tie_to_draft(key, rows, MAX_CALLBACK_BYTES).await?;
-    client.send_message(chat, &content, &rows).await?;
+    send_step(client, chat, &content, rows, draft.map(|draft| draft.id)).await
+}
+
+/// Sends the next step of `draft`, whose buttons only work for that draft.
+async fn send_step(
+    client: &TelegramClient,
+    chat: i64,
+    content: &str,
+    mut rows: ButtonRows,
+    draft: Option<i64>,
+) -> Result<()> {
+    if let Some(draft) = draft {
+        rows = flow::tie_rows(draft, rows, MAX_CALLBACK_BYTES);
+    }
+    let sent = client.send_message(chat, content, &rows).await?;
+    // A notice without buttons leaves the step it is about usable.
+    if !rows.is_empty() {
+        retire_buttons(client, chat, sent, true).await;
+    }
     Ok(())
 }
 
@@ -442,10 +487,17 @@ async fn handle_photos(
     if !first.chat.is_private() {
         return Ok(());
     }
-    let Some(person) = admit(client, settings, &first).await? else {
+    let Some(person) = first.from.as_ref().map(User::person) else {
         return Ok(());
     };
     let chat = first.chat.id;
+    let (access, (draft, generating)) = tokio::try_join!(
+        flow::check_access(settings, &person),
+        flow::current_drafts(&person.key)
+    )?;
+    if access.is_none() {
+        return refuse(client, chat, &person).await;
+    }
     let refused: Vec<&str> = photos
         .iter()
         .filter_map(|p| p.as_ref().err().copied())
@@ -463,22 +515,27 @@ async fn handle_photos(
         client.send_message(chat, &notice, &Vec::new()).await?;
         return Ok(());
     }
-    if flow::is_generating(&person.key).await? {
+    if generating {
         let text = format!("{GENERATING} Foto ini tidak disimpan.");
         client.send_message(chat, &text, &Vec::new()).await?;
         return Ok(());
     }
     let (chat_id, message_id) = (chat.to_string(), first.message_id.to_string());
-    let (content, rows) =
-        flow::save_photos_for_user(&person.key, &usable, Some(&chat_id), Some(&message_id)).await?;
+    let draft_id = draft.as_ref().map(|draft| draft.id);
+    let (content, rows) = flow::save_photos(
+        draft,
+        &person.key,
+        &usable,
+        Some(&chat_id),
+        Some(&message_id),
+    )
+    .await?;
     let content = if notice.is_empty() {
         content
     } else {
         format!("{content}\n\n{notice}")
     };
-    let rows = flow::tie_to_draft(&person.key, rows, MAX_CALLBACK_BYTES).await?;
-    client.send_message(chat, &content, &rows).await?;
-    Ok(())
+    send_step(client, chat, &content, rows, draft_id).await
 }
 
 async fn handle_button(
@@ -499,39 +556,55 @@ async fn handle_button(
         return Ok(());
     };
     let chat = message.chat.id;
-    let pressed = flow::press_button(&person.key, query.data.as_deref().unwrap_or("")).await;
+    let data = query.data.as_deref().unwrap_or("");
+    let pressed = flow::press_button(&person.key, data).await;
     // Whatever happens next, the button must stop spinning. Telegram refuses answers to presses
     // that waited too long, for example while the bot was down; the press itself still counts.
-    let popup = match &pressed {
-        Ok(Pressed::Reply(Err(notice))) => Some(to_plain(notice)),
-        Err(_) => Some("Terjadi kesalahan. Coba lagi sebentar.".into()),
-        Ok(_) => None,
-    };
-    let short = popup
-        .as_deref()
-        .filter(|text| text.chars().count() <= MAX_POPUP_CHARS);
-    let answered = client.answer_callback(&query.id, short).await.is_ok();
+    let stop_spinning = async || client.answer_callback(&query.id, None).await;
 
-    match pressed? {
-        // The next step takes the place of the message, so a used button can't be pressed again.
-        Pressed::Reply(Ok((content, rows))) => {
-            let rows = flow::tie_to_draft(&person.key, rows, MAX_CALLBACK_BYTES).await?;
-            replace(client, chat, message.message_id, &content, &rows).await?;
+    match pressed {
+        Err(err) => {
+            let popup = "Terjadi kesalahan. Coba lagi sebentar.";
+            let _ = client.answer_callback(&query.id, Some(popup)).await;
+            return Err(err);
         }
-        Pressed::Reply(Err(notice)) => {
+        // The next step takes the place of the message, so a used button can't be pressed again.
+        Ok(Pressed::Reply(Ok((content, rows)))) => {
+            let show = async {
+                let rows = match flow::tied_draft(data) {
+                    Some((_, draft)) => flow::tie_rows(draft, rows, MAX_CALLBACK_BYTES),
+                    None => flow::tie_to_draft(&person.key, rows, MAX_CALLBACK_BYTES).await?,
+                };
+                let shown = replace(client, chat, message.message_id, &content, &rows).await?;
+                retire_buttons(client, chat, shown, !rows.is_empty()).await;
+                Ok::<_, laravel::Error>(())
+            };
+            let (_, shown) = tokio::join!(stop_spinning(), show);
+            shown?;
+        }
+        Ok(Pressed::Reply(Err(notice))) => {
+            let popup = to_plain(&notice);
+            let short = Some(popup.as_str()).filter(|p| p.chars().count() <= MAX_POPUP_CHARS);
+            let answered = client.answer_callback(&query.id, short).await.is_ok();
             if short.is_none() || !answered {
                 client.send_message(chat, &notice, &Vec::new()).await?;
             }
+            // These buttons can never work again.
+            if [flow::OLD_BUTTON, flow::DRAFT_INACTIVE, flow::STEP_STALE].contains(&notice.as_str())
+            {
+                remove_buttons(client, chat, message.message_id).await;
+            }
         }
-        Pressed::CreateDoc(claim) => {
-            let shown = replace(
+        Ok(Pressed::CreateDoc(claim)) => {
+            let no_rows = Vec::new();
+            let show = replace(
                 client,
                 chat,
                 message.message_id,
                 CREATE_DOC_PENDING,
-                &Vec::new(),
-            )
-            .await;
+                &no_rows,
+            );
+            let (_, shown) = tokio::join!(stop_spinning(), show);
             let pending = match shown {
                 Ok(id) => id,
                 Err(err) => {
@@ -569,10 +642,10 @@ async fn create_doc(
     person: &Person,
     claim: &CreateDocClaim,
 ) -> Result<()> {
-    let sent = flow::create_doc(client, person, claim, async |file| {
+    let generate = flow::create_doc(client, person, claim, async |file| {
         client.send_document(chat, file).await
-    })
-    .await;
+    });
+    let (sent, ()) = tokio::join!(generate, retire_buttons(client, chat, pending, false));
     let (content, rows) = match sent {
         Ok(()) => (CREATE_DOC_DONE.to_string(), Vec::new()),
         Err(failure) => {
@@ -590,12 +663,16 @@ async fn create_doc(
         }
     };
     // The message still says "please wait", so a short network failure must not be the end.
-    for wait in RESULT_RETRIES {
-        match replace(client, chat, pending, &content, &rows).await {
-            Err(TelegramError::Network(_)) => tokio::time::sleep(wait).await,
-            other => return Ok(other.map(|_| ())?),
+    let mut waits = RESULT_RETRIES.into_iter();
+    let shown = loop {
+        let shown = replace(client, chat, pending, &content, &rows).await;
+        match (&shown, waits.next()) {
+            (Err(TelegramError::Network(_)), Some(wait)) => tokio::time::sleep(wait).await,
+            _ => break shown?,
         }
+    };
+    if !rows.is_empty() {
+        retire_buttons(client, chat, shown, true).await;
     }
-    replace(client, chat, pending, &content, &rows).await?;
     Ok(())
 }

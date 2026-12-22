@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 
 use laravel::Result;
-use laravel::db::{self, col, values};
+use laravel::db::{self, Values, col, values};
 
 use crate::config::services::BotSettings;
 use crate::domain::platform::Platform;
@@ -20,7 +20,7 @@ use crate::domain::session_machine::{
 use crate::services::catalog::{self, StartOutcome};
 use crate::services::doc_service::{
     DocSessionRow, DocTypeRow, GeneratedDocument, PhotoSource, SessionPhotoRow,
-    generate_document_for_session, log_generation_error, record_upload_timing,
+    generate_document_for_session, log_generation, log_generation_error, record_upload_timing,
 };
 use crate::services::stored_file::StoredFile;
 use crate::services::typst_gen::CreatorInfo;
@@ -164,20 +164,18 @@ pub async fn check_access(settings: &BotSettings, user: &Person) -> Result<Optio
             .map(str::trim)
             .filter(|n| !n.is_empty() && *n != "Bootstrap Admin")
             .is_some();
-        if keep_existing_name {
-            let _ = db::table("discord_users")
-                .filter(col("id").eq(row.id))
-                .update(values! {
-                    username: user.username.clone(),
-                    updated_at: laravel::now(),
-                })
-                .await;
+        let full_name = if keep_existing_name {
+            row.full_name.clone()
         } else {
+            Some(user.full_name.clone())
+        };
+        // This runs for every message, so it only writes when there is something new.
+        if row.username.as_ref() != Some(&user.username) || row.full_name != full_name {
             let _ = db::table("discord_users")
                 .filter(col("id").eq(row.id))
                 .update(values! {
                     username: user.username.clone(),
-                    full_name: user.full_name.clone(),
+                    full_name: full_name,
                     updated_at: laravel::now(),
                 })
                 .await;
@@ -232,26 +230,30 @@ pub async fn get_active_session(user_key: &str) -> Result<Option<DocSessionRow>>
     Ok(row)
 }
 
-/// Whether the user's newest draft is being turned into a document right now.
-pub async fn is_generating(user_key: &str) -> Result<bool> {
-    let newest: Option<DocSessionRow> = db::table("doc_sessions")
-        .filter(col("discord_user_id").eq(user_key))
-        .order_by(col("id").desc())
-        .first()
-        .await?;
-    match newest.filter(|session| session.status == STATUS_GENERATING) {
-        Some(session) => {
-            release_stale_claim(&session).await?;
-            Ok(get_active_session(user_key).await?.is_none())
-        }
-        None => Ok(false),
-    }
+/// The user's active draft, and whether there is none because it is being made into a document
+/// right now.
+pub async fn current_drafts(user_key: &str) -> Result<(Option<DocSessionRow>, bool)> {
+    let newest = async {
+        db::table("doc_sessions")
+            .filter(col("discord_user_id").eq(user_key))
+            .order_by(col("id").desc())
+            .first::<DocSessionRow>()
+            .await
+    };
+    let (newest, active) = tokio::try_join!(newest, get_active_session(user_key))?;
+    let Some(session) = newest.filter(|session| session.status == STATUS_GENERATING) else {
+        return Ok((active, false));
+    };
+    release_stale_claim(&session).await?;
+    let active = get_active_session(user_key).await?;
+    let generating = active.is_none();
+    Ok((active, generating))
 }
 
 /// `/start` text plus a select menu of every active (version, template) choice; no menu when
 /// there is nothing to choose.
 pub async fn build_start_prompt(user_key: &str) -> Result<(String, Option<SelectDef>)> {
-    let choices = catalog::list_choices().await?;
+    let (choices, draft) = tokio::try_join!(catalog::list_choices(), get_active_session(user_key))?;
     if choices.is_empty() {
         let text = match Platform::of(user_key) {
             Platform::Discord => {
@@ -271,7 +273,7 @@ pub async fn build_start_prompt(user_key: &str) -> Result<(String, Option<Select
     let mut text = String::from(
         "Selamat datang di **DocBot**!\nPilih jenis dokumen (versi dan template) yang ingin dibuat:",
     );
-    if get_active_session(user_key).await?.is_some() {
+    if draft.is_some() {
         text.push_str(
             "\n\n*(Anda masih memiliki draft aktif — cek `/status` atau `/create_doc`. Memilih tipe baru akan mengganti draft lama.)*",
         );
@@ -296,6 +298,7 @@ pub async fn start_session_for_slug(user_key: &str, slug: &str) -> Result<StepRe
             schema,
             status,
             step_key,
+            ..
         } => {
             let title = session_title(&doc_type, None).await?;
             Ok(Ok(render_step_prompt(
@@ -322,19 +325,29 @@ pub async fn start_session_for_choice(
     };
     match catalog::start_session(user_key, doc_type_id, Some(template_id)).await? {
         StartOutcome::Started {
+            session_id,
             doc_type,
+            template_label,
             schema,
             status,
             step_key,
         } => {
-            let title = session_title(&doc_type, Some(template_id)).await?;
-            Ok(Some(render_step_prompt(
+            let label = template_label.unwrap_or_default();
+            let title = catalog::choice_label(&doc_type.name, doc_type.version, &label);
+            let (content, rows) = render_step_prompt(
                 Platform::of(user_key),
                 &title,
                 &schema,
                 status,
                 step_key.as_deref(),
-            )))
+            );
+            // Here, because the id is at hand: asking for it again takes the user another moment.
+            let rows = tie_rows(
+                session_id,
+                rows,
+                crate::services::telegram::MAX_CALLBACK_BYTES,
+            );
+            Ok(Some((content, rows)))
         }
         StartOutcome::Unavailable => Ok(None),
     }
@@ -631,7 +644,19 @@ pub async fn save_photos_for_user(
     channel_id: Option<&str>,
     message_id: Option<&str>,
 ) -> Result<(String, ButtonRows)> {
-    let Some(session) = get_active_session(user_key).await? else {
+    let session = get_active_session(user_key).await?;
+    save_photos(session, user_key, photos, channel_id, message_id).await
+}
+
+/// [`save_photos_for_user`] for an adapter that already looked up the user's active `session`.
+pub async fn save_photos(
+    session: Option<DocSessionRow>,
+    user_key: &str,
+    photos: &[IncomingPhoto],
+    channel_id: Option<&str>,
+    message_id: Option<&str>,
+) -> Result<(String, ButtonRows)> {
+    let Some(session) = session else {
         return Ok((
             "Belum ada draft dokumen aktif. Gunakan `/start` terlebih dahulu sebelum mengirim foto."
                 .into(),
@@ -646,15 +671,20 @@ pub async fn save_photos_for_user(
         ));
     }
 
-    let doc_type: DocTypeRow = db::table("doc_types")
-        .find_or_fail(session.doc_type_id)
-        .await?;
+    let doc_type = async {
+        db::table("doc_types")
+            .find_or_fail::<DocTypeRow>(session.doc_type_id)
+            .await
+    };
+    let count = async {
+        db::table("session_photos")
+            .filter(col("session_id").eq(session.id))
+            .count()
+            .await
+    };
+    let (doc_type, total_existing) = tokio::try_join!(doc_type, count)?;
     let schema = DocSchema::from_json(&doc_type.schema_json).map_err(lerr)?;
-
-    let total_existing = db::table("session_photos")
-        .filter(col("session_id").eq(session.id))
-        .count()
-        .await? as usize;
+    let total_existing = total_existing as usize;
 
     let remaining = schema
         .image_rules
@@ -678,27 +708,28 @@ pub async fn save_photos_for_user(
 
     let t_save = std::time::Instant::now();
     let now = laravel::now();
-    // All or none: after an error the user sends them again, and must not get some twice.
-    db::transaction(async |_tx| {
-        for (idx, photo) in photos.iter().take(remaining).enumerate() {
-            db::table("session_photos")
-                .insert(values! {
-                    session_id: session.id,
-                    section_key: section_key.clone(),
-                    attachment_url: photo.url.clone(),
-                    attachment_id: photo.id.clone(),
-                    channel_id: channel_id.map(|s| s.to_string()),
-                    message_id: message_id.map(|s| s.to_string()),
-                    caption: photo.caption.clone(),
-                    sort_order: (total_existing + idx + 1) as i32,
-                    created_at: now.clone(),
-                    updated_at: now.clone(),
-                })
-                .await?;
-        }
-        Ok(())
-    })
-    .await?;
+    // One statement, so all or none: after an error the user sends them again, and must not get
+    // some twice.
+    let rows: Vec<Values> = photos
+        .iter()
+        .take(remaining)
+        .enumerate()
+        .map(|(idx, photo)| {
+            values! {
+                session_id: session.id,
+                section_key: section_key.clone(),
+                attachment_url: photo.url.clone(),
+                attachment_id: photo.id.clone(),
+                channel_id: channel_id.map(|s| s.to_string()),
+                message_id: message_id.map(|s| s.to_string()),
+                caption: photo.caption.clone(),
+                sort_order: (total_existing + idx + 1) as i32,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            }
+        })
+        .collect();
+    db::table("session_photos").insert(rows).await?;
     let saved = photos.len().min(remaining);
     tracing::info!(
         session_id = session.id,
@@ -828,9 +859,18 @@ pub async fn cancel_active_session(user_key: &str) -> Result<StepReply> {
 }
 
 pub async fn validate_ready_for_create_doc(session: &DocSessionRow) -> Result<Option<String>> {
-    let doc_type: DocTypeRow = db::table("doc_types")
-        .find_or_fail(session.doc_type_id)
-        .await?;
+    let doc_type = async {
+        db::table("doc_types")
+            .find_or_fail::<DocTypeRow>(session.doc_type_id)
+            .await
+    };
+    let photos = async {
+        db::table("session_photos")
+            .filter(col("session_id").eq(session.id))
+            .get::<SessionPhotoRow>()
+            .await
+    };
+    let (doc_type, photos) = tokio::try_join!(doc_type, photos)?;
     let schema = DocSchema::from_json(&doc_type.schema_json).map_err(lerr)?;
     let input_mode = InputMode::from_str_loose(&doc_type.input_mode);
     let fields: BTreeMap<String, String> =
@@ -845,10 +885,6 @@ pub async fn validate_ready_for_create_doc(session: &DocSessionRow) -> Result<Op
         )));
     }
 
-    let photos: Vec<SessionPhotoRow> = db::table("session_photos")
-        .filter(col("session_id").eq(session.id))
-        .get()
-        .await?;
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     for p in &photos {
         if let Some(k) = &p.section_key {
@@ -924,12 +960,14 @@ pub async fn claim_for_create_doc(
     if let Some(id) = target {
         latest = latest.filter(col("id").eq(id));
     }
-    let latest: Option<DocSessionRow> = latest.order_by(col("id").desc()).first().await?;
-    if let Some(stuck) = latest.as_ref().filter(|s| s.status == STATUS_GENERATING) {
-        release_stale_claim(stuck).await?;
-    }
-    let session = match target {
-        None => get_active_session(user_key).await?,
+    let latest = async {
+        latest
+            .order_by(col("id").desc())
+            .first::<DocSessionRow>()
+            .await
+    };
+    let claimable = async || match target {
+        None => get_active_session(user_key).await,
         Some(id) => {
             let collecting = [STATUS_COLLECTING_FIELDS, STATUS_COLLECTING_PHOTOS];
             db::table("doc_sessions")
@@ -939,9 +977,14 @@ pub async fn claim_for_create_doc(
                         & col("status").is_in(collecting),
                 )
                 .first()
-                .await?
+                .await
         }
     };
+    let (latest, mut session) = tokio::try_join!(latest, claimable())?;
+    if let Some(stuck) = latest.as_ref().filter(|s| s.status == STATUS_GENERATING) {
+        release_stale_claim(stuck).await?;
+        session = claimable().await?;
+    }
     let Some(session) = session else {
         // A job for this draft still runs (or a click just took over a stale one).
         if latest.is_some_and(|s| s.status == STATUS_GENERATING) {
@@ -1021,33 +1064,40 @@ pub enum Pressed {
 /// Adds the current draft's id to the buttons that act on "the" draft (`cancel_doc#42`), at most
 /// `max_len` bytes each. For messages that stay in a chat: a button of an earlier draft must not
 /// touch the current one, nor may someone else's button.
-pub async fn tie_to_draft(
-    user_key: &str,
-    mut rows: ButtonRows,
-    max_len: usize,
-) -> Result<ButtonRows> {
-    if rows.is_empty() {
+pub async fn tie_to_draft(user_key: &str, rows: ButtonRows, max_len: usize) -> Result<ButtonRows> {
+    if !rows.iter().flatten().any(|b| needs_draft(&b.custom_id)) {
         return Ok(rows);
     }
-    let Some(session) = get_active_session(user_key).await? else {
-        return Ok(rows);
-    };
+    Ok(match get_active_session(user_key).await? {
+        Some(session) => tie_rows(session.id, rows, max_len),
+        None => rows,
+    })
+}
+
+/// Whether a button acts on "the" draft without naming it.
+fn needs_draft(id: &str) -> bool {
+    let plain = ["create_doc", "cancel_doc", "next_section", "prev_section"].contains(&id);
+    let field = id.starts_with("skip_field") || id.starts_with("open_field:");
+    plain || (field && tied_draft(id).is_none())
+}
+
+/// [`tie_to_draft`] for a draft whose id is known. Leaves buttons that are already tied.
+pub fn tie_rows(draft: i64, mut rows: ButtonRows, max_len: usize) -> ButtonRows {
     for button in rows.iter_mut().flatten() {
         let id = button.custom_id.as_str();
-        let skips = id.starts_with("skip_field");
-        let plain = ["create_doc", "cancel_doc", "next_section", "prev_section"].contains(&id);
-        if !skips && !plain && !id.starts_with("open_field:") {
+        if !needs_draft(id) {
             continue;
         }
-        let mut tied = format!("{id}#{}", session.id);
+        let skips = id.starts_with("skip_field");
+        let mut tied = format!("{id}#{draft}");
         if skips && tied.len() > max_len {
-            tied = format!("skip_field#{}", session.id);
+            tied = format!("skip_field#{draft}");
         }
         if tied.len() <= max_len {
             button.custom_id = tied;
         }
     }
-    Ok(rows)
+    rows
 }
 
 /// The action and draft of an id made by [`tie_to_draft`]; `None` for other ids.
@@ -1168,16 +1218,18 @@ pub async fn try_generate_claimed(
     user: &Person,
     claim: &CreateDocClaim,
 ) -> Result<(GeneratedDocument, String)> {
-    let session: DocSessionRow = db::table("doc_sessions")
-        .filter(col("id").eq(claim.session_id) & col("status").eq(STATUS_GENERATING))
-        .first()
-        .await?
-        .ok_or_else(|| laravel::Error::msg("Draft aktif tidak ditemukan."))?;
+    let session = async {
+        db::table("doc_sessions")
+            .filter(col("id").eq(claim.session_id) & col("status").eq(STATUS_GENERATING))
+            .first::<DocSessionRow>()
+            .await
+    };
+    let (session, creator) = tokio::join!(session, resolve_creator_info(user));
+    let session = session?.ok_or_else(|| laravel::Error::msg("Draft aktif tidak ditemukan."))?;
     let doc_type: DocTypeRow = db::table("doc_types")
         .find_or_fail(session.doc_type_id)
         .await?;
     let schema = DocSchema::from_json(&doc_type.schema_json).map_err(lerr)?;
-    let creator = resolve_creator_info(user).await;
 
     match generate_document_for_session(source, &session, &doc_type, &schema, &creator).await {
         Ok(doc) => Ok((doc, doc_type.name)),
@@ -1215,16 +1267,23 @@ where
         mime_type: doc.mime_type.clone(),
         bytes: doc.bytes,
     };
-    let t_send = std::time::Instant::now();
-    let sent = send(file).await;
-    let upload_ms = t_send.elapsed().as_millis() as i64;
-    // The draft first: a restart in between must not offer an already delivered document again.
-    if sent.is_ok() {
-        complete_claim(claim).await;
-    }
+    let upload = async {
+        let t_send = std::time::Instant::now();
+        let sent = send(file).await;
+        (sent, t_send.elapsed().as_millis() as i64)
+    };
+    let (log_id, (sent, upload_ms)) = tokio::join!(log_generation(&doc.log, &doc.metrics), upload);
     let error = sent.as_ref().err().map(ToString::to_string);
     let outcome = sent.map_err(|err| err.to_string());
-    record_upload_timing(doc.log_id, doc.metrics, upload_ms, &doc.filename, outcome).await;
+    let complete = async {
+        if error.is_none() {
+            complete_claim(claim).await;
+        }
+    };
+    tokio::join!(
+        complete,
+        record_upload_timing(log_id, doc.metrics, upload_ms, &doc.filename, outcome),
+    );
     match error {
         Some(message) => Err(release_claim_failure(claim, message).await),
         None => Ok(()),

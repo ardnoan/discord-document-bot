@@ -2,7 +2,6 @@ use std::io::Cursor;
 
 use anyhow::{Context, Result};
 use image::codecs::jpeg::JpegEncoder;
-use image::imageops::FilterType;
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageReader, Rgb, RgbImage};
 
@@ -57,25 +56,12 @@ pub fn process_image(raw: &[u8], max_width_px: u32, jpeg_quality: u8) -> Result<
         if upright_width > double {
             img = img.thumbnail_exact(scaled(width, double), scaled(height, double));
         }
-        img = img.resize_exact(
-            scaled(width, max_width_px),
-            scaled(height, max_width_px),
-            FilterType::Triangle,
-        );
+        let (width, height) = (scaled(width, max_width_px), scaled(height, max_width_px));
+        img = shrink(&flatten(img), width, height).into();
     }
     img.apply_orientation(orientation);
-
-    let rgba = img.to_rgba8();
-    let (width, height) = (rgba.width(), rgba.height());
-    // Composite transparent pixels over pure white so PDF/DOCX pages stay clean
-    let mut rgb = RgbImage::new(width, height);
-    for (x, y, px) in rgba.enumerate_pixels() {
-        let a = px[3] as u16;
-        let r = ((px[0] as u16 * a) + (255 * (255 - a))) / 255;
-        let g = ((px[1] as u16 * a) + (255 * (255 - a))) / 255;
-        let b = ((px[2] as u16 * a) + (255 * (255 - a))) / 255;
-        rgb.put_pixel(x, y, Rgb([r as u8, g as u8, b as u8]));
-    }
+    let rgb = flatten(img);
+    let (width, height) = rgb.dimensions();
     let mut out = Vec::new();
     let mut encoder = JpegEncoder::new_with_quality(&mut out, jpeg_quality.clamp(30, 100));
     encoder
@@ -87,6 +73,88 @@ pub fn process_image(raw: &[u8], max_width_px: u32, jpeg_quality: u8) -> Result<
         width,
         height,
     })
+}
+
+/// The image without transparency: over pure white, so PDF/DOCX pages stay clean.
+fn flatten(img: DynamicImage) -> RgbImage {
+    if !img.color().has_alpha() {
+        return img.into_rgb8();
+    }
+    let rgba = img.into_rgba8();
+    let mut rgb = RgbImage::new(rgba.width(), rgba.height());
+    for (from, to) in rgba.chunks_exact(4).zip(rgb.chunks_exact_mut(3)) {
+        let alpha = u16::from(from[3]);
+        for (from, to) in from.iter().zip(to) {
+            *to = ((u16::from(*from) * alpha + 255 * (255 - alpha)) / 255) as u8;
+        }
+    }
+    rgb
+}
+
+/// Bits after the binary point of the weights in [`shrink`].
+const WEIGHT_BITS: u32 = 14;
+
+/// Like `imageops::resize` with `FilterType::Triangle`, to within rounding, but in whole numbers:
+/// about four times as fast, and without its float copy of the photo.
+fn shrink(img: &RgbImage, width: u32, height: u32) -> RgbImage {
+    const HALF: i32 = 1 << (WEIGHT_BITS - 1);
+    let to_byte = |sum: i32| (sum >> WEIGHT_BITS).clamp(0, 255) as u8;
+    let stride = img.width() as usize * 3;
+    let columns = triangle_weights(img.width(), width);
+    let mut out = RgbImage::new(width, height);
+    let mut sums = vec![0i32; stride];
+    let mut line = vec![0u8; stride];
+    let out_rows = out.chunks_exact_mut(width as usize * 3);
+    for ((top, weights), out_row) in triangle_weights(img.height(), height).iter().zip(out_rows) {
+        sums.fill(HALF);
+        for (row, weight) in img.as_raw()[top * stride..]
+            .chunks_exact(stride)
+            .zip(weights)
+        {
+            for (sum, byte) in sums.iter_mut().zip(row) {
+                *sum += i32::from(*byte) * weight;
+            }
+        }
+        for (byte, sum) in line.iter_mut().zip(&sums) {
+            *byte = to_byte(*sum);
+        }
+        for ((left, weights), pixel) in columns.iter().zip(out_row.chunks_exact_mut(3)) {
+            let mut sum = [HALF; 3];
+            for (near, weight) in line[left * 3..].chunks_exact(3).zip(weights) {
+                for (sum, byte) in sum.iter_mut().zip(near) {
+                    *sum += i32::from(*byte) * weight;
+                }
+            }
+            pixel.copy_from_slice(&sum.map(to_byte));
+        }
+    }
+    out
+}
+
+/// For each of `to` pixels: the first of the `from` pixels it is made of, and their weights,
+/// which add up to exactly 1.
+fn triangle_weights(from: u32, to: u32) -> Vec<(usize, Vec<i32>)> {
+    let ratio = f64::from(from) / f64::from(to);
+    let reach = ratio.max(1.0);
+    (0..to)
+        .map(|i| {
+            let center = (f64::from(i) + 0.5) * ratio;
+            let first = (center - reach).floor().max(0.0) as u32;
+            let end = ((center + reach).ceil() as u32).min(from);
+            let shares: Vec<f64> = (first..end)
+                .map(|x| (1.0 - ((f64::from(x) + 0.5 - center) / reach).abs()).max(0.0))
+                .collect();
+            let total: f64 = shares.iter().sum();
+            let one = f64::from(1 << WEIGHT_BITS);
+            let mut weights: Vec<i32> = shares
+                .iter()
+                .map(|share| (share / total * one).round() as i32)
+                .collect();
+            let middle = weights.len() / 2;
+            weights[middle] += (1 << WEIGHT_BITS) - weights.iter().sum::<i32>();
+            (first as usize, weights)
+        })
+        .collect()
 }
 
 /// Generate a light neutral placeholder JPEG for starter `.docx` templates.
@@ -139,6 +207,41 @@ mod tests {
         assert_eq!(processed.width, 400);
         assert_eq!(processed.height, 200);
         assert!(processed.jpeg_bytes.starts_with(&[0xFF, 0xD8, 0xFF]));
+    }
+
+    #[test]
+    fn shrinking_matches_the_image_crate() {
+        let img = RgbImage::from_fn(640, 361, |x, y| {
+            Rgb([
+                (x * 7 % 256) as u8,
+                (y * 11 % 256) as u8,
+                ((x ^ y) % 256) as u8,
+            ])
+        });
+        for (width, height) in [(600, 338), (333, 188), (1, 1), (639, 1)] {
+            let ours = shrink(&img, width, height);
+            let theirs =
+                image::imageops::resize(&img, width, height, image::imageops::FilterType::Triangle);
+            let worst = ours
+                .iter()
+                .zip(theirs.iter())
+                .map(|(a, b)| a.abs_diff(*b))
+                .max();
+            assert!(worst <= Some(2), "{width}x{height}: {worst:?}");
+        }
+    }
+
+    #[test]
+    fn transparent_parts_become_white() {
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(300, 100, image::Rgba([0, 0, 0, 0]))
+            .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        for max_width in [200, 1000] {
+            let done = process_image(&png, max_width, 95).unwrap();
+            let out = image::load_from_memory(&done.jpeg_bytes).unwrap().to_rgb8();
+            assert!(out.iter().all(|byte| *byte > 250), "{max_width}");
+        }
     }
 
     /// A JPEG, left half red and right half blue, with this EXIF orientation.

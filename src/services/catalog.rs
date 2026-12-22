@@ -93,18 +93,20 @@ struct ChoiceTemplateRow {
 /// ordered by family, version number, then template label. Versions without such a template are
 /// left out. At most [`MAX_CHOICES`].
 pub async fn list_choices() -> Result<Vec<DocChoice>> {
-    let doc_types: Vec<DocTypeRow> = db::table("doc_types")
-        .filter(col("is_active").eq(true))
-        .get()
-        .await?;
-    if doc_types.is_empty() {
-        return Ok(Vec::new());
-    }
-    let templates: Vec<ChoiceTemplateRow> = db::table("doc_templates")
-        .select(["id", "doc_type_id", "filename", "format", "label"])
-        .filter(col("is_active").eq(true))
-        .get()
-        .await?;
+    let doc_types = async {
+        db::table("doc_types")
+            .filter(col("is_active").eq(true))
+            .get::<DocTypeRow>()
+            .await
+    };
+    let templates = async {
+        db::table("doc_templates")
+            .select(["id", "doc_type_id", "filename", "format", "label"])
+            .filter(col("is_active").eq(true))
+            .get::<ChoiceTemplateRow>()
+            .await
+    };
+    let (doc_types, templates) = tokio::try_join!(doc_types, templates)?;
 
     let mut rows: Vec<(String, i32, String, i64, DocChoice)> = Vec::new();
     for dt in &doc_types {
@@ -134,7 +136,10 @@ pub async fn list_choices() -> Result<Vec<DocChoice>> {
 pub enum StartOutcome {
     /// A new draft session exists; show the first step from these values.
     Started {
+        session_id: i64,
         doc_type: DocTypeRow,
+        /// Label of the pinned template.
+        template_label: Option<String>,
         schema: DocSchema,
         status: &'static str,
         step_key: Option<String>,
@@ -153,27 +158,30 @@ pub async fn start_session(
     doc_type_id: i64,
     template_id: Option<i64>,
 ) -> Result<StartOutcome> {
-    let Some(doc_type): Option<DocTypeRow> = db::table("doc_types")
-        .filter(col("id").eq(doc_type_id) & col("is_active").eq(true))
-        .first()
-        .await?
-    else {
+    let doc_type = async {
+        db::table("doc_types")
+            .filter(col("id").eq(doc_type_id) & col("is_active").eq(true))
+            .first::<DocTypeRow>()
+            .await
+    };
+    let template = async {
+        let Some(template_id) = template_id else {
+            return Ok(None);
+        };
+        db::table("doc_templates")
+            .select(["id", "doc_type_id", "filename", "format", "label"])
+            .filter(col("id").eq(template_id) & col("is_active").eq(true))
+            .first::<ChoiceTemplateRow>()
+            .await
+    };
+    let (doc_type, template) = tokio::try_join!(doc_type, template)?;
+    let Some(doc_type) = doc_type else {
         return Ok(StartOutcome::Unavailable);
     };
-    if let Some(template_id) = template_id {
-        let tpl_format = OutputFormat::from_str_loose(&doc_type.output_format).template_format();
-        let usable = db::table("doc_templates")
-            .filter(
-                col("id").eq(template_id)
-                    & col("doc_type_id").eq(doc_type.id)
-                    & col("format").eq(tpl_format)
-                    & col("is_active").eq(true),
-            )
-            .exists()
-            .await?;
-        if !usable {
-            return Ok(StartOutcome::Unavailable);
-        }
+    let tpl_format = OutputFormat::from_str_loose(&doc_type.output_format).template_format();
+    let template = template.filter(|t| t.doc_type_id == doc_type.id && t.format == tpl_format);
+    if template_id.is_some() && template.is_none() {
+        return Ok(StartOutcome::Unavailable);
     }
 
     let schema = DocSchema::from_json(&doc_type.schema_json)
@@ -190,21 +198,27 @@ pub async fn start_session(
             updated_at: now.clone(),
         })
         .await?;
-    db::table("doc_sessions")
-        .insert(values! {
-            discord_user_id: user_key,
-            doc_type_id: doc_type.id,
-            status: status,
-            current_step_key: step_key.clone(),
-            fields_data: "{}",
-            template_id: template_id,
-            created_at: now.clone(),
-            updated_at: now,
-        })
+    let session_id = db::table("doc_sessions")
+        .insert_get_id(
+            values! {
+                discord_user_id: user_key,
+                doc_type_id: doc_type.id,
+                status: status,
+                current_step_key: step_key.clone(),
+                fields_data: "{}",
+                template_id: template_id,
+                created_at: now.clone(),
+                updated_at: now,
+            },
+            "id",
+        )
         .await?;
 
     Ok(StartOutcome::Started {
+        session_id,
         doc_type,
+        template_label: template
+            .map(|t| t.label.unwrap_or_else(|| label_from_filename(&t.filename))),
         schema,
         status,
         step_key,

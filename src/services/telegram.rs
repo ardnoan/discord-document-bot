@@ -3,6 +3,8 @@
 //! Alamat API Telegram memuat token bot, jadi URL tidak boleh muncul di error, log, atau browser:
 //! setiap error dari `reqwest` dibuang URL-nya sebelum disimpan.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use laravel::Result;
@@ -177,6 +179,8 @@ pub struct TelegramClient {
     http: reqwest::Client,
     base: String,
     token: String,
+    /// See [`Self::swap_newest_prompt`].
+    prompts: Arc<Mutex<HashMap<i64, i64>>>,
 }
 
 impl TelegramClient {
@@ -195,6 +199,17 @@ impl TelegramClient {
                 .unwrap_or_default(),
             base: base.into(),
             token: token.trim().into(),
+            prompts: Arc::default(),
+        }
+    }
+
+    /// Remembers the newest message with buttons in a chat (`None`: there is none now), and
+    /// returns the one before. Lost at a restart; old buttons then go when they are pressed.
+    pub fn swap_newest_prompt(&self, chat_id: i64, newest: Option<i64>) -> Option<i64> {
+        let mut prompts = self.prompts.lock().unwrap_or_else(|p| p.into_inner());
+        match newest {
+            Some(message_id) => prompts.insert(chat_id, message_id),
+            None => prompts.remove(&chat_id),
         }
     }
 
@@ -297,8 +312,22 @@ impl TelegramClient {
         Ok(message["message_id"].as_i64().unwrap_or(0))
     }
 
-    /// A menu becomes one button per choice.
-    pub async fn send_select(&self, chat_id: i64, text: &str, select: &SelectDef) -> Answer<()> {
+    /// Shows "typing…" in the chat until the next message, at most 5 seconds.
+    pub async fn show_typing(&self, chat_id: i64) -> Answer<()> {
+        let params = json!({ "chat_id": chat_id, "action": "typing" });
+        self.call("sendChatAction", &params).await?;
+        Ok(())
+    }
+
+    /// Takes the buttons off one of the bot's messages; its text stays.
+    pub async fn remove_buttons(&self, chat_id: i64, message_id: i64) -> Answer<()> {
+        let params = json!({ "chat_id": chat_id, "message_id": message_id });
+        self.call("editMessageReplyMarkup", &params).await?;
+        Ok(())
+    }
+
+    /// A menu becomes one button per choice. Returns the new message's id.
+    pub async fn send_select(&self, chat_id: i64, text: &str, select: &SelectDef) -> Answer<i64> {
         let rows: Vec<Value> = select
             .options
             .iter()
@@ -306,8 +335,8 @@ impl TelegramClient {
             .map(|(label, value)| json!([{ "text": label, "callback_data": value }]))
             .collect();
         let params = message_params(chat_id, text, &json!({ "inline_keyboard": rows }));
-        self.call("sendMessage", &params).await?;
-        Ok(())
+        let message = self.call("sendMessage", &params).await?;
+        Ok(message["message_id"].as_i64().unwrap_or(0))
     }
 
     /// Replaces a message of the bot, buttons included.

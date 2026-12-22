@@ -3,6 +3,7 @@ use std::future::Future;
 use std::time::Instant;
 
 use chrono::Utc;
+use futures_util::StreamExt;
 use laravel::Result;
 use laravel::db::{self, col, values};
 use serde::{Deserialize, Serialize};
@@ -76,6 +77,18 @@ pub struct SessionPhotoRow {
 /// See its use in [`generate_document_for_session`].
 static PHOTO_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
+/// Photos downloaded ahead at the same time, by all jobs together. Each is held in memory (at most
+/// 20–25 MB) until it was processed.
+const DOWNLOADS: usize = 4;
+static DOWNLOAD_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(DOWNLOADS);
+
+/// A downloaded photo waiting to be processed.
+struct RawPhoto {
+    bytes: Vec<u8>,
+    download_ms: i64,
+    _slot: tokio::sync::SemaphorePermit<'static>,
+}
+
 /// Downloads the photos of a draft from the platform they were sent on.
 pub trait PhotoSource: Sync {
     fn fetch(&self, photo: &SessionPhotoRow) -> impl Future<Output = Result<Vec<u8>>> + Send;
@@ -140,8 +153,16 @@ impl GenerationMetrics {
     }
 }
 
+/// What the log says about a document besides its [`GenerationMetrics`]; see [`log_generation`].
+pub struct GenerationLog {
+    session_id: i64,
+    user_key: String,
+    doc_type_slug: String,
+    output_format: &'static str,
+}
+
 pub struct GeneratedDocument {
-    pub log_id: Option<i64>,
+    pub log: GenerationLog,
     /// Template the document was rendered with.
     pub template_id: i64,
     pub filename: String,
@@ -154,6 +175,25 @@ pub struct GeneratedDocument {
 
 fn to_kb(bytes: usize) -> i64 {
     ((bytes as f64) / 1024.0).round() as i64
+}
+
+async fn download_photo(
+    source: &impl PhotoSource,
+    idx: usize,
+    row: &SessionPhotoRow,
+) -> Result<RawPhoto> {
+    // Slots go out in order, so the photo a job waits for always gets one first.
+    let slot = DOWNLOAD_SLOTS.acquire().await.map_err(lerr)?;
+    let t_dl = Instant::now();
+    let bytes = source
+        .fetch(row)
+        .await
+        .map_err(|e| lerr(format!("Gagal mengunduh foto #{}: {e}", idx + 1)))?;
+    Ok(RawPhoto {
+        bytes,
+        download_ms: t_dl.elapsed().as_millis() as i64,
+        _slot: slot,
+    })
 }
 
 /// Fetch active photos from Discord CDN on demand (refreshing expired signed URLs if needed),
@@ -176,23 +216,23 @@ pub async fn generate_document_for_session(
     // 1. DB Load (template + photo metadata)
     let t_db = Instant::now();
     // The session's chosen template (even if deactivated since), else the newest active one.
-    let template: DocTemplateRow =
-        catalog::template_for_session(doc_type.id, tpl_format, session.template_id)
-            .await?
-            .ok_or_else(|| {
-                laravel::Error::msg(format!(
-                    "Template aktif ({}) untuk dokumen '{}' belum diunggah. Upload lewat Web Admin atau /admin_upload_template {}",
-                    tpl_format, doc_type.name, doc_type.slug
-                ))
-            })?;
+    let template = catalog::template_for_session(doc_type.id, tpl_format, session.template_id);
+    let photo_rows = async {
+        db::table("session_photos")
+            .filter(col("session_id").eq(session.id))
+            .order_by(col("sort_order").asc())
+            .order_by(col("id").asc())
+            .get::<SessionPhotoRow>()
+            .await
+    };
+    let (template, photo_rows) = tokio::try_join!(template, photo_rows)?;
+    let template: DocTemplateRow = template.ok_or_else(|| {
+        laravel::Error::msg(format!(
+            "Template aktif ({}) untuk dokumen '{}' belum diunggah. Upload lewat Web Admin atau /admin_upload_template {}",
+            tpl_format, doc_type.name, doc_type.slug
+        ))
+    })?;
     let template_id = template.id;
-
-    let photo_rows: Vec<SessionPhotoRow> = db::table("session_photos")
-        .filter(col("session_id").eq(session.id))
-        .order_by(col("sort_order").asc())
-        .order_by(col("id").asc())
-        .get()
-        .await?;
     metrics.db_load_ms = t_db.elapsed().as_millis() as i64;
 
     tracing::info!(
@@ -221,75 +261,98 @@ pub async fn generate_document_for_session(
         })
         .collect();
 
-    // 2. Download & 3. Image Process (per photo)
+    // 2. Download, several photos at a time, while 3. Image Process does them one by one in order.
+    let t_photos = Instant::now();
+    let (ready, mut downloaded) = tokio::sync::mpsc::channel::<RawPhoto>(DOWNLOADS);
+    let downloads: Vec<_> = photo_rows
+        .iter()
+        .enumerate()
+        .map(|(idx, row)| download_photo(source, idx, row))
+        .collect();
+    let download_all = async {
+        let mut downloads = futures_util::stream::iter(downloads).buffered(DOWNLOADS);
+        while let Some(photo) = downloads.next().await {
+            // Only fails when processing has stopped with an error of its own.
+            if ready.send(photo?).await.is_err() {
+                break;
+            }
+        }
+        drop(ready);
+        Ok::<_, laravel::Error>(())
+    };
     let mut rendered_photos: Vec<RenderPhotoItem> = Vec::with_capacity(photo_rows.len());
-    for (idx, row) in photo_rows.iter().enumerate() {
-        let t_dl = Instant::now();
-        let raw = source
-            .fetch(row)
+    let process_all = async {
+        for (idx, row) in photo_rows.iter().enumerate() {
+            // Closed early means a download failed, which `download_all` reports.
+            let Some(photo) = downloaded.recv().await else {
+                break;
+            };
+            let dl_ms = photo.download_ms;
+            let raw_kb = to_kb(photo.bytes.len());
+            metrics.raw_total_kb += raw_kb;
+
+            let t_proc = Instant::now();
+            let (max_width, quality) = (
+                schema.image_rules.max_width_px,
+                schema.image_rules.jpeg_quality,
+            );
+            // Decoding is the hungriest step, so all jobs together do one photo at a time. The permit
+            // goes along: the photo keeps its memory even if this job is dropped meanwhile.
+            let permit = PHOTO_SLOT.acquire().await.map_err(lerr)?;
+            let processed = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                process_image(&photo.bytes, max_width, quality)
+            })
             .await
-            .map_err(|e| lerr(format!("Gagal mengunduh foto #{}: {e}", idx + 1)))?;
-        let dl_ms = t_dl.elapsed().as_millis() as i64;
-        let raw_kb = to_kb(raw.len());
-        metrics.download_ms += dl_ms;
-        metrics.raw_total_kb += raw_kb;
+            .map_err(lerr)?
+            .map_err(|e| lerr(format!("Gagal memproses foto #{}: {e}", idx + 1)))?;
+            let proc_ms = t_proc.elapsed().as_millis() as i64;
+            let out_kb = to_kb(processed.jpeg_bytes.len());
+            metrics.process_ms += proc_ms;
+            metrics.processed_total_kb += out_kb;
 
-        let t_proc = Instant::now();
-        let (max_width, quality) = (
-            schema.image_rules.max_width_px,
-            schema.image_rules.jpeg_quality,
-        );
-        // Decoding is the hungriest step, so all jobs together do one photo at a time. The permit
-        // goes along: the photo keeps its memory even if this job is dropped meanwhile.
-        let permit = PHOTO_SLOT.acquire().await.map_err(lerr)?;
-        let processed = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            process_image(&raw, max_width, quality)
-        })
-        .await
-        .map_err(lerr)?
-        .map_err(|e| lerr(format!("Gagal memproses foto #{}: {e}", idx + 1)))?;
-        let proc_ms = t_proc.elapsed().as_millis() as i64;
-        let out_kb = to_kb(processed.jpeg_bytes.len());
-        metrics.process_ms += proc_ms;
-        metrics.processed_total_kb += out_kb;
+            tracing::info!(
+                session_id = session.id,
+                photo = idx + 1,
+                download_ms = dl_ms,
+                raw_kb,
+                process_ms = proc_ms,
+                out_kb,
+                dims = %format!("{}x{}", processed.width, processed.height),
+                "Processed photo"
+            );
 
-        tracing::info!(
-            session_id = session.id,
-            photo = idx + 1,
-            download_ms = dl_ms,
-            raw_kb,
-            process_ms = proc_ms,
-            out_kb,
-            dims = %format!("{}x{}", processed.width, processed.height),
-            "Processed photo"
-        );
+            metrics.photos.push(PhotoTiming {
+                index: idx + 1,
+                download_ms: dl_ms,
+                process_ms: proc_ms,
+                raw_kb,
+                out_kb,
+                width: processed.width,
+                height: processed.height,
+            });
 
-        metrics.photos.push(PhotoTiming {
-            index: idx + 1,
-            download_ms: dl_ms,
-            process_ms: proc_ms,
-            raw_kb,
-            out_kb,
-            width: processed.width,
-            height: processed.height,
-        });
+            let section_label = row
+                .section_key
+                .as_deref()
+                .and_then(|k| schema.find_section(k))
+                .map(|s| s.label.clone())
+                .unwrap_or_else(|| "Lampiran".into());
 
-        let section_label = row
-            .section_key
-            .as_deref()
-            .and_then(|k| schema.find_section(k))
-            .map(|s| s.label.clone())
-            .unwrap_or_else(|| "Lampiran".into());
-
-        rendered_photos.push(RenderPhotoItem {
-            index: idx + 1,
-            section_key: row.section_key.clone(),
-            section_label,
-            caption: row.caption.clone().unwrap_or_default(),
-            image: processed,
-        });
-    }
+            rendered_photos.push(RenderPhotoItem {
+                index: idx + 1,
+                section_key: row.section_key.clone(),
+                section_label,
+                caption: row.caption.clone().unwrap_or_default(),
+                image: processed,
+            });
+        }
+        Ok::<_, laravel::Error>(())
+    };
+    tokio::try_join!(download_all, process_all)?;
+    // Downloads overlap with each other and with processing. What counts is the time they add, so
+    // that the stages sum up to the total.
+    metrics.download_ms = (t_photos.elapsed().as_millis() as i64 - metrics.process_ms).max(0);
 
     let mut sections: Vec<RenderSectionItem> = Vec::new();
     for sec in &schema.photo_sections {
@@ -416,30 +479,13 @@ pub async fn generate_document_for_session(
         "Document rendered successfully (awaiting Discord upload)"
     );
 
-    let metrics_json = serde_json::to_string(&metrics).ok();
-    let now = laravel::now();
-    let log_id = db::table("generation_logs")
-        .insert_get_id(
-            values! {
-                session_id: session.id,
-                discord_user_id: session.discord_user_id.clone(),
-                doc_type_slug: doc_type.slug.clone(),
-                output_format: format.as_str(),
-                photo_count: photo_rows.len() as i32,
-                duration_ms: metrics.total_ms,
-                status: "success",
-                error_message: Option::<String>::None,
-                metrics_json: metrics_json,
-                created_at: now.clone(),
-                updated_at: now,
-            },
-            "id",
-        )
-        .await
-        .ok();
-
     Ok(GeneratedDocument {
-        log_id,
+        log: GenerationLog {
+            session_id: session.id,
+            user_key: session.discord_user_id.clone(),
+            doc_type_slug: doc_type.slug.clone(),
+            output_format: format.as_str(),
+        },
         template_id,
         filename,
         mime_type: format.mime_type().to_string(),
@@ -448,6 +494,32 @@ pub async fn generate_document_for_session(
         duration_ms: metrics.total_ms,
         metrics,
     })
+}
+
+/// Writes the log row of a generated document and returns its id. It says "success" from here on;
+/// [`record_upload_timing`] corrects that when the document can't be delivered.
+pub async fn log_generation(log: &GenerationLog, metrics: &GenerationMetrics) -> Option<i64> {
+    let now = laravel::now();
+    db::table("generation_logs")
+        .insert_get_id(
+            values! {
+                session_id: log.session_id,
+                discord_user_id: log.user_key.clone(),
+                doc_type_slug: log.doc_type_slug.clone(),
+                output_format: log.output_format,
+                photo_count: metrics.photos.len() as i32,
+                duration_ms: metrics.total_ms,
+                status: "success",
+                error_message: Option::<String>::None,
+                metrics_json: serde_json::to_string(metrics).ok(),
+                created_at: now.clone(),
+                updated_at: now,
+            },
+            "id",
+        )
+        .await
+        .inspect_err(|err| tracing::warn!(error = %err, "Saving the generation log failed"))
+        .ok()
 }
 
 /// Update the generation log row with Discord upload duration (`upload_ms`), final `total_ms`,
@@ -460,8 +532,11 @@ pub async fn record_upload_timing(
     sent: std::result::Result<Option<StoredFile>, String>,
 ) {
     metrics.upload_ms = upload_ms;
-    metrics.total_ms =
-        metrics.db_load_ms + metrics.download_ms + metrics.process_ms + metrics.render_ms + upload_ms;
+    metrics.total_ms = metrics.db_load_ms
+        + metrics.download_ms
+        + metrics.process_ms
+        + metrics.render_ms
+        + upload_ms;
     metrics.recompute_bottleneck();
 
     tracing::info!(
@@ -479,45 +554,32 @@ pub async fn record_upload_timing(
         "Document pipeline complete"
     );
 
-    if let Some(id) = log_id {
-        if let Ok(metrics_json) = serde_json::to_string(&metrics) {
-            let _ = db::table("generation_logs")
-                .filter(col("id").eq(id))
-                .update(values! {
-                    duration_ms: metrics.total_ms,
-                    metrics_json: metrics_json,
-                    updated_at: laravel::now(),
-                })
-                .await;
+    let Some(id) = log_id else {
+        return;
+    };
+    let mut changes = values! {
+        duration_ms: metrics.total_ms,
+        metrics_json: serde_json::to_string(&metrics).ok(),
+        updated_at: laravel::now(),
+    };
+    match sent {
+        Ok(Some(file)) => {
+            changes = changes
+                .set("filename", file.filename)
+                .set("file_size", file.size)
+                .set("file_platform", file.platform)
+                .set("file_ref", file.file_ref.to_string());
         }
-        let file = match sent {
-            Ok(file) => file,
-            Err(err) => {
-                // The row was written as a success before the upload, but nobody got the file.
-                let marked = db::table("generation_logs")
-                    .filter(col("id").eq(id))
-                    .update(values! { status: "error", error_message: err })
-                    .await;
-                if let Err(err) = marked {
-                    tracing::warn!(error = %err, log_id = id, "Marking the failed upload failed");
-                }
-                None
-            }
-        };
-        if let Some(file) = file {
-            let saved = db::table("generation_logs")
-                .filter(col("id").eq(id))
-                .update(values! {
-                    filename: file.filename,
-                    file_size: file.size,
-                    file_platform: file.platform,
-                    file_ref: file.file_ref.to_string(),
-                })
-                .await;
-            if let Err(err) = saved {
-                tracing::warn!(error = %err, log_id = id, "Saving the sent file's location failed");
-            }
-        }
+        Ok(None) => {}
+        // The row was written as a success before the upload, but nobody got the file.
+        Err(err) => changes = changes.set("status", "error").set("error_message", err),
+    }
+    let saved = db::table("generation_logs")
+        .filter(col("id").eq(id))
+        .update(changes)
+        .await;
+    if let Err(err) = saved {
+        tracing::warn!(error = %err, log_id = id, "Updating the generation log failed");
     }
 }
 

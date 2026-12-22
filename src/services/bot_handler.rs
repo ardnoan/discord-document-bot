@@ -15,8 +15,8 @@ use crate::domain::schema::{DocSchema, OutputFormat, PortableDocConfig};
 use crate::domain::session_machine::STATUS_COLLECTING_FIELDS;
 use crate::services::discord::{
     self, CALLBACK_PONG, DiscordAttachment, DiscordClient, DiscordInteraction, DiscordMessage,
-    DiscordUser, FileMessage, INTERACTION_APP_COMMAND, INTERACTION_MESSAGE_COMPONENT, INTERACTION_MODAL_SUBMIT,
-    INTERACTION_PING,
+    DiscordUser, FileMessage, INTERACTION_APP_COMMAND, INTERACTION_MESSAGE_COMPONENT,
+    INTERACTION_MODAL_SUBMIT, INTERACTION_PING,
 };
 use crate::services::doc_service::DocTypeRow;
 use crate::services::flow::{
@@ -224,15 +224,9 @@ pub async fn handle_interaction(
     };
 
     match interaction.kind {
-        INTERACTION_APP_COMMAND => {
-            handle_slash_command(interaction, user, access).await
-        }
-        INTERACTION_MESSAGE_COMPONENT => {
-            handle_component(interaction, user).await
-        }
-        INTERACTION_MODAL_SUBMIT => {
-            handle_modal_submit(interaction, user).await
-        }
+        INTERACTION_APP_COMMAND => handle_slash_command(interaction, user, access).await,
+        INTERACTION_MESSAGE_COMPONENT => handle_component(interaction, user).await,
+        INTERACTION_MODAL_SUBMIT => handle_modal_submit(interaction, user).await,
         _ => Ok(InteractionOutcome {
             response: discord::msg_response("Tipe interaksi tidak didukung.", &[], true),
             deferred: None,
@@ -650,14 +644,12 @@ pub async fn handle_gateway_message(
             "!cancel" => {
                 let (text, _) = reply_parts(cancel_active_session(&msg.author.id).await?);
                 retire_prompt(dc, &msg.author.id, None).await;
-                dc.send_channel_message(&msg.channel_id, &text, &[])
-                    .await?;
+                dc.send_channel_message(&msg.channel_id, &text, &[]).await?;
                 return Ok(());
             }
             "!help" => {
                 let text = build_help_text(access.is_admin());
-                dc.send_channel_message(&msg.channel_id, &text, &[])
-                    .await?;
+                dc.send_channel_message(&msg.channel_id, &text, &[]).await?;
                 return Ok(());
             }
             "!create_doc" | "!done" => {
@@ -720,13 +712,19 @@ pub async fn handle_gateway_message(
         } else {
             Some(trimmed.to_string())
         };
-        let (content, rows) = save_photos_for_user(
+        let draft = get_active_session(&msg.author.id).await?;
+        let draft_id = draft.as_ref().map(|draft| draft.id);
+        let (content, mut rows) = flow::save_photos(
+            draft,
             &msg.author.id,
             &incoming_photos(&msg.attachments, caption),
             Some(&msg.channel_id),
             Some(&msg.id),
         )
         .await?;
+        if let Some(draft) = draft_id {
+            rows = flow::tie_rows(draft, rows, MAX_CUSTOM_ID);
+        }
         send_prompt(dc, &msg, &content, rows).await?;
         return Ok(());
     }
@@ -746,7 +744,10 @@ pub async fn handle_gateway_message(
 }
 
 /// The images among `attachments`, all with the message's caption.
-fn incoming_photos(attachments: &[DiscordAttachment], caption: Option<String>) -> Vec<IncomingPhoto> {
+fn incoming_photos(
+    attachments: &[DiscordAttachment],
+    caption: Option<String>,
+) -> Vec<IncomingPhoto> {
     attachments
         .iter()
         .filter(|a| a.is_image())
