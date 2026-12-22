@@ -1,9 +1,13 @@
+use std::collections::HashMap;
+use std::future::Future;
 use std::ops::RangeInclusive;
+use std::panic::AssertUnwindSafe;
 use std::time::{Duration, Instant};
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
+use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
@@ -25,12 +29,26 @@ const CLOSE_KEEPING_SESSION: u16 = 4000;
 /// token when the limit is exceeded.
 const SESSION_START_RESERVE: u64 = 5;
 
-/// After this many failed attempts at the session's own address, resume at the normal one.
+/// After this many attempts at the session's own address, resume at the normal one.
 const RESUME_URL_ATTEMPTS: usize = 3;
 
-/// Discord ending this many RESUMEs in a row without a single event means the session is lost,
-/// even if it never says so (op 9).
-const MAX_REFUSED_RESUMES: usize = 5;
+/// This many connections in a row on which Discord never answered RESUME mean the session is
+/// lost, even if Discord doesn't say so (op 9).
+const MAX_UNANSWERED_RESUMES: usize = 5;
+
+/// A session that needed this many reconnects without a stable connection is given up, whatever
+/// the reason.
+const MAX_SESSION_RECONNECTS: usize = 8;
+
+/// Pace of the attempts after a fatal cause in `serve`, and of the ERROR about it.
+const FATAL_RETRY: Duration = Duration::from_secs(5 * 60);
+const FATAL_LOG_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+/// Wait before the Gateway loop is started again after a panic.
+const PANIC_RESTART_WAIT: Duration = Duration::from_secs(60);
+
+/// How long one message may hold up the next ones of the same user.
+const MESSAGE_TURN: Duration = Duration::from_secs(60);
 
 const TOKEN_REJECTED: &str = "DISCORD_BOT_TOKEN salah atau sudah di-reset. Salin token baru dari tab Bot di Discord Developer Portal, lalu jalankan ulang bot.";
 
@@ -46,8 +64,23 @@ pub struct GatewayOptions {
     pub new_session_wait: RangeInclusive<Duration>,
     /// Limit for connecting, for HELLO to arrive, and for each write.
     pub io_timeout: Duration,
+    /// Limit from HELLO until Discord answers IDENTIFY or RESUME.
+    pub answer_timeout: Duration,
+    /// How long a connection must stay online before the waits start from the beginning again.
+    pub stable_after: Duration,
+    pub on_fatal: OnFatal,
     /// Also resume at addresses that are not Discord's. The bot token is sent there.
     pub any_resume_url: bool,
+}
+
+/// What the loop does about a cause that reconnecting can't fix, such as a rejected token.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub enum OnFatal {
+    /// Return the cause.
+    Stop,
+    /// Keep trying at this slow pace, so the bot comes back once the owner fixed the cause.
+    RetryEvery(Duration),
 }
 
 impl Default for GatewayOptions {
@@ -56,6 +89,9 @@ impl Default for GatewayOptions {
             backoff: [0, 1, 2, 5, 10, 30, 60].map(Duration::from_secs),
             new_session_wait: Duration::from_secs(1)..=Duration::from_secs(5),
             io_timeout: Duration::from_secs(15),
+            answer_timeout: Duration::from_secs(60),
+            stable_after: Duration::from_secs(60),
+            on_fatal: OnFatal::Stop,
             any_resume_url: false,
         }
     }
@@ -68,8 +104,37 @@ impl Default for GatewayOptions {
 /// After a lost connection the session is resumed, and Discord replays what was missed.
 /// Returns only when reconnecting can't help, with the cause and how to fix it (already logged).
 pub async fn run_gateway_loop(settings: BotSettings) -> laravel::Error {
+    run_with_policy(settings, OnFatal::Stop).await
+}
+
+/// [`run_gateway_loop`] for the web server: never gives up, since nobody would start it again.
+pub async fn serve_gateway(settings: BotSettings) {
+    let run = || run_with_policy(settings.clone(), OnFatal::RetryEvery(FATAL_RETRY));
+    let _ = restart_after_panic(run, PANIC_RESTART_WAIT).await;
+}
+
+async fn run_with_policy(settings: BotSettings, on_fatal: OnFatal) -> laravel::Error {
     let dc = DiscordClient::new(settings.token.clone(), settings.application_id.clone());
-    run_gateway_loop_with(dc, settings, GatewayOptions::default()).await
+    let options = GatewayOptions {
+        on_fatal,
+        ..GatewayOptions::default()
+    };
+    run_gateway_loop_with(dc, settings, options).await
+}
+
+/// Runs `start` until it returns, again after `wait` each time it panics.
+async fn restart_after_panic<F: Future>(start: impl Fn() -> F, wait: Duration) -> F::Output {
+    loop {
+        // Every run starts from scratch, so nothing half-changed is seen again.
+        if let Ok(output) = AssertUnwindSafe(start()).catch_unwind().await {
+            return output;
+        }
+        tracing::error!(
+            wait_seconds = wait.as_secs(),
+            "Gateway Discord berhenti karena kesalahan internal (panic), dijalankan lagi sebentar lagi"
+        );
+        tokio::time::sleep(wait).await;
+    }
 }
 
 /// [`run_gateway_loop`] with another client and other waits. For tests only.
@@ -87,17 +152,17 @@ pub async fn run_gateway_loop_with(
         url: None,
         session: None,
         reconnects: 0,
-        refused_resumes: 0,
+        awaiting_answer: false,
+        online_since: None,
         offline_since: None,
+        fatal_logged: None,
+        messages: MessageQueue::default(),
     };
     loop {
         let ended = gateway.run_connection().await;
         match gateway.plan_reconnect(ended) {
             Ok(delay) => tokio::time::sleep(delay).await,
-            Err(advice) => {
-                tracing::error!("Gateway Discord berhenti: {advice}");
-                return laravel::Error::msg(advice);
-            }
+            Err(advice) => return laravel::Error::msg(advice),
         }
     }
 }
@@ -109,7 +174,7 @@ enum Next {
     Resume,
     /// The session is gone: start a new one.
     Identify,
-    /// Reconnecting can't help. Says how to fix it.
+    /// Reconnecting can't help until the owner fixes something. Says how to fix it.
     Fatal(&'static str),
 }
 
@@ -187,6 +252,16 @@ struct Session {
     resume_url: Option<String>,
     /// Number of the last event received.
     seq: i64,
+    /// Reconnects in a row for this session without a stable connection.
+    reconnects: usize,
+    /// Connections in a row on which Discord never answered RESUME.
+    unanswered: usize,
+}
+
+impl Session {
+    fn is_worn_out(&self) -> bool {
+        self.unanswered >= MAX_UNANSWERED_RESUMES || self.reconnects >= MAX_SESSION_RECONNECTS
+    }
 }
 
 struct Gateway {
@@ -196,11 +271,16 @@ struct Gateway {
     /// The normal Gateway address, once known.
     url: Option<String>,
     session: Option<Session>,
-    /// Reconnects since the last READY or RESUMED.
+    /// Reconnects in a row without a stable connection.
     reconnects: usize,
-    /// RESUMEs in a row that Discord ended without sending any event.
-    refused_resumes: usize,
+    /// Connected, but Discord has not sent READY, RESUMED or a replayed event yet.
+    awaiting_answer: bool,
+    /// Time of READY or RESUMED on the current connection.
+    online_since: Option<Instant>,
     offline_since: Option<Instant>,
+    /// The last fatal cause logged as ERROR, and when.
+    fatal_logged: Option<(&'static str, Instant)>,
+    messages: MessageQueue,
 }
 
 impl Gateway {
@@ -227,7 +307,7 @@ impl Gateway {
             let own_url = session
                 .resume_url
                 .as_ref()
-                .filter(|_| self.reconnects <= RESUME_URL_ATTEMPTS);
+                .filter(|_| session.reconnects <= RESUME_URL_ATTEMPTS);
             if let Some(url) = own_url.or(self.url.as_ref()) {
                 return Ok(url.clone());
             }
@@ -274,8 +354,10 @@ impl Gateway {
         let timer = tokio::time::sleep(io_timeout);
         tokio::pin!(timer);
         let mut awaiting_ack = false;
-        // RESUME sent, and nothing received since.
-        let mut resuming = false;
+        self.awaiting_answer = true;
+        // Heartbeats alone don't show that Discord accepted IDENTIFY or RESUME. Counts from HELLO.
+        let answer_limit = tokio::time::sleep(self.options.answer_timeout);
+        tokio::pin!(answer_limit);
 
         loop {
             let frame = tokio::select! {
@@ -299,16 +381,17 @@ impl Gateway {
                     timer.as_mut().reset(tokio::time::Instant::now() + interval);
                     continue;
                 }
+                () = &mut answer_limit, if interval.is_some() && self.awaiting_answer => {
+                    close(&mut socket, io_timeout).await;
+                    return Ended::lost("Discord tidak menjawab IDENTIFY atau RESUME");
+                }
             };
 
             let text = match frame {
                 Some(Ok(Message::Text(text))) => text,
                 // Returning drops the socket before the close frame is echoed, so Discord never
                 // gets a 1000 or 1001 back.
-                Some(Ok(Message::Close(frame))) => {
-                    self.count_refused_resume(resuming);
-                    return Ended::closed(frame);
-                }
+                Some(Ok(Message::Close(frame))) => return Ended::closed(frame),
                 Some(Ok(_)) => continue,
                 Some(Err(err)) => return Ended::lost(format!("koneksi putus: {err}")),
                 None => return Ended::lost("koneksi putus"),
@@ -328,8 +411,11 @@ impl Gateway {
                     interval = Some(every);
                     // Discord asks for a random first beat, so bots don't all beat at once.
                     let first = every.mul_f64(fastrand::f64());
-                    timer.as_mut().reset(tokio::time::Instant::now() + first);
-                    resuming = self.session.is_some();
+                    let now = tokio::time::Instant::now();
+                    timer.as_mut().reset(now + first);
+                    answer_limit
+                        .as_mut()
+                        .reset(now + self.options.answer_timeout);
                     if let Err(ended) = send(&mut socket, &self.greeting(), io_timeout).await {
                         return ended;
                     }
@@ -349,7 +435,6 @@ impl Gateway {
                     };
                 }
                 Some(9) => {
-                    self.count_refused_resume(resuming);
                     close(&mut socket, io_timeout).await;
                     return Ended {
                         next: Next::after_invalid_session(payload["d"].as_bool() == Some(true)),
@@ -359,8 +444,7 @@ impl Gateway {
                     };
                 }
                 Some(0) => {
-                    resuming = false;
-                    self.refused_resumes = 0;
+                    self.awaiting_answer = false;
                     self.handle_dispatch(&payload);
                 }
                 _ => {}
@@ -373,8 +457,9 @@ impl Gateway {
     fn handle_dispatch(&mut self, payload: &Value) {
         let data = &payload["d"];
         let seq = payload["s"].as_i64();
-        if let (Some(session), Some(seq)) = (&mut self.session, seq) {
-            session.seq = seq;
+        if let Some(session) = &mut self.session {
+            session.unanswered = 0;
+            session.seq = seq.unwrap_or(session.seq);
         }
         match payload["t"].as_str().unwrap_or("") {
             "READY" => {
@@ -382,6 +467,8 @@ impl Gateway {
                     id: id.to_string(),
                     resume_url: self.resume_url(&data["resume_gateway_url"]),
                     seq: seq.unwrap_or(0),
+                    reconnects: 0,
+                    unanswered: 0,
                 });
                 let bot = data["user"]["username"].as_str().unwrap_or("bot");
                 let offline_seconds = self.back_online();
@@ -391,13 +478,13 @@ impl Gateway {
                 let offline_seconds = self.back_online();
                 tracing::info!(offline_seconds, "Gateway RESUMED");
             }
-            event => handle_event(&self.dc, &self.settings, event, data),
+            event => handle_event(&self.dc, &self.settings, &mut self.messages, event, data),
         }
     }
 
-    /// Resets the waits. Returns how long the bot was offline, in seconds.
+    /// Returns how long the bot was offline, in seconds.
     fn back_online(&mut self) -> Option<f64> {
-        self.reconnects = 0;
+        self.online_since = Some(Instant::now());
         let offline = self.offline_since.take()?.elapsed();
         Some((offline.as_secs_f64() * 10.0).round() / 10.0)
     }
@@ -414,12 +501,6 @@ impl Gateway {
             );
         }
         trusted
-    }
-
-    fn count_refused_resume(&mut self, resuming: bool) {
-        if resuming {
-            self.refused_resumes += 1;
-        }
     }
 
     /// RESUME for the current session, or IDENTIFY for a new one.
@@ -449,17 +530,41 @@ impl Gateway {
         json!({ "op": 1, "d": self.session.as_ref().map(|s| s.seq) })
     }
 
-    /// How long to wait before the next connection, or why there won't be one.
+    /// How long to wait before the next connection, or why there won't be one. Every connection
+    /// and every failed attempt ends here, so this is the only place that counts them.
     fn plan_reconnect(&mut self, ended: Ended) -> Result<Duration, &'static str> {
         self.offline_since.get_or_insert_with(Instant::now);
-        match ended.next {
-            Next::Fatal(advice) => return Err(advice),
-            Next::Identify => self.session = None,
-            Next::Resume if self.refused_resumes >= MAX_REFUSED_RESUMES => self.session = None,
-            Next::Resume => {}
+        // READY or RESUMED alone is not enough: a connection that drops right after it, again
+        // and again, must not reconnect in a tight loop.
+        let stable = self
+            .online_since
+            .take()
+            .is_some_and(|since| since.elapsed() >= self.options.stable_after);
+        if stable {
+            self.reconnects = 0;
         }
-        if self.session.is_none() {
-            self.refused_resumes = 0;
+        let unanswered = std::mem::take(&mut self.awaiting_answer);
+        if let Some(session) = &mut self.session {
+            if stable {
+                session.reconnects = 0;
+            }
+            session.unanswered += usize::from(unanswered);
+        }
+
+        match ended.next {
+            Next::Fatal(advice) => {
+                self.session = None;
+                return self.plan_after_fatal(advice);
+            }
+            Next::Identify => self.session = None,
+            Next::Resume => {
+                if self.session.as_ref().is_some_and(Session::is_worn_out) {
+                    self.session = None;
+                }
+            }
+        }
+        if let Some(session) = &mut self.session {
+            session.reconnects += 1;
         }
 
         let pause = ended.invalid_session || self.session.is_none();
@@ -485,6 +590,28 @@ impl Gateway {
         self.reconnects += 1;
         Ok(delay)
     }
+
+    fn plan_after_fatal(&mut self, advice: &'static str) -> Result<Duration, &'static str> {
+        let OnFatal::RetryEvery(wait) = self.options.on_fatal else {
+            tracing::error!("Gateway Discord berhenti: {advice}");
+            return Err(advice);
+        };
+        let retry_seconds = wait.as_secs();
+        let now = Instant::now();
+        if fatal_is_news(self.fatal_logged, advice, now) {
+            self.fatal_logged = Some((advice, now));
+            tracing::error!(
+                retry_seconds,
+                "Gateway Discord tidak bisa tersambung: {advice}"
+            );
+        } else {
+            tracing::warn!(
+                retry_seconds,
+                "Gateway Discord masih tidak bisa tersambung: {advice}"
+            );
+        }
+        Ok(wait)
+    }
 }
 
 /// Wait before reconnect number `reconnects` (from 0) in a row, plus up to 20% at random. With
@@ -507,11 +634,28 @@ fn reconnect_delay(
     delay.max(min + max.saturating_sub(min).mul_f64(random))
 }
 
-/// How long to wait before a new session may be started; `None` when there are enough left.
+/// Whether a fatal cause deserves an ERROR: not when the same one was logged within the hour.
+fn fatal_is_news(
+    logged: Option<(&'static str, Instant)>,
+    advice: &'static str,
+    now: Instant,
+) -> bool {
+    logged.is_none_or(|(last, at)| last != advice || now.duration_since(at) >= FATAL_LOG_INTERVAL)
+}
+
+/// How long to wait before the session limit is checked again; `None` when there are enough left.
 fn session_limit_wait(limit: &SessionStartLimit) -> Option<Duration> {
-    // At least a second, so a limit that stays low is not checked in a tight loop.
-    (limit.remaining <= SESSION_START_RESERVE)
-        .then(|| Duration::from_millis(limit.reset_after.max(1000)))
+    if limit.remaining > SESSION_START_RESERVE {
+        return None;
+    }
+    let reset_after = match limit.reset_after {
+        // Discord gave no time to wait for.
+        0 => Duration::from_secs(60),
+        // At least a second, so a limit that stays low is not checked in a tight loop.
+        ms => Duration::from_millis(ms.max(1000)),
+    };
+    // Checking again costs no session, and the limit may be reset early.
+    Some(reset_after.min(Duration::from_secs(60 * 60)))
 }
 
 /// Whether `url` is one of Discord's own Gateway servers, over TLS.
@@ -552,14 +696,52 @@ async fn close(socket: &mut Socket, limit: Duration) {
     let _ = tokio::time::timeout(limit, socket.send(Message::Close(Some(frame)))).await;
 }
 
+/// Handles the messages of each user one after another. A replay delivers them all at once, and
+/// each builds on the one before: an answer goes to the next open field, a document takes the
+/// photos saved so far.
+#[derive(Default)]
+struct MessageQueue {
+    /// The newest turn of each user; it ends after all turns before it.
+    last_turns: HashMap<String, JoinHandle<()>>,
+}
+
+impl MessageQueue {
+    /// Runs `work` in the background after the earlier messages of `user`. Work that takes
+    /// longer than `turn` goes on, but no longer holds up the next message.
+    fn push(
+        &mut self,
+        user: String,
+        turn: Duration,
+        work: impl Future<Output = ()> + Send + 'static,
+    ) {
+        self.last_turns.retain(|_, turn| !turn.is_finished());
+        let previous = self.last_turns.remove(&user);
+        let this_turn = laravel::task::spawn(async move {
+            if let Some(previous) = previous {
+                let _ = previous.await;
+            }
+            // In a task of its own, so a panic ends neither this turn's order nor the next turn.
+            let work = laravel::task::spawn(work);
+            let _ = tokio::time::timeout(turn, work).await;
+        });
+        self.last_turns.insert(user, this_turn);
+    }
+}
+
 /// Starts handling one event in the background.
-fn handle_event(dc: &DiscordClient, settings: &BotSettings, event: &str, data: &Value) {
+fn handle_event(
+    dc: &DiscordClient,
+    settings: &BotSettings,
+    messages: &mut MessageQueue,
+    event: &str,
+    data: &Value,
+) {
     match event {
         "MESSAGE_CREATE" => {
             if let Ok(msg) = serde_json::from_value::<DiscordMessage>(data.clone()) {
                 let dc_clone = dc.clone();
                 let settings_clone = settings.clone();
-                laravel::task::spawn(async move {
+                messages.push(msg.author.id.clone(), MESSAGE_TURN, async move {
                     if let Err(err) =
                         bot_handler::handle_gateway_message(&dc_clone, &settings_clone, msg).await
                     {
@@ -612,6 +794,10 @@ fn handle_event(dc: &DiscordClient, settings: &BotSettings, event: &str, data: &
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::sync::mpsc;
+
     use super::*;
 
     #[test]
@@ -668,7 +854,89 @@ mod tests {
         assert_eq!(wait(6, 60_000), None);
         assert_eq!(wait(5, 60_000), Some(Duration::from_secs(60)));
         assert_eq!(wait(0, 60_000), Some(Duration::from_secs(60)));
-        assert_eq!(wait(0, 0), Some(Duration::from_secs(1)));
+        assert_eq!(wait(0, 3), Some(Duration::from_secs(1)));
+        assert_eq!(wait(0, 0), Some(Duration::from_secs(60)));
+        assert_eq!(wait(0, 86_400_000), Some(Duration::from_secs(3600)));
+    }
+
+    #[test]
+    fn a_fatal_cause_is_an_error_once_an_hour() {
+        let logged = Instant::now();
+        let after = |seconds| logged + Duration::from_secs(seconds);
+        assert!(fatal_is_news(None, TOKEN_REJECTED, logged));
+        let last = Some((TOKEN_REJECTED, logged));
+        assert!(!fatal_is_news(last, TOKEN_REJECTED, after(300)));
+        assert!(fatal_is_news(last, TOKEN_REJECTED, after(3600)));
+        assert!(fatal_is_news(last, "sebab lain", after(300)));
+    }
+
+    #[tokio::test]
+    async fn the_loop_starts_again_after_a_panic() {
+        let runs = AtomicUsize::new(0);
+        let run = || async {
+            let run = runs.fetch_add(1, Ordering::SeqCst) + 1;
+            assert!(run == 3, "panic of run {run}, part of the test");
+            run
+        };
+        assert_eq!(restart_after_panic(run, Duration::from_millis(1)).await, 3);
+    }
+
+    /// Queues work for `user` that reports `name` when it is done.
+    fn push(
+        queue: &mut MessageQueue,
+        done: &mpsc::UnboundedSender<&'static str>,
+        user: &str,
+        name: &'static str,
+        work: impl Future<Output = ()> + Send + 'static,
+    ) {
+        let done = done.clone();
+        queue.push(user.into(), Duration::from_millis(300), async move {
+            work.await;
+            let _ = done.send(name);
+        });
+    }
+
+    #[laravel::test(app = crate::testing::create)]
+    async fn messages_of_one_user_take_turns() {
+        let mut queue = MessageQueue::default();
+        let (done, mut finished) = mpsc::unbounded_channel();
+        push(
+            &mut queue,
+            &done,
+            "a",
+            "a slow",
+            tokio::time::sleep(Duration::from_millis(100)),
+        );
+        push(&mut queue, &done, "a", "a panics", async {
+            panic!("part of the test")
+        });
+        push(&mut queue, &done, "a", "a after the panic", async {});
+        push(&mut queue, &done, "b", "b", async {});
+        // Another user doesn't wait; the panicking message never finishes.
+        for expected in ["b", "a slow", "a after the panic"] {
+            assert_eq!(finished.recv().await, Some(expected));
+        }
+
+        // Work that never ends holds up the others only for its turn, and they keep their order.
+        push(&mut queue, &done, "a", "a stuck", std::future::pending());
+        push(
+            &mut queue,
+            &done,
+            "a",
+            "a slow",
+            tokio::time::sleep(Duration::from_millis(50)),
+        );
+        push(&mut queue, &done, "a", "a last", async {});
+        for expected in ["a slow", "a last"] {
+            assert_eq!(finished.recv().await, Some(expected));
+        }
+
+        // Finished turns are forgotten.
+        for turn in queue.last_turns.values_mut() {
+            let _ = turn.await;
+        }
+        push(&mut queue, &done, "c", "c", async {});
+        assert_eq!(queue.last_turns.keys().collect::<Vec<_>>(), ["c"]);
     }
 
     #[test]

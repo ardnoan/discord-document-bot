@@ -52,6 +52,14 @@ impl FakeGateway {
             .is_ok()
     }
 
+    /// Takes the bot's next connection and cuts it before the WebSocket handshake.
+    pub async fn refuse(&self) {
+        tokio::time::timeout(PATIENCE, self.listener.accept())
+            .await
+            .expect("the bot should connect")
+            .expect("accept");
+    }
+
     async fn accept_now(&self) -> Connection {
         let (stream, _) = self.listener.accept().await.expect("accept");
         let mut path = String::new();
@@ -147,6 +155,13 @@ impl Connection {
         tokio::time::timeout(PATIENCE, close)
             .await
             .expect("the bot should close the connection")
+    }
+
+    /// Asserts that the bot sends nothing and keeps the connection for `window`.
+    pub async fn stays_quiet(&mut self, window: Duration) {
+        if let Ok(message) = tokio::time::timeout(window, self.ws.next()).await {
+            panic!("expected silence, got {message:?}");
+        }
     }
 
     async fn next_message(&mut self) -> Option<Message> {
