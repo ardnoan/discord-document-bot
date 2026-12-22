@@ -43,3 +43,11 @@ base64 = "0.22"
 # Batas memori dan CPU untuk proses anak preview (setrlimit), hanya di Linux.
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+
+# Build lokal lebih cepat dan folder target lebih kecil: nomor baris di pesan panic tetap ada, data
+# debugger lengkap tidak. Profil release tidak berubah.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

@@ -1,0 +1,4 @@
+# Linker bawaan Rust, jauh lebih cepat daripada link.exe. Hanya untuk laptop Windows; build Linux
+# di GitHub Actions tidak terpengaruh.
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld.exe"
