@@ -4261,6 +4261,7 @@ mod preview_limits {
                 template: preview::ChildTemplate::Typst { source: source.into() },
                 photos,
                 generated_at: chrono::Utc::now(),
+                lang: Default::default(),
             };
             let program = std::path::Path::new(env!("CARGO_BIN_EXE_discord-doc-bot"));
             let mut child = preview::child_command(program, &preview_child_dir())
