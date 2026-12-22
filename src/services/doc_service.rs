@@ -446,7 +446,7 @@ pub async fn record_upload_timing(
     mut metrics: GenerationMetrics,
     upload_ms: i64,
     filename: &str,
-    file: Option<StoredFile>,
+    sent: std::result::Result<Option<StoredFile>, String>,
 ) {
     metrics.upload_ms = upload_ms;
     metrics.total_ms =
@@ -464,7 +464,8 @@ pub async fn record_upload_timing(
         total_ms = metrics.total_ms,
         output_kb = metrics.output_kb,
         bottleneck = %metrics.bottleneck,
-        "Document pipeline complete (sent to Discord)"
+        sent = sent.is_ok(),
+        "Document pipeline complete"
     );
 
     if let Some(id) = log_id {
@@ -478,6 +479,20 @@ pub async fn record_upload_timing(
                 })
                 .await;
         }
+        let file = match sent {
+            Ok(file) => file,
+            Err(err) => {
+                // The row was written as a success before the upload, but nobody got the file.
+                let marked = db::table("generation_logs")
+                    .filter(col("id").eq(id))
+                    .update(values! { status: "error", error_message: err })
+                    .await;
+                if let Err(err) = marked {
+                    tracing::warn!(error = %err, log_id = id, "Marking the failed upload failed");
+                }
+                None
+            }
+        };
         if let Some(file) = file {
             let saved = db::table("generation_logs")
                 .filter(col("id").eq(id))

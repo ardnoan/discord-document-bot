@@ -773,13 +773,13 @@ pub async fn handle_gateway_message(
                             )
                             .await;
                         let upload_ms = t_send.elapsed().as_millis() as i64;
-                        let file = sent_location(&send_res, &doc.filename, size);
+                        let sent = sent_location(&send_res, &doc.filename, size);
                         record_upload_timing(
                             doc.log_id,
                             doc.metrics,
                             upload_ms,
                             &doc.filename,
-                            file,
+                            sent,
                         )
                         .await;
                         match send_res {
@@ -1526,14 +1526,16 @@ async fn resolve_creator_info(user: &DiscordUser) -> crate::services::typst_gen:
 
 type GeneratedDocument = crate::services::doc_service::GeneratedDocument;
 
-/// Where the document is after `send_res`, when it was sent and Discord said where.
+/// Where the document is after `send_res` (`None` when Discord did not say), or why it was not sent.
 fn sent_location(
     send_res: &Result<Option<SentFile>>,
     filename: &str,
     size: usize,
-) -> Option<StoredFile> {
-    let sent = send_res.as_ref().ok()?.clone()?;
-    Some(sent.into_stored(filename, size))
+) -> std::result::Result<Option<StoredFile>, String> {
+    match send_res {
+        Ok(sent) => Ok(sent.clone().map(|sent| sent.into_stored(filename, size))),
+        Err(err) => Err(err.to_string()),
+    }
 }
 
 fn doc_caption(doc: &GeneratedDocument, doc_name: &str) -> String {
@@ -1765,8 +1767,8 @@ async fn exec_create_doc_deferred(
         .await
     };
     let upload_ms = t_send.elapsed().as_millis() as i64;
-    let file = sent_location(&send_res, &doc.filename, size);
-    record_upload_timing(doc.log_id, doc.metrics, upload_ms, &doc.filename, file).await;
+    let sent = sent_location(&send_res, &doc.filename, size);
+    record_upload_timing(doc.log_id, doc.metrics, upload_ms, &doc.filename, sent).await;
     if let Err(err) = send_res {
         return Err(release_claim_failure(claim, err.to_string()).await);
     }

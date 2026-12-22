@@ -4415,6 +4415,10 @@ async fn create_doc_upload_failure_offers_retry_end_to_end(
 
     assert_eq!(session_status(draft).await?, before);
     assert_eq!(latest_log_file().await?, NO_FILE);
+    // The user never got the file, so the admin log and success rate must not call it a success.
+    let (status, error) = latest_log_status().await?;
+    assert_eq!(status, "error");
+    assert!(error.unwrap_or_default().contains("500"), "the reason is logged");
     let requests = discord.api_requests();
     assert_eq!(
         methods_and_paths(&requests),
@@ -4445,7 +4449,24 @@ async fn create_doc_upload_failure_offers_retry_end_to_end(
     assert_eq!(requests[1].payload()["content"], CREATE_DOC_DONE);
     assert_eq!(session_status(draft).await?, "completed");
     assert_location_saved(&requests[0]).await?;
+    assert_eq!(latest_log_status().await?, ("success".to_string(), None));
     Ok(())
+}
+
+/// Status and error message of the newest `generation_logs` row.
+async fn latest_log_status() -> laravel::Result<(String, Option<String>)> {
+    #[derive(db::FromRow)]
+    struct Row {
+        status: String,
+        error_message: Option<String>,
+    }
+    let row: Option<Row> = db::table("generation_logs")
+        .select(["status", "error_message"])
+        .order_by(col("id").desc())
+        .first()
+        .await?;
+    let row = row.expect("a log row");
+    Ok((row.status, row.error_message))
 }
 
 /// `!create_doc` typed by the admin in channel 555666777.
