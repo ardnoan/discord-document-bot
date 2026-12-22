@@ -4,16 +4,16 @@
   <div class="page-head">
     <div>
       <h1 class="page-title">Whitelist</h1>
-      <p class="page-sub">Hanya user di daftar ini yang bisa memakai bot. Nama lengkap otomatis dipakai sebagai <code>{% raw %}{{generated_by}}{% endraw %}</code> di dokumen.</p>
+      <p class="page-sub">{{ tr("Only users in this list can use the bot. The full name is used as <code>{{generated_by}}</code> in documents.", "Hanya user di daftar ini yang bisa memakai bot. Nama lengkap otomatis dipakai sebagai <code>{{generated_by}}</code> di dokumen.") | safe }}</p>
     </div>
   </div>
 
   <section class="box">
-    <h2>Tambah atau ubah user</h2>
-    <p class="hint">Akun Discord dan Telegram didaftarkan terpisah. ID yang sudah ada akan diperbarui.</p>
+    <h2>{{ tr("Add or change a user", "Tambah atau ubah user") }}</h2>
+    <p class="hint">{{ tr("Discord and Telegram accounts are registered separately. An ID that already exists is updated.", "Akun Discord dan Telegram didaftarkan terpisah. ID yang sudah ada akan diperbarui.") }}</p>
     <ul class="hint">
-      <li><strong>ID Discord</strong>: aktifkan <strong>Developer Mode</strong> di pengaturan Discord, klik kanan profil user, lalu pilih <strong>Copy User ID</strong>.</li>
-      <li><strong>ID Telegram</strong>: minta user mengirim <code>/start</code> ke bot. Bot membalas dengan ID-nya kalau ia belum terdaftar.</li>
+      <li>{{ tr("<strong>Discord ID</strong>: turn on <strong>Developer Mode</strong> in Discord's settings, right-click the user's profile, then choose <strong>Copy User ID</strong>.", "<strong>ID Discord</strong>: aktifkan <strong>Developer Mode</strong> di pengaturan Discord, klik kanan profil user, lalu pilih <strong>Copy User ID</strong>.") | safe }}</li>
+      <li>{{ tr("<strong>Telegram ID</strong>: ask the user to send <code>/start</code> to the bot. The bot replies with their ID if they are not registered yet.", "<strong>ID Telegram</strong>: minta user mengirim <code>/start</code> ke bot. Bot membalas dengan ID-nya kalau ia belum terdaftar.") | safe }}</li>
     </ul>
     <form method="POST" action="/admin/users">
       {{ csrf_field() }}
@@ -26,40 +26,40 @@
           </select>
         </div>
         <div>
-          <label for="user_id">ID user (angka)</label>
+          <label for="user_id">{{ tr("User ID (number)", "ID user (angka)") }}</label>
           <input id="user_id" name="user_id" type="text" inputmode="numeric" pattern="[0-9]+" maxlength="20" required placeholder="123456789012345678">
         </div>
         <div>
-          <label for="full_name">Nama lengkap (untuk dokumen)</label>
+          <label for="full_name">{{ tr("Full name (for documents)", "Nama lengkap (untuk dokumen)") }}</label>
           <input id="full_name" name="full_name" type="text" placeholder="Budi Santoso">
         </div>
         <div>
           <label for="role">Role</label>
           <select id="role" name="role">
-            <option value="user">User: membuat dokumen</option>
-            <option value="admin">Admin: + perintah /admin_* di Discord</option>
+            <option value="user">{{ tr("User: create documents", "User: membuat dokumen") }}</option>
+            <option value="admin">{{ tr("Admin: + /admin_* commands on Discord", "Admin: + perintah /admin_* di Discord") }}</option>
           </select>
         </div>
       </div>
       <div class="form-actions">
-        <button class="btn" type="submit">Simpan ke whitelist</button>
+        <button class="btn" type="submit">{{ tr("Save to whitelist", "Simpan ke whitelist") }}</button>
       </div>
     </form>
   </section>
 
   <section class="box">
-    <h2>Daftar user ({{ users | length }})</h2>
+    <h2>{{ tr("Users", "Daftar user") }} ({{ users | length }})</h2>
     {% if users %}
-      <p class="table-hint">Geser tabel ke samping untuk melihat kolom lain.</p>
-      <div class="table-wrap" tabindex="0" role="region" aria-label="Tabel user whitelist">
+      <p class="table-hint">{{ tr("Scroll the table sideways to see other columns.", "Geser tabel ke samping untuk melihat kolom lain.") }}</p>
+      <div class="table-wrap" tabindex="0" role="region" aria-label="{{ tr("Table of whitelisted users", "Tabel user whitelist") }}">
         <table>
           <thead>
             <tr>
               <th>User</th>
-              <th>Nama di dokumen</th>
+              <th>{{ tr("Name in documents", "Nama di dokumen") }}</th>
               <th>Role</th>
-              <th>Akses</th>
-              <th style="text-align: right;">Aksi</th>
+              <th>{{ tr("Access", "Akses") }}</th>
+              <th style="text-align: right;">{{ tr("Actions", "Aksi") }}</th>
             </tr>
           </thead>
           <tbody>
@@ -72,8 +72,8 @@
                 <td style="min-width: 260px;">
                   <form class="inline-form" method="POST" action="/admin/users/{{ u.id }}/name" style="width: 100%;">
                     {{ csrf_field() }}
-                    <input type="text" name="full_name" value="{{ u.full_name or '' }}" placeholder="Isi nama lengkap" aria-label="Nama di dokumen untuk {{ u.username or u.platform_id }}">
-                    <button class="btn small secondary" type="submit">Simpan</button>
+                    <input type="text" name="full_name" value="{{ u.full_name or '' }}" placeholder="{{ tr("Enter full name", "Isi nama lengkap") }}" aria-label="{{ tr("Name in documents for", "Nama di dokumen untuk") }} {{ u.username or u.platform_id }}">
+                    <button class="btn small secondary" type="submit">{{ tr("Save", "Simpan") }}</button>
                   </form>
                 </td>
                 <td>
@@ -85,9 +85,9 @@
                 </td>
                 <td>
                   {% if u.is_allowed %}
-                    <span class="tag on">Diizinkan</span>
+                    <span class="tag on">{{ tr("Allowed", "Diizinkan") }}</span>
                   {% else %}
-                    <span class="tag err">Diblokir</span>
+                    <span class="tag err">{{ tr("Blocked", "Diblokir") }}</span>
                   {% endif %}
                 </td>
                 <td>
@@ -95,15 +95,15 @@
                     <form class="inline-form" method="POST" action="/admin/users/{{ u.id }}/role">
                       {{ csrf_field() }}
                       <input type="hidden" name="role" value="{% if u.role == 'admin' %}user{% else %}admin{% endif %}">
-                      <button class="btn small line" type="submit">Jadikan {% if u.role == 'admin' %}user{% else %}admin{% endif %}</button>
+                      <button class="btn small line" type="submit">{{ tr("Make", "Jadikan") }} {% if u.role == 'admin' %}user{% else %}admin{% endif %}</button>
                     </form>
                     <form class="inline-form" method="POST" action="/admin/users/{{ u.id }}/toggle">
                       {{ csrf_field() }}
-                      <button class="btn small line" type="submit">{% if u.is_allowed %}Blokir{% else %}Izinkan{% endif %}</button>
+                      <button class="btn small line" type="submit">{% if u.is_allowed %}{{ tr("Block", "Blokir") }}{% else %}{{ tr("Allow", "Izinkan") }}{% endif %}</button>
                     </form>
-                    <form class="inline-form" method="POST" action="/admin/users/{{ u.id }}/delete" onsubmit="return confirm('Hapus user ini dari whitelist?')">
+                    <form class="inline-form" method="POST" action="/admin/users/{{ u.id }}/delete" onsubmit="return confirm({{ tr("Remove this user from the whitelist?", "Hapus user ini dari whitelist?") | js }})">
                       {{ csrf_field() }}
-                      <button class="btn small danger" type="submit">Hapus</button>
+                      <button class="btn small danger" type="submit">{{ tr("Delete", "Hapus") }}</button>
                     </form>
                   </div>
                 </td>
@@ -113,7 +113,7 @@
         </table>
       </div>
     {% else %}
-      <p class="empty">Belum ada user di whitelist. Tambahkan lewat formulir di atas.</p>
+      <p class="empty">{{ tr("There are no users in the whitelist yet. Add one with the form above.", "Belum ada user di whitelist. Tambahkan lewat formulir di atas.") }}</p>
     {% endif %}
   </section>
 {% endblock %}

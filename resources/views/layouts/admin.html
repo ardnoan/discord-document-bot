@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="id">
+<html lang="{{ lang() }}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -7,21 +7,22 @@
 {% include "layouts.pixel" %}
 </head>
 <body>
-  <a class="skip" href="#isi">Langsung ke isi</a>
+  <a class="skip" href="#isi">{{ tr("Skip to content", "Langsung ke isi") }}</a>
   <header class="top">
     <div class="top-in">
-      <a class="brand" href="/admin" aria-label="DocBot, ke Dashboard">
+      <a class="brand" href="/admin" aria-label="{{ tr("DocBot, go to Dashboard", "DocBot, ke Dashboard") }}">
         {% include "layouts.crab" %}
         <span>DOCBOT</span>
       </a>
-      <nav class="menu" aria-label="Menu utama">
+      <nav class="menu" aria-label="{{ tr("Main menu", "Menu utama") }}">
         <a href="/admin"{% if active_nav == 'dashboard' %} aria-current="page"{% endif %}>Dashboard</a>
-        <a href="/admin/doc-types"{% if active_nav == 'doc_types' %} aria-current="page"{% endif %}>Tipe dokumen</a>
+        <a href="/admin/doc-types"{% if active_nav == 'doc_types' %} aria-current="page"{% endif %}>{{ tr("Document types", "Tipe dokumen") }}</a>
         <a href="/admin/users"{% if active_nav == 'users' %} aria-current="page"{% endif %}>Whitelist</a>
         <a href="/admin/logs"{% if active_nav == 'logs' %} aria-current="page"{% endif %}>Log</a>
+        {% include "layouts.lang_switch" %}
         <form method="POST" action="/admin/logout">
           {{ csrf_field() }}
-          <button type="submit">Keluar</button>
+          <button type="submit">{{ tr("Log out", "Keluar") }}</button>
         </form>
       </nav>
     </div>

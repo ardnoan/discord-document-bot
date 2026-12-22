@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use crate::domain::lang::{pick, tr};
 use crate::domain::schema::{DocSchema, FieldDef, InputMode};
 
 pub const STATUS_COLLECTING_FIELDS: &str = "collecting_fields";
@@ -109,7 +110,7 @@ pub fn missing_required_photos(
     let mut errors = Vec::new();
     if input_mode == InputMode::Free || schema.photo_sections.is_empty() {
         if total_photos == 0 {
-            errors.push("Belum ada foto yang diunggah. Kirim minimal 1 foto terlebih dahulu.".into());
+            errors.push(pick("No photos uploaded yet. Send at least 1 photo first.", "Belum ada foto yang diunggah. Kirim minimal 1 foto terlebih dahulu.").into());
         }
         return errors;
     }
@@ -117,15 +118,14 @@ pub fn missing_required_photos(
     for section in &schema.photo_sections {
         let count = counts_by_section.get(&section.key).copied().unwrap_or(0);
         if count < section.min_photos {
-            errors.push(format!(
-                "Bagian \"{}\" butuh minimal {} foto (saat ini: {}).",
+            errors.push(tr!("Section \"{}\" needs at least {} photo(s) (now: {}).", "Bagian \"{}\" butuh minimal {} foto (saat ini: {}).",
                 section.label, section.min_photos, count
             ));
         }
     }
 
     if total_photos == 0 && errors.is_empty() {
-        errors.push("Belum ada foto yang diunggah.".into());
+        errors.push(pick("No photos uploaded yet.", "Belum ada foto yang diunggah.").into());
     }
     errors
 }

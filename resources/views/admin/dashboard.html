@@ -1,76 +1,76 @@
 {% extends "layouts.admin" %}
 {% block title %}Dashboard{% endblock %}
 {% block content %}
-  {% set stage_names = {"download": "unduh", "process": "proses", "render": "render", "upload": "kirim", "none": "-"} %}
+  {% set stage_names = {"download": tr("download", "unduh"), "process": tr("process", "proses"), "render": "render", "upload": tr("send", "kirim"), "none": "-"} %}
   <div class="page-head">
     <div>
       <h1 class="page-title">Dashboard</h1>
-      <p class="page-sub">Ringkasan bot dokumen: tipe dokumen, whitelist, dan dokumen yang sudah dibuat.</p>
+      <p class="page-sub">{{ tr("Overview of the document bot: document types, whitelist, and documents created so far.", "Ringkasan bot dokumen: tipe dokumen, whitelist, dan dokumen yang sudah dibuat.") }}</p>
     </div>
     <div class="row">
-      <a class="btn secondary" href="/admin/users">Kelola whitelist</a>
-      <a class="btn" href="/admin/doc-types/new">Buat tipe dokumen</a>
+      <a class="btn secondary" href="/admin/users">{{ tr("Manage whitelist", "Kelola whitelist") }}</a>
+      <a class="btn" href="/admin/doc-types/new">{{ tr("Create document type", "Buat tipe dokumen") }}</a>
     </div>
   </div>
 
-  <section class="stats" aria-label="Angka utama">
+  <section class="stats" aria-label="{{ tr("Key numbers", "Angka utama") }}">
     <div class="box stat">
-      <p class="stat-lbl">Tipe dokumen aktif</p>
+      <p class="stat-lbl">{{ tr("Active document types", "Tipe dokumen aktif") }}</p>
       <p class="stat-val">{{ active_docs }}<small> / {{ doc_count }}</small></p>
-      <p class="stat-meta">versi aktif dari semua versi</p>
+      <p class="stat-meta">{{ tr("active versions out of all versions", "versi aktif dari semua versi") }}</p>
     </div>
     <div class="box stat">
-      <p class="stat-lbl">User whitelist</p>
+      <p class="stat-lbl">{{ tr("Whitelisted users", "User whitelist") }}</p>
       <p class="stat-val">{{ user_count }}</p>
-      <p class="stat-meta">akun terdaftar</p>
+      <p class="stat-meta">{{ tr("registered accounts", "akun terdaftar") }}</p>
     </div>
     <div class="box stat">
-      <p class="stat-lbl">Dokumen dibuat</p>
+      <p class="stat-lbl">{{ tr("Documents created", "Dokumen dibuat") }}</p>
       <p class="stat-val">{{ total_generated }}</p>
-      <p class="stat-meta">{{ success_count }} sukses · {{ error_count }} error</p>
+      <p class="stat-meta">{{ success_count }} {{ tr("succeeded", "sukses") }} · {{ error_count }} {{ tr("failed", "error") }}</p>
     </div>
     <div class="box stat">
-      <p class="stat-lbl">Foto diproses</p>
+      <p class="stat-lbl">{{ tr("Photos processed", "Foto diproses") }}</p>
       <p class="stat-val">{{ total_photos }}</p>
-      <p class="stat-meta">rata-rata {{ avg_duration_ms }} ms per dokumen</p>
+      <p class="stat-meta">{{ tr("average", "rata-rata") }} {{ avg_duration_ms }} ms {{ tr("per document", "per dokumen") }}</p>
     </div>
   </section>
 
   <div class="grid-2">
     <section class="box">
-      <h2>Tingkat sukses</h2>
+      <h2>{{ tr("Success rate", "Tingkat sukses") }}</h2>
       <div class="meter">
         <span class="meter-lbl" aria-hidden="true">HP</span>
-        <div class="bar" role="img" aria-label="Tingkat sukses {{ success_rate }} persen"><i style="width: {{ success_rate }}%;"></i></div>
+        <div class="bar" role="img" aria-label="{{ tr("Success rate", "Tingkat sukses") }} {{ success_rate }}%"><i style="width: {{ success_rate }}%;"></i></div>
         <span class="meter-val">{{ success_rate }}%</span>
       </div>
       {% if total_generated %}
-        <p class="muted">{{ success_count }} dari {{ success_count + error_count }} dokumen berhasil dibuat.</p>
+        <p class="muted">{{ success_count }} {{ tr("of", "dari") }} {{ success_count + error_count }} {{ tr("documents were created successfully.", "dokumen berhasil dibuat.") }}</p>
       {% else %}
-        <p class="muted">Belum ada dokumen yang dibuat.</p>
+        <p class="muted">{{ tr("No documents have been created yet.", "Belum ada dokumen yang dibuat.") }}</p>
       {% endif %}
     </section>
 
     <section class="box">
       <div class="box-head">
-        <h2>Rata-rata waktu per tahap</h2>
-        <a class="btn small line" href="/admin/logs">Detail per foto</a>
+        <h2>{{ tr("Average time per stage", "Rata-rata waktu per tahap") }}</h2>
+        <a class="btn small line" href="/admin/logs">{{ tr("Details per photo", "Detail per foto") }}</a>
       </div>
       {% if has_metrics %}
-        <div class="bar" role="img" aria-label="Unduh {{ pct_avg_download }}%, proses {{ pct_avg_process }}%, render {{ pct_avg_render }}%, kirim {{ pct_avg_upload }}%">
+        <div class="bar" role="img" aria-label="{{ tr("Download", "Unduh") }} {{ pct_avg_download }}%, {{ tr("process", "proses") }} {{ pct_avg_process }}%, render {{ pct_avg_render }}%, {{ tr("send", "kirim") }} {{ pct_avg_upload }}%">
           <i class="dl" style="width: {{ pct_avg_download }}%;"></i>
           <i class="proc" style="width: {{ pct_avg_process }}%;"></i>
           <i class="render" style="width: {{ pct_avg_render }}%;"></i>
           <i class="up" style="width: {{ pct_avg_upload }}%;"></i>
         </div>
         <ul class="legend">
-          <li><span class="sw dl"></span>Unduh foto: {{ avg_download_ms }} ms ({{ pct_avg_download }}%)</li>
-          <li><span class="sw proc"></span>Proses gambar: {{ avg_process_ms }} ms ({{ pct_avg_process }}%)</li>
-          <li><span class="sw render"></span>Render dokumen: {{ avg_render_ms }} ms ({{ pct_avg_render }}%)</li>
-          <li><span class="sw up"></span>Kirim dokumen: {{ avg_upload_ms }} ms ({{ pct_avg_upload }}%)</li>
+          <li><span class="sw dl"></span>{{ tr("Download photos", "Unduh foto") }}: {{ avg_download_ms }} ms ({{ pct_avg_download }}%)</li>
+          <li><span class="sw proc"></span>{{ tr("Process images", "Proses gambar") }}: {{ avg_process_ms }} ms ({{ pct_avg_process }}%)</li>
+          <li><span class="sw render"></span>{{ tr("Render document", "Render dokumen") }}: {{ avg_render_ms }} ms ({{ pct_avg_render }}%)</li>
+          <li><span class="sw up"></span>{{ tr("Send document", "Kirim dokumen") }}: {{ avg_upload_ms }} ms ({{ pct_avg_upload }}%)</li>
         </ul>
       {% else %}
-        <p class="muted">Belum ada data waktu. Bar ini muncul setelah dokumen pertama dibuat.</p>
+        <p class="muted">{{ tr("No timing data yet. This bar appears after the first document is created.", "Belum ada data waktu. Bar ini muncul setelah dokumen pertama dibuat.") }}</p>
       {% endif %}
     </section>
   </div>
@@ -78,31 +78,31 @@
   <section class="box">
     <div class="box-head">
       <div>
-        <h2>Template awal D2P</h2>
-        <p class="muted">Unduh, ubah di Word, Google Docs, atau Typst, lalu unggah lagi di Tipe dokumen.</p>
+        <h2>{{ tr("D2P starter templates", "Template awal D2P") }}</h2>
+        <p class="muted">{{ tr("Download, edit in Word, Google Docs, or Typst, then upload again under Document types.", "Unduh, ubah di Word, Google Docs, atau Typst, lalu unggah lagi di Tipe dokumen.") }}</p>
       </div>
     </div>
     <ul class="list">
       <li>
         <div>
           <span class="tag line">PDF · Typst</span> <code>d2p_starter.typ</code>
-          <p>Halaman A4 putih, 3 foto per halaman, nama pembuat otomatis dari whitelist.</p>
+          <p>{{ tr("White A4 page, 3 photos per page, creator's name filled in from the whitelist.", "Halaman A4 putih, 3 foto per halaman, nama pembuat otomatis dari whitelist.") }}</p>
         </div>
-        <a class="btn small" href="/admin/starters/d2p-typ">Unduh .typ</a>
+        <a class="btn small" href="/admin/starters/d2p-typ">{{ tr("Download .typ", "Unduh .typ") }}</a>
       </li>
       <li>
         <div>
           <span class="tag line">Word · DOCX</span> <code>d2p_starter.docx</code>
-          <p>Ubah bebas di Word atau Google Docs dengan tag <code>{% raw %}{{generated_by}}{% endraw %}</code> dan pengulangan <code>{% raw %}{{#photos}}{% endraw %}</code>.</p>
+          <p>{{ tr("Edit freely in Word or Google Docs with the tag <code>{{generated_by}}</code> and the loop <code>{{#photos}}</code>.", "Ubah bebas di Word atau Google Docs dengan tag <code>{{generated_by}}</code> dan pengulangan <code>{{#photos}}</code>.") | safe }}</p>
         </div>
-        <a class="btn small secondary" href="/admin/starters/d2p-docx">Unduh .docx</a>
+        <a class="btn small secondary" href="/admin/starters/d2p-docx">{{ tr("Download .docx", "Unduh .docx") }}</a>
       </li>
       <li>
         <div>
           <span class="tag info">Schema · YAML</span> <code>d2p_schema.yaml</code>
-          <p>Mode input (<code>free</code>/<code>guided</code>), isian, bagian foto, dan kualitas kompresi gambar.</p>
+          <p>{{ tr("Input mode (<code>free</code>/<code>guided</code>), fields, photo sections, and image compression quality.", "Mode input (<code>free</code>/<code>guided</code>), isian, bagian foto, dan kualitas kompresi gambar.") | safe }}</p>
         </div>
-        <a class="btn small secondary" href="/admin/starters/d2p-schema">Unduh .yaml</a>
+        <a class="btn small secondary" href="/admin/starters/d2p-schema">{{ tr("Download .yaml", "Unduh .yaml") }}</a>
       </li>
     </ul>
   </section>
@@ -110,23 +110,23 @@
   <section class="box">
     <div class="box-head">
       <div>
-        <h2>Dokumen terbaru</h2>
-        <p class="muted">Nama pembuat diambil dari whitelist lewat ID akunnya.</p>
+        <h2>{{ tr("Latest documents", "Dokumen terbaru") }}</h2>
+        <p class="muted">{{ tr("The creator's name comes from the whitelist, by account ID.", "Nama pembuat diambil dari whitelist lewat ID akunnya.") }}</p>
       </div>
-      <a class="btn small line" href="/admin/logs">Lihat semua log</a>
+      <a class="btn small line" href="/admin/logs">{{ tr("See all logs", "Lihat semua log") }}</a>
     </div>
     {% if recent_logs %}
-      <p class="table-hint">Geser tabel ke samping untuk melihat kolom lain.</p>
-      <div class="table-wrap" tabindex="0" role="region" aria-label="Tabel dokumen terbaru">
+      <p class="table-hint">{{ tr("Scroll the table sideways to see other columns.", "Geser tabel ke samping untuk melihat kolom lain.") }}</p>
+      <div class="table-wrap" tabindex="0" role="region" aria-label="{{ tr("Table of latest documents", "Tabel dokumen terbaru") }}">
         <table>
           <thead>
             <tr>
               <th>ID</th>
-              <th>Dibuat oleh</th>
-              <th>Dokumen</th>
+              <th>{{ tr("Created by", "Dibuat oleh") }}</th>
+              <th>{{ tr("Document", "Dokumen") }}</th>
               <th>Format</th>
-              <th class="num">Foto</th>
-              <th>Durasi</th>
+              <th class="num">{{ tr("Photos", "Foto") }}</th>
+              <th>{{ tr("Duration", "Durasi") }}</th>
               <th>Status</th>
               <th>File</th>
             </tr>
@@ -136,7 +136,7 @@
               <tr>
                 <td class="mono">#{{ log.id }}</td>
                 <td>
-                  <span class="who">{{ log.creator_name or log.creator_username or "Tanpa nama" }}</span>
+                  <span class="who">{{ log.creator_name or log.creator_username or tr("No name", "Tanpa nama") }}</span>
                   {% if log.creator_name and log.creator_username %}<span class="muted">@{{ log.creator_username }}</span>{% endif %}
                   <span class="who-sub">{{ log.platform }} {{ log.platform_id }}</span>
                 </td>
@@ -152,12 +152,12 @@
                       <i class="render" style="width: {{ log.metrics.pct_render }}%;"></i>
                       <i class="up" style="width: {{ log.metrics.pct_upload }}%;"></i>
                     </div>
-                    <span class="muted">terlama: {{ stage_names[log.metrics.bottleneck] | default(log.metrics.bottleneck) }}</span>
+                    <span class="muted">{{ tr("longest", "terlama") }}: {{ stage_names[log.metrics.bottleneck] | default(log.metrics.bottleneck) }}</span>
                   {% endif %}
                 </td>
                 <td>
                   {% if log.status == 'success' %}
-                    <span class="tag on">Sukses</span>
+                    <span class="tag on">{{ tr("Success", "Sukses") }}</span>
                   {% else %}
                     <span class="tag err">Error</span>
                   {% endif %}
@@ -169,7 +169,7 @@
         </table>
       </div>
     {% else %}
-      <p class="empty">Belum ada dokumen yang dibuat.</p>
+      <p class="empty">{{ tr("No documents have been created yet.", "Belum ada dokumen yang dibuat.") }}</p>
     {% endif %}
   </section>
 {% endblock %}

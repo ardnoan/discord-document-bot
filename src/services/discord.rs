@@ -10,6 +10,7 @@ use reqwest::{RequestBuilder, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::domain::lang::{pick, tr};
 use crate::domain::platform::Platform;
 use crate::services::doc_service::{PhotoSource, SessionPhotoRow};
 use crate::services::flow::Person;
@@ -33,7 +34,7 @@ const CHANNEL_FILE_PATIENCE: Duration = Duration::from_secs(90);
 /// Why Discord did not take a request.
 #[derive(Debug, thiserror::Error)]
 enum SendError {
-    #[error("Discord sedang membatasi kiriman dari server bot (429). Coba lagi beberapa menit lagi")]
+    #[error("{}", pick("Discord is limiting what the bot's server may send (429). Try again in a few minutes", "Discord sedang membatasi kiriman dari server bot (429). Coba lagi beberapa menit lagi"))]
     RateLimited,
     #[error("{0}")]
     Failed(String),
@@ -256,12 +257,12 @@ impl SentFile {
 /// Why the current URL of a sent file could not be fetched. The text is shown to the admin.
 #[derive(Debug, thiserror::Error)]
 pub enum FileUrlError {
-    #[error("Pesan dokumen ini sudah dihapus di Discord.")]
+    #[error("{}", pick("The message with this document was deleted on Discord.", "Pesan dokumen ini sudah dihapus di Discord."))]
     Deleted,
-    #[error("Bot tidak bisa membaca channel tempat dokumen ini dikirim.")]
+    #[error("{}", pick("The bot can't read the channel this document was sent to.", "Bot tidak bisa membaca channel tempat dokumen ini dikirim."))]
     NoAccess,
     /// Anything else; the reason is only for the log.
-    #[error("Discord tidak bisa dihubungi. Coba lagi sebentar.")]
+    #[error("{}", pick("Discord can't be reached. Try again in a moment.", "Discord tidak bisa dihubungi. Coba lagi sebentar."))]
     Unavailable(String),
 }
 
@@ -500,57 +501,63 @@ pub fn slash_commands_definition() -> Value {
     json!([
         {
             "name": "start",
-            "description": "Mulai draft dokumen baru dan pilih jenis dokumen",
+            "description": "Start a new document draft and choose the document type", "description_localizations": { "id": "Mulai draft dokumen baru dan pilih jenis dokumen" },
             "integration_types": [0, 1],
             "contexts": [0, 1, 2]
         },
         {
             "name": "upload",
-            "description": "Unggah 1-5 foto evidence sekaligus ke draft aktif",
+            "description": "Upload 1-5 evidence photos at once to the active draft", "description_localizations": { "id": "Unggah 1-5 foto evidence sekaligus ke draft aktif" },
             "integration_types": [0, 1],
             "contexts": [0, 1, 2],
             "options": [
-                { "type": 11, "name": "foto1", "description": "Foto evidence #1", "required": true },
-                { "type": 11, "name": "foto2", "description": "Foto evidence #2", "required": false },
-                { "type": 11, "name": "foto3", "description": "Foto evidence #3", "required": false },
-                { "type": 11, "name": "foto4", "description": "Foto evidence #4", "required": false },
-                { "type": 11, "name": "foto5", "description": "Foto evidence #5", "required": false },
-                { "type": 3, "name": "caption", "description": "Caption opsional untuk foto yang diunggah", "required": false }
+                { "type": 11, "name": "foto1", "description": "Evidence photo #1", "description_localizations": { "id": "Foto evidence #1" }, "required": true },
+                { "type": 11, "name": "foto2", "description": "Evidence photo #2", "description_localizations": { "id": "Foto evidence #2" }, "required": false },
+                { "type": 11, "name": "foto3", "description": "Evidence photo #3", "description_localizations": { "id": "Foto evidence #3" }, "required": false },
+                { "type": 11, "name": "foto4", "description": "Evidence photo #4", "description_localizations": { "id": "Foto evidence #4" }, "required": false },
+                { "type": 11, "name": "foto5", "description": "Evidence photo #5", "description_localizations": { "id": "Foto evidence #5" }, "required": false },
+                { "type": 3, "name": "caption", "description": "Optional caption for the uploaded photos", "description_localizations": { "id": "Caption opsional untuk foto yang diunggah" }, "required": false }
             ]
         },
         {
             "name": "status",
-            "description": "Lihat progress draft dokumen aktif dan jumlah foto",
+            "description": "See the active draft's progress and photo count", "description_localizations": { "id": "Lihat progress draft dokumen aktif dan jumlah foto" },
             "integration_types": [0, 1],
             "contexts": [0, 1, 2]
         },
         {
             "name": "create_doc",
-            "description": "Proses semua foto dan buat dokumen selesai (PDF/DOCX)",
+            "description": "Process all photos and create the document (PDF/DOCX)", "description_localizations": { "id": "Proses semua foto dan buat dokumen selesai (PDF/DOCX)" },
             "integration_types": [0, 1],
             "contexts": [0, 1, 2]
         },
         {
             "name": "cancel",
-            "description": "Batalkan draft dokumen yang sedang aktif",
+            "description": "Cancel the active document draft", "description_localizations": { "id": "Batalkan draft dokumen yang sedang aktif" },
+            "integration_types": [0, 1],
+            "contexts": [0, 1, 2]
+        },
+        {
+            "name": "language",
+            "description": "Change the bot's language", "description_localizations": { "id": "Ganti bahasa bot" },
             "integration_types": [0, 1],
             "contexts": [0, 1, 2]
         },
         {
             "name": "help",
-            "description": "Tampilkan panduan penggunaan bot",
+            "description": "Show how to use the bot", "description_localizations": { "id": "Tampilkan panduan penggunaan bot" },
             "integration_types": [0, 1],
             "contexts": [0, 1, 2]
         },
         {
             "name": "admin_users",
-            "description": "[Admin] Lihat daftar whitelist user Discord",
+            "description": "[Admin] List the whitelisted Discord users", "description_localizations": { "id": "[Admin] Lihat daftar whitelist user Discord" },
             "integration_types": [0, 1],
             "contexts": [0, 1, 2]
         },
         {
             "name": "admin_allow",
-            "description": "[Admin] Izinkan user Discord memakai bot",
+            "description": "[Admin] Allow a Discord user to use the bot", "description_localizations": { "id": "[Admin] Izinkan user Discord memakai bot" },
             "integration_types": [0, 1],
             "contexts": [0, 1, 2],
             "options": [
@@ -558,7 +565,7 @@ pub fn slash_commands_definition() -> Value {
                 {
                     "type": 3,
                     "name": "role",
-                    "description": "Role user (default: user)",
+                    "description": "The user's role (default: user)", "description_localizations": { "id": "Role user (default: user)" },
                     "required": false,
                     "choices": [
                         { "name": "user", "value": "user" },
@@ -569,7 +576,7 @@ pub fn slash_commands_definition() -> Value {
         },
         {
             "name": "admin_revoke",
-            "description": "[Admin] Cabut akses user Discord dari whitelist",
+            "description": "[Admin] Revoke a Discord user's access", "description_localizations": { "id": "[Admin] Cabut akses user Discord dari whitelist" },
             "integration_types": [0, 1],
             "contexts": [0, 1, 2],
             "options": [
@@ -578,27 +585,27 @@ pub fn slash_commands_definition() -> Value {
         },
         {
             "name": "admin_docs",
-            "description": "[Admin] Lihat daftar tipe dokumen terdaftar",
+            "description": "[Admin] List the registered document types", "description_localizations": { "id": "[Admin] Lihat daftar tipe dokumen terdaftar" },
             "integration_types": [0, 1],
             "contexts": [0, 1, 2]
         },
         {
             "name": "admin_upload_template",
-            "description": "[Admin] Upload template .typ (PDF) atau .docx (Word) baru",
+            "description": "[Admin] Upload a new .typ (PDF) or .docx (Word) template", "description_localizations": { "id": "[Admin] Upload template .typ (PDF) atau .docx (Word) baru" },
             "integration_types": [0, 1],
             "contexts": [0, 1, 2],
             "options": [
-                { "type": 3, "name": "slug", "description": "Slug tipe dokumen (misal: d2p)", "required": true },
-                { "type": 11, "name": "file", "description": "File template .typ atau .docx", "required": true }
+                { "type": 3, "name": "slug", "description": "Slug of the document type (for example: d2p)", "description_localizations": { "id": "Slug tipe dokumen (misal: d2p)" }, "required": true },
+                { "type": 11, "name": "file", "description": "Template file, .typ or .docx", "description_localizations": { "id": "File template .typ atau .docx" }, "required": true }
             ]
         },
         {
             "name": "admin_upload_schema",
-            "description": "[Admin] Upload schema YAML/JSON untuk membuat atau update tipe dokumen",
+            "description": "[Admin] Upload a YAML/JSON schema to create or update a document type", "description_localizations": { "id": "[Admin] Upload schema YAML/JSON untuk membuat atau update tipe dokumen" },
             "integration_types": [0, 1],
             "contexts": [0, 1, 2],
             "options": [
-                { "type": 11, "name": "file", "description": "File schema .yaml atau .json", "required": true }
+                { "type": 11, "name": "file", "description": "Schema file, .yaml or .json", "description_localizations": { "id": "File schema .yaml atau .json" }, "required": true }
             ]
         }
     ])
@@ -946,7 +953,7 @@ impl DiscordClient {
             .get(url)
             .send()
             .await
-            .map_err(|e| dc_err(format!("Gagal mengunduh lampiran Discord: {e}")))?;
+            .map_err(|e| dc_err(tr!("Could not download the Discord attachment: {e}", "Gagal mengunduh lampiran Discord: {e}")))?;
 
         if resp.status().is_success() {
             let bytes = resp.bytes().await.map_err(dc_err)?;
@@ -962,7 +969,7 @@ impl DiscordClient {
                         .get(&fresh_url)
                         .send()
                         .await
-                        .map_err(|e| dc_err(format!("Retry download gagal: {e}")))?
+                        .map_err(|e| dc_err(tr!("The second download attempt failed: {e}", "Retry download gagal: {e}")))?
                         .error_for_status()
                         .map_err(dc_err)?
                         .bytes()
@@ -973,8 +980,7 @@ impl DiscordClient {
             }
         }
 
-        Err(dc_err(format!(
-            "Gagal mengunduh lampiran Discord (HTTP {})",
+        Err(dc_err(tr!("Could not download the Discord attachment (HTTP {})", "Gagal mengunduh lampiran Discord (HTTP {})",
             resp.status()
         )))
     }
@@ -1097,6 +1103,29 @@ impl DiscordClient {
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
+
+    #[test]
+    fn commands_are_english_with_indonesian_beside_it() {
+        fn check(item: &Value) {
+            for text in [&item["description"], &item["description_localizations"]["id"]] {
+                // Discord refuses the whole list when one description is longer.
+                let ok = text
+                    .as_str()
+                    .is_none_or(|text| (1..=100).contains(&text.chars().count()));
+                assert!(ok, "{text}");
+            }
+            assert!(item["description"].is_string(), "{item}");
+            for option in item["options"].as_array().into_iter().flatten() {
+                check(option);
+            }
+        }
+        let commands = slash_commands_definition();
+        let commands = commands.as_array().unwrap();
+        commands.iter().for_each(check);
+        let language = commands.iter().find(|c| c["name"] == "language").unwrap();
+        assert_eq!(language["description"], "Change the bot's language");
+        assert_eq!(language["description_localizations"]["id"], "Ganti bahasa bot");
+    }
 
     #[test]
     fn verifies_valid_and_rejects_tampered_discord_signature() {

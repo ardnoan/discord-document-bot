@@ -6,6 +6,8 @@ use std::time::Duration;
 
 use tokio::sync::{Semaphore, SemaphorePermit};
 
+use crate::domain::lang::{self, Text, tr};
+
 /// Render yang boleh berjalan sekaligus.
 pub const RENDER_SLOTS: usize = 2;
 
@@ -14,10 +16,14 @@ pub const SLOT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Paling lama bot menunggu satu render selesai.
 pub const RENDER_TIMEOUT: Duration = Duration::from_secs(120);
 
-pub const SLOT_TIMEOUT_MESSAGE: &str =
-    "Server sedang sibuk membuat dokumen lain. Coba lagi sebentar.";
-pub const RENDER_TIMEOUT_MESSAGE: &str =
-    "Dokumen terlalu lama disusun. Minta admin memeriksa template ini lewat Preview.";
+pub const SLOT_TIMEOUT_MESSAGE: Text = Text {
+    en: "The server is busy making other documents. Try again in a moment.",
+    id: "Server sedang sibuk membuat dokumen lain. Coba lagi sebentar.",
+};
+pub const RENDER_TIMEOUT_MESSAGE: Text = Text {
+    en: "The document took too long to build. Ask an admin to check this template with Preview.",
+    id: "Dokumen terlalu lama disusun. Minta admin memeriksa template ini lewat Preview.",
+};
 
 /// Batas waktu yang dipakai [`run_render`].
 #[derive(Debug, Clone, Copy)]
@@ -96,15 +102,16 @@ pub async fn run_render<T: Send + 'static>(
     };
     #[cfg(test)]
     let delay = RENDER_DELAY.try_with(|d| *d).unwrap_or_default();
+    let lang = lang::current();
     let thread = tokio::task::spawn_blocking(move || {
         let _slot = slot;
         #[cfg(test)]
         std::thread::sleep(delay);
-        render()
+        lang::sync_scope(lang, render)
     });
     match tokio::time::timeout(timeouts.render, thread).await {
         Ok(Ok(rendered)) => rendered,
-        Ok(Err(e)) => anyhow::bail!("Render dokumen panik: {e}"),
+        Ok(Err(e)) => anyhow::bail!(tr!("Rendering the document panicked: {e}", "Render dokumen panik: {e}")),
         Err(_) => {
             tracing::error!(
                 doc = %doc_slug,

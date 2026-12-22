@@ -1,0 +1,5 @@
+<form class="lang" method="POST" action="/language" role="group" aria-label="{{ tr("Language", "Bahasa") }}">
+  {{ csrf_field() }}
+  <button type="submit" name="language" value="en" lang="en" aria-label="English" aria-pressed="{% if lang() == 'en' %}true{% else %}false{% endif %}">EN</button>
+  <button type="submit" name="language" value="id" lang="id" aria-label="Bahasa Indonesia" aria-pressed="{% if lang() == 'id' %}true{% else %}false{% endif %}">ID</button>
+</form>

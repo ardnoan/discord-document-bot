@@ -8,6 +8,7 @@ use laravel::Result;
 use laravel::db::{self, col, values};
 use serde::{Deserialize, Serialize};
 
+use crate::domain::lang::{self, tr};
 use crate::domain::clock::wib_timestamp;
 use crate::domain::schema::{DocSchema, FilenameVars, OutputFormat};
 use crate::services::catalog;
@@ -188,7 +189,7 @@ async fn download_photo(
     let bytes = source
         .fetch(row)
         .await
-        .map_err(|e| lerr(format!("Gagal mengunduh foto #{}: {e}", idx + 1)))?;
+        .map_err(|e| lerr(tr!("Could not download photo #{}: {e}", "Gagal mengunduh foto #{}: {e}", idx + 1)))?;
     Ok(RawPhoto {
         bytes,
         download_ms: t_dl.elapsed().as_millis() as i64,
@@ -227,8 +228,7 @@ pub async fn generate_document_for_session(
     };
     let (template, photo_rows) = tokio::try_join!(template, photo_rows)?;
     let template: DocTemplateRow = template.ok_or_else(|| {
-        laravel::Error::msg(format!(
-            "Template aktif ({}) untuk dokumen '{}' belum diunggah. Upload lewat Web Admin atau /admin_upload_template {}",
+        laravel::Error::msg(tr!("There is no active template ({}) for document '{}'. Upload one in the web admin or with /admin_upload_template {}", "Template aktif ({}) untuk dokumen '{}' belum diunggah. Upload lewat Web Admin atau /admin_upload_template {}",
             tpl_format, doc_type.name, doc_type.slug
         ))
     })?;
@@ -299,13 +299,14 @@ pub async fn generate_document_for_session(
             // Decoding is the hungriest step, so all jobs together do one photo at a time. The permit
             // goes along: the photo keeps its memory even if this job is dropped meanwhile.
             let permit = PHOTO_SLOT.acquire().await.map_err(lerr)?;
+            let lang = lang::current();
             let processed = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                process_image(&photo.bytes, max_width, quality)
+                lang::sync_scope(lang, || process_image(&photo.bytes, max_width, quality))
             })
             .await
             .map_err(lerr)?
-            .map_err(|e| lerr(format!("Gagal memproses foto #{}: {e}", idx + 1)))?;
+            .map_err(|e| lerr(tr!("Could not process photo #{}: {e}", "Gagal memproses foto #{}: {e}", idx + 1)))?;
             let proc_ms = t_proc.elapsed().as_millis() as i64;
             let out_kb = to_kb(processed.jpeg_bytes.len());
             metrics.process_ms += proc_ms;
@@ -417,7 +418,7 @@ pub async fn generate_document_for_session(
     let (doc_bytes, render_time) = match format {
         OutputFormat::Pdf => {
             let tpl_str = String::from_utf8(template.content_bytes)
-                .map_err(|e| lerr(format!("Template Typst (.typ) bukan teks UTF-8 valid: {e}")))?;
+                .map_err(|e| lerr(tr!("The Typst template (.typ) is not valid UTF-8 text: {e}", "Template Typst (.typ) bukan teks UTF-8 valid: {e}")))?;
             render_limit::run_render(&doc_type.slug, template_id, move || {
                 let started = Instant::now();
                 Ok((render_typst_pdf(&tpl_str, &ctx)?, started.elapsed()))

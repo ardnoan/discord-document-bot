@@ -1,6 +1,8 @@
 use laravel::config::Section;
 use laravel::http::MiddlewareConfig;
 
+use crate::domain::lang::Text;
+
 #[derive(Clone, Section)]
 pub struct BotSettings {
     /// Discord Bot Token (Bot tab in Discord Developer Portal).
@@ -40,6 +42,10 @@ pub struct BotSettings {
     #[env("ADMIN_PASSWORD", default = "")]
     pub admin_password: String,
 
+    /// Language of the web admin and the bot for people who have not chosen one: `en` or `id`.
+    #[env("DEFAULT_LANGUAGE", default = "en")]
+    pub default_language: String,
+
     /// Reverse proxies whose `X-Forwarded-*` headers are trusted: comma-separated IPs/CIDRs or `*`.
     /// Empty = trust no proxy (direct hosting such as Wispbyte); `*` behind Render / Koyeb.
     #[env("TRUSTED_PROXIES", default = "")]
@@ -47,7 +53,10 @@ pub struct BotSettings {
 }
 
 /// Shown on the login page and logged at boot while `ADMIN_PASSWORD` is unsafe.
-pub const WEAK_ADMIN_PASSWORD_MESSAGE: &str = "ADMIN_PASSWORD belum aman, login /admin dikunci. Atur ADMIN_PASSWORD minimal 12 karakter di Environment.";
+pub const WEAK_ADMIN_PASSWORD_MESSAGE: Text = Text {
+    en: "ADMIN_PASSWORD is not safe, so /admin login is locked. Set an ADMIN_PASSWORD of at least 12 characters in Environment.",
+    id: "ADMIN_PASSWORD belum aman, login /admin dikunci. Atur ADMIN_PASSWORD minimal 12 karakter di Environment.",
+};
 
 const MIN_ADMIN_PASSWORD_CHARS: usize = 12;
 

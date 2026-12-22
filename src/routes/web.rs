@@ -1,10 +1,12 @@
 use laravel::prelude::*;
 
-use crate::http::handlers::admin;
+use crate::http::handlers::{admin, language};
 use crate::http::middleware::admin_auth::require_admin;
 
 pub fn routes(route: &mut Router) {
     route.redirect("/", "/admin");
+
+    route.post("/language", language::choose);
 
     route.get("/admin/login", admin::login_form);
     route.post("/admin/login", admin::login_submit);

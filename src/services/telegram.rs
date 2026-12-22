@@ -13,6 +13,7 @@ use reqwest::multipart::{Form, Part};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::domain::lang::pick;
 use crate::domain::platform::Platform;
 use crate::services::doc_service::{PhotoSource, SessionPhotoRow};
 use crate::services::flow::{OutgoingFile, Person};
@@ -37,16 +38,29 @@ pub const MAX_CALLBACK_BYTES: usize = 64;
 /// Longest text in a popup.
 pub const MAX_POPUP_CHARS: usize = 200;
 
+/// The commands behind Telegram's menu button, in the current language.
+fn command_menu() -> Value {
+    json!([
+        { "command": "start", "description": pick("Choose a document and start a new draft", "Pilih dokumen dan mulai draft baru") },
+        { "command": "status", "description": pick("See what is in the draft", "Lihat isi draft") },
+        { "command": "create_doc", "description": pick("Create the document from the draft", "Buat dokumen dari draft") },
+        { "command": "skip", "description": pick("Skip an optional field", "Lewati isian opsional") },
+        { "command": "cancel", "description": pick("Cancel the draft", "Batalkan draft") },
+        { "command": "language", "description": pick("Change the bot's language", "Ganti bahasa bot") },
+        { "command": "help", "description": pick("Guide", "Panduan") },
+    ])
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum TelegramError {
-    #[error("TELEGRAM_BOT_TOKEN ditolak Telegram")]
+    #[error("{}", pick("Telegram rejected TELEGRAM_BOT_TOKEN", "TELEGRAM_BOT_TOKEN ditolak Telegram"))]
     Unauthorized,
     /// Another program polls with the same token.
-    #[error("token bot Telegram sedang dipakai program lain")]
+    #[error("{}", pick("another program is using the Telegram bot token", "token bot Telegram sedang dipakai program lain"))]
     Conflict,
-    #[error("Telegram menolak permintaan ({code}): {description}")]
+    #[error("{} ({code}): {description}", pick("Telegram refused the request", "Telegram menolak permintaan"))]
     Api { code: i64, description: String },
-    #[error("Telegram tidak bisa dihubungi: {0}")]
+    #[error("{what}: {0}", what = pick("Telegram can't be reached", "Telegram tidak bisa dihubungi"))]
     Network(String),
 }
 
@@ -260,7 +274,7 @@ impl TelegramClient {
                 (401, _) => return Err(TelegramError::Unauthorized),
                 (409, _) => return Err(TelegramError::Conflict),
                 _ => {
-                    let description = answer["description"].as_str().unwrap_or("tanpa keterangan");
+                    let description = answer["description"].as_str().unwrap_or(pick("no explanation", "tanpa keterangan"));
                     return Err(TelegramError::Api {
                         code,
                         description: description.into(),
@@ -275,16 +289,19 @@ impl TelegramClient {
         let me = self.call("getMe", &json!({})).await?;
         // A webhook left from elsewhere would block polling.
         self.call("deleteWebhook", &json!({})).await?;
-        let commands = json!({ "commands": [
-            { "command": "start", "description": "Pilih dokumen dan mulai draft baru" },
-            { "command": "status", "description": "Lihat isi draft" },
-            { "command": "create_doc", "description": "Buat dokumen dari draft" },
-            { "command": "skip", "description": "Lewati isian opsional" },
-            { "command": "cancel", "description": "Batalkan draft" },
-            { "command": "help", "description": "Panduan" },
-        ]});
-        self.call("setMyCommands", &commands).await?;
+        self.call("setMyCommands", &json!({ "commands": command_menu() }))
+            .await?;
         Ok(me["username"].as_str().unwrap_or("bot").into())
+    }
+
+    /// Shows one chat's command menu in the current language.
+    pub async fn set_chat_commands(&self, chat_id: i64) -> Answer<()> {
+        let params = json!({
+            "commands": command_menu(),
+            "scope": { "type": "chat", "chat_id": chat_id },
+        });
+        self.call("setMyCommands", &params).await?;
+        Ok(())
     }
 
     /// Waits up to `wait` for updates from `offset` on; asking confirms all earlier ones.
@@ -416,12 +433,12 @@ impl TelegramClient {
     pub async fn download(&self, file_id: &str) -> Answer<Vec<u8>> {
         let too_big = || TelegramError::Api {
             code: 413,
-            description: "file lebih besar dari 20 MB".into(),
+            description: pick("the file is larger than 20 MB", "file lebih besar dari 20 MB").into(),
         };
         let file = self.call("getFile", &json!({ "file_id": file_id })).await?;
         let path = file["file_path"].as_str().ok_or(TelegramError::Api {
             code: 404,
-            description: "file sudah tidak tersedia".into(),
+            description: pick("the file is no longer available", "file sudah tidak tersedia").into(),
         })?;
         let url = format!("{}/file/bot{}/{path}", self.base, self.token);
         let mut answer = self

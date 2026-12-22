@@ -1,20 +1,20 @@
 {% extends "layouts.admin" %}
-{% block title %}Tipe dokumen{% endblock %}
+{% block title %}{{ tr("Document types", "Tipe dokumen") }}{% endblock %}
 {% block content %}
   <div class="page-head">
     <div>
-      <h1 class="page-title">Tipe dokumen</h1>
-      <p class="page-sub">{{ doc_count }} versi dalam {{ families | length }} keluarga. Hanya versi aktif yang punya template aktif sesuai formatnya yang muncul di menu <code>/start</code>.</p>
+      <h1 class="page-title">{{ tr("Document types", "Tipe dokumen") }}</h1>
+      <p class="page-sub">{{ doc_count }} {{ tr("versions in", "versi dalam") }} {{ families | length }} {{ tr("families. Only active versions with an active template in their format appear in the <code>/start</code> menu.", "keluarga. Hanya versi aktif yang punya template aktif sesuai formatnya yang muncul di menu <code>/start</code>.") | safe }}</p>
     </div>
-    <a class="btn" href="/admin/doc-types/new">+ Buat tipe dokumen</a>
+    <a class="btn" href="/admin/doc-types/new">{{ tr("+ Create document type", "+ Buat tipe dokumen") }}</a>
   </div>
 
   {% if families %}
     {% for f in families %}
       <section class="box" aria-labelledby="fam-{{ loop.index }}">
         <div class="box-head">
-          <h2 id="fam-{{ loop.index }}">Keluarga {{ f.family }}</h2>
-          <span class="muted">{{ f.versions | length }} versi</span>
+          <h2 id="fam-{{ loop.index }}">{{ tr("Family", "Keluarga") }} {{ f.family }}</h2>
+          <span class="muted">{{ f.versions | length }} {{ tr("version(s)", "versi") }}</span>
         </div>
         <ul class="list versions">
           {% for d in f.versions %}
@@ -26,13 +26,13 @@
                   <span class="code-chip">{{ d.slug }}</span>
                 </p>
                 <p class="ver-tags">
-                  {% if d.is_active %}<span class="tag on">Aktif</span>{% else %}<span class="tag off">Nonaktif</span>{% endif %}
+                  {% if d.is_active %}<span class="tag on">{{ tr("Active", "Aktif") }}</span>{% else %}<span class="tag off">{{ tr("Inactive", "Nonaktif") }}</span>{% endif %}
                   <span class="tag line">{% if d.output_format == 'pdf' %}PDF{% else %}DOCX{% endif %}</span>
                   <span class="tag info">{% if d.input_mode == 'free' %}Free{% else %}Guided{% endif %}</span>
                   {% if d.active_templates %}
-                    <span class="muted">{{ d.active_templates }} template aktif</span>
+                    <span class="muted">{{ d.active_templates }} {{ tr("active template(s)", "template aktif") }}</span>
                   {% else %}
-                    <span class="tag warn">0 template aktif</span>
+                    <span class="tag warn">{{ tr("0 active templates", "0 template aktif") }}</span>
                   {% endif %}
                 </p>
                 {% if d.description %}<p>{{ d.description }}</p>{% endif %}
@@ -42,15 +42,15 @@
                 <a class="btn small secondary" href="/admin/doc-types/{{ d.id }}#preview-panel">Preview</a>
                 <form class="inline-form" method="POST" action="/admin/doc-types/{{ d.id }}/toggle">
                   {{ csrf_field() }}
-                  <button class="btn small line" type="submit">{% if d.is_active %}Nonaktifkan{% else %}Aktifkan{% endif %}</button>
+                  <button class="btn small line" type="submit">{% if d.is_active %}{{ tr("Deactivate", "Nonaktifkan") }}{% else %}{{ tr("Activate", "Aktifkan") }}{% endif %}</button>
                 </form>
-                <form class="inline-form" method="POST" action="/admin/doc-types/{{ d.id }}/new-version" onsubmit="return confirm('Buat versi baru dari v{{ d.version }}? Versi baru dibuat nonaktif.')">
+                <form class="inline-form" method="POST" action="/admin/doc-types/{{ d.id }}/new-version" onsubmit="return confirm({{ (tr("Create a new version from v", "Buat versi baru dari v") ~ d.version ~ tr("? The new version starts inactive.", "? Versi baru dibuat nonaktif.")) | js }})">
                   {{ csrf_field() }}
-                  <button class="btn small line" type="submit">Buat versi baru</button>
+                  <button class="btn small line" type="submit">{{ tr("Create new version", "Buat versi baru") }}</button>
                 </form>
-                <form class="inline-form" method="POST" action="/admin/doc-types/{{ d.id }}/delete" onsubmit="return confirm('Hapus versi ini beserta semua templatenya?')">
+                <form class="inline-form" method="POST" action="/admin/doc-types/{{ d.id }}/delete" onsubmit="return confirm({{ tr("Delete this version and all of its templates?", "Hapus versi ini beserta semua templatenya?") | js }})">
                   {{ csrf_field() }}
-                  <button class="btn small danger" type="submit">Hapus</button>
+                  <button class="btn small danger" type="submit">{{ tr("Delete", "Hapus") }}</button>
                 </form>
               </div>
             </li>
@@ -60,10 +60,10 @@
     {% endfor %}
   {% else %}
     <section class="box">
-      <h2>Belum ada tipe dokumen</h2>
-      <p class="hint">Buat tipe dokumen pertama. Template minimal langsung dibuatkan, jadi bot bisa langsung dipakai.</p>
+      <h2>{{ tr("No document types yet", "Belum ada tipe dokumen") }}</h2>
+      <p class="hint">{{ tr("Create the first document type. A minimal template is made for you, so the bot can be used right away.", "Buat tipe dokumen pertama. Template minimal langsung dibuatkan, jadi bot bisa langsung dipakai.") }}</p>
       <div class="form-actions">
-        <a class="btn" href="/admin/doc-types/new">+ Buat tipe dokumen pertama</a>
+        <a class="btn" href="/admin/doc-types/new">{{ tr("+ Create the first document type", "+ Buat tipe dokumen pertama") }}</a>
       </div>
     </section>
   {% endif %}

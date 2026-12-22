@@ -28,6 +28,8 @@ pub fn configure() -> ApplicationBuilder {
             ("ADMIN_PASSWORD", "test-admin-pw"),
             ("TRUSTED_PROXIES", ""),
             ("TELEGRAM_BOT_TOKEN", ""),
+            // Most tests check the Indonesian texts; tests/language.rs covers both.
+            ("DEFAULT_LANGUAGE", "id"),
         ])
         .refresh_database()
 }

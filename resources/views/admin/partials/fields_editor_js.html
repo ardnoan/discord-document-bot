@@ -22,22 +22,22 @@
 
     var KINDS = {
       fields: {
-        name: 'isian',
+        name: {{ tr("field", "isian") | js }},
         cols: [
-          { key: 'key', label: 'Kunci', type: 'text', mono: true, placeholder: 'lokasi' },
-          { key: 'label', label: 'Label', type: 'text', placeholder: 'Lokasi kerja' },
-          { key: 'placeholder', label: 'Placeholder', type: 'text', placeholder: 'Opsional' },
-          { key: 'required', label: 'Wajib', type: 'checkbox' }
+          { key: 'key', label: {{ tr("Key", "Kunci") | js }}, type: 'text', mono: true, placeholder: {{ tr("location", "lokasi") | js }} },
+          { key: 'label', label: 'Label', type: 'text', placeholder: {{ tr("Work location", "Lokasi kerja") | js }} },
+          { key: 'placeholder', label: 'Placeholder', type: 'text', placeholder: {{ tr("Optional", "Opsional") | js }} },
+          { key: 'required', label: {{ tr("Required", "Wajib") | js }}, type: 'checkbox' }
         ],
         blank: function () { return { key: '', label: '', required: false, placeholder: '' }; }
       },
       photo_sections: {
-        name: 'bagian foto',
+        name: {{ tr("photo section", "bagian foto") | js }},
         cols: [
-          { key: 'key', label: 'Kunci', type: 'text', mono: true, placeholder: 'sebelum' },
-          { key: 'label', label: 'Label', type: 'text', placeholder: 'Foto sebelum' },
-          { key: 'min_photos', label: 'Minimal foto', type: 'number', min: 0, max: 100 },
-          { key: 'description', label: 'Deskripsi', type: 'text', placeholder: 'Opsional' }
+          { key: 'key', label: {{ tr("Key", "Kunci") | js }}, type: 'text', mono: true, placeholder: {{ tr("before", "sebelum") | js }} },
+          { key: 'label', label: 'Label', type: 'text', placeholder: {{ tr("Photos before", "Foto sebelum") | js }} },
+          { key: 'min_photos', label: {{ tr("Minimum photos", "Minimal foto") | js }}, type: 'number', min: 0, max: 100 },
+          { key: 'description', label: {{ tr("Description", "Deskripsi") | js }}, type: 'text', placeholder: {{ tr("Optional", "Opsional") | js }} }
         ],
         blank: function () { return { key: '', label: '', min_photos: 0, description: '' }; }
       }
@@ -91,11 +91,11 @@
         head.appendChild(no);
         var tools = document.createElement('div');
         tools.className = 'erow-tools';
-        tools.appendChild(toolButton(kind, i, 'up', '▲', 'Naikkan ' + name, i === 0, 'line',
+        tools.appendChild(toolButton(kind, i, 'up', '▲', {{ tr("Move up ", "Naikkan ") | js }} + name, i === 0, 'line',
           function () { move(kind, i, -1); }));
-        tools.appendChild(toolButton(kind, i, 'down', '▼', 'Turunkan ' + name, i === rows.length - 1, 'line',
+        tools.appendChild(toolButton(kind, i, 'down', '▼', {{ tr("Move down ", "Turunkan ") | js }} + name, i === rows.length - 1, 'line',
           function () { move(kind, i, 1); }));
-        tools.appendChild(toolButton(kind, i, 'remove', '✕', 'Hapus ' + name, false, 'danger',
+        tools.appendChild(toolButton(kind, i, 'remove', '✕', {{ tr("Delete ", "Hapus ") | js }} + name, false, 'danger',
           function () { remove(kind, i); }));
         head.appendChild(tools);
         li.appendChild(head);
@@ -146,7 +146,7 @@
       state[kind].push(KINDS[kind].blank());
       var i = state[kind].length - 1;
       render(kind, rowId(kind, i, 'key'));
-      announce(cap(KINDS[kind].name) + ' ' + (i + 1) + ' ditambahkan.');
+      announce(cap(KINDS[kind].name) + ' ' + (i + 1) + {{ tr(" added.", " ditambahkan.") | js }});
     }
 
     function remove(kind, i) {
@@ -157,7 +157,7 @@
         : null;
       render(kind, focusId);
       if (!left) form.querySelector('[data-add="' + kind + '"]').focus();
-      announce(cap(KINDS[kind].name) + ' ' + (i + 1) + ' dihapus.');
+      announce(cap(KINDS[kind].name) + ' ' + (i + 1) + {{ tr(" deleted.", " dihapus.") | js }});
     }
 
     function move(kind, i, delta) {
@@ -172,7 +172,7 @@
       var other = delta < 0 ? 'down' : 'up';
       var atEdge = delta < 0 ? j === 0 : j === rows.length - 1;
       render(kind, rowId(kind, j, atEdge ? other : same));
-      announce(cap(KINDS[kind].name) + ' dipindah ke urutan ' + (j + 1) + '.');
+      announce(cap(KINDS[kind].name) + {{ tr(" moved to position ", " dipindah ke urutan ") | js }} + (j + 1) + '.');
     }
 
     form.querySelectorAll('[data-add]').forEach(function (b) {
@@ -210,10 +210,10 @@
         var rows = state[kind];
         for (var i = 0; i < rows.length; i++) {
           var name = cap(KINDS[kind].name) + ' ' + (i + 1);
-          if (!rows[i].key.trim()) return { msg: name + ': kunci wajib diisi.', id: rowId(kind, i, 'key') };
-          if (!rows[i].label.trim()) return { msg: name + ': label wajib diisi.', id: rowId(kind, i, 'label') };
+          if (!rows[i].key.trim()) return { msg: name + {{ tr(": the key is required.", ": kunci wajib diisi.") | js }}, id: rowId(kind, i, 'key') };
+          if (!rows[i].label.trim()) return { msg: name + {{ tr(": the label is required.", ": label wajib diisi.") | js }}, id: rowId(kind, i, 'label') };
           if (kind === 'photo_sections' && whole(rows[i].min_photos) === null) {
-            return { msg: name + ': minimal foto harus bilangan bulat 0 atau lebih.', id: rowId(kind, i, 'min_photos') };
+            return { msg: name + {{ tr(": minimum photos must be a whole number, 0 or more.", ": minimal foto harus bilangan bulat 0 atau lebih.") | js }}, id: rowId(kind, i, 'min_photos') };
           }
         }
       }
@@ -221,7 +221,7 @@
       for (var r = 0; r < ruleInputs.length; r++) {
         if (whole(ruleInputs[r].value) === null) {
           var lbl = form.querySelector('label[for="' + ruleInputs[r].id + '"]');
-          return { msg: (lbl ? lbl.textContent : 'Aturan gambar') + ' harus bilangan bulat.', id: ruleInputs[r].id };
+          return { msg: (lbl ? lbl.textContent : {{ tr("Image rule", "Aturan gambar") | js }}) + {{ tr(" must be a whole number.", " harus bilangan bulat.") | js }}, id: ruleInputs[r].id };
         }
       }
       return null;
@@ -247,7 +247,7 @@
     // handler); status lain diberi teks sendiri supaya admin tahu langkah berikutnya.
     function errorText(r) {
       var data = r.data;
-      if (r.sessionExpired) return 'Sesi login habis. Muat ulang halaman lalu login lagi.';
+      if (r.sessionExpired) return {{ tr("Your login has expired. Reload the page and log in again.", "Sesi login habis. Muat ulang halaman lalu login lagi.") | js }};
       if (r.status === 422) {
         if (data && data.error) return data.error;
         if (data && data.errors) {
@@ -256,11 +256,11 @@
           if (all.length) return all.join(' ');
         }
       }
-      if (r.status === 419 || r.status === 403) return 'Sesi formulir kedaluwarsa. Muat ulang halaman lalu coba lagi.';
-      if (r.status === 401) return 'Sesi login habis. Muat ulang halaman lalu login lagi.';
-      if (r.status >= 500) return 'Server error. Coba lagi sebentar.';
+      if (r.status === 419 || r.status === 403) return {{ tr("The form has expired. Reload the page and try again.", "Sesi formulir kedaluwarsa. Muat ulang halaman lalu coba lagi.") | js }};
+      if (r.status === 401) return {{ tr("Your login has expired. Reload the page and log in again.", "Sesi login habis. Muat ulang halaman lalu login lagi.") | js }};
+      if (r.status >= 500) return {{ tr("Server error. Try again in a moment.", "Server error. Coba lagi sebentar.") | js }};
       if (data && data.message) return data.message;
-      return 'Gagal menyimpan (status ' + r.status + '). Muat ulang halaman lalu coba lagi.';
+      return {{ tr("Could not save (status ", "Gagal menyimpan (status ") | js }} + r.status + {{ tr("). Reload the page and try again.", "). Muat ulang halaman lalu coba lagi.") | js }};
     }
 
     // Untuk panel Preview: schema dari baris saat ini (belum disimpan) sebagai teks JSON, atau
@@ -284,7 +284,7 @@
       var body = new FormData(form);
       body.set('schema_text', yaml ? yamlSource.value : JSON.stringify(buildSchema()));
       var label = submitBtn ? submitBtn.textContent : '';
-      if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = 'Menyimpan…'; }
+      if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = {{ tr("Saving…", "Menyimpan…") | js }}; }
       function done() { if (submitBtn) { submitBtn.disabled = false; submitBtn.textContent = label; } }
       fetch(form.action, {
         method: 'POST',
@@ -306,7 +306,7 @@
         showError(errorText(r));
       }, function () {
         done();
-        showError('Server tidak bisa dihubungi. Periksa koneksi lalu coba lagi. Isian di formulir tidak hilang.');
+        showError({{ tr("The server can't be reached. Check your connection and try again. What you filled in is not lost.", "Server tidak bisa dihubungi. Periksa koneksi lalu coba lagi. Isian di formulir tidak hilang.") | js }});
       });
     });
   })();

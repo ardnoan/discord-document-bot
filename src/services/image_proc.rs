@@ -5,6 +5,8 @@ use image::codecs::jpeg::JpegEncoder;
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageReader, Rgb, RgbImage};
 
+use crate::domain::lang::{pick, tr};
+
 #[derive(Debug, Clone)]
 pub struct ProcessedImage {
     pub jpeg_bytes: Vec<u8>,
@@ -20,7 +22,7 @@ const MAX_DECODED_BYTES: u64 = 160 * 1024 * 1024;
 /// turn it upright (cameras only note the rotation in EXIF), and re-encode as JPEG with the given
 /// quality to keep memory and output size small.
 pub fn process_image(raw: &[u8], max_width_px: u32, jpeg_quality: u8) -> Result<ProcessedImage> {
-    let undecodable = |e: image::ImageError| anyhow::anyhow!("Gagal mendekode gambar ({e})");
+    let undecodable = |e: image::ImageError| anyhow::anyhow!(tr!("The image could not be decoded ({e})", "Gagal mendekode gambar ({e})"));
     let mut reader = ImageReader::new(Cursor::new(raw)).with_guessed_format()?;
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(2 * MAX_DECODED_BYTES);
@@ -29,8 +31,8 @@ pub fn process_image(raw: &[u8], max_width_px: u32, jpeg_quality: u8) -> Result<
     if decoder.total_bytes() > MAX_DECODED_BYTES {
         let (width, height) = decoder.dimensions();
         anyhow::bail!(
-            "resolusinya terlalu besar ({width}×{height} piksel). Kecilkan dulu, paling besar sekitar 50 megapiksel"
-        );
+            tr!("its resolution is too large ({width}×{height} pixels). Shrink it first, to at most about 50 megapixels", "resolusinya terlalu besar ({width}×{height} piksel). Kecilkan dulu, paling besar sekitar 50 megapiksel"
+        ));
     }
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     let mut img = DynamicImage::from_decoder(decoder).map_err(undecodable)?;
@@ -66,7 +68,7 @@ pub fn process_image(raw: &[u8], max_width_px: u32, jpeg_quality: u8) -> Result<
     let mut encoder = JpegEncoder::new_with_quality(&mut out, jpeg_quality.clamp(30, 100));
     encoder
         .encode_image(&rgb)
-        .context("Gagal mengompresi gambar ke JPEG")?;
+        .context(pick("The image could not be compressed to JPEG", "Gagal mengompresi gambar ke JPEG"))?;
 
     Ok(ProcessedImage {
         jpeg_bytes: out,

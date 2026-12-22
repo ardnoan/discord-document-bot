@@ -5,6 +5,7 @@ use typst::foundations::{Array, Dict, IntoValue, Value};
 use typst_as_lib::TypstEngine;
 use typst_as_lib::typst_kit_options::TypstKitFontOptions;
 
+use crate::domain::lang::tr;
 use crate::services::image_proc::ProcessedImage;
 
 #[derive(Debug, Clone)]
@@ -162,19 +163,19 @@ pub fn render_typst_pdf(template_source: &str, ctx: &DocumentRenderContext) -> R
 
     let compiled = engine.compile_with_input(inputs);
     let doc: typst_layout::PagedDocument = compiled.output.map_err(|err| {
-        anyhow!("Gagal kompilasi template Typst PDF: {err}")
+        anyhow!(tr!("Could not compile the Typst PDF template: {err}", "Gagal kompilasi template Typst PDF: {err}"))
     })?;
 
     let pages = doc.pages().len();
     if pages > MAX_PAGES {
         anyhow::bail!(
-            "Dokumen terlalu panjang: {pages} halaman, paling banyak {MAX_PAGES} halaman. \
+            tr!("The document is too long: {pages} pages, at most {MAX_PAGES} pages. Check the loops or page breaks in the template.", "Dokumen terlalu panjang: {pages} halaman, paling banyak {MAX_PAGES} halaman. \
              Periksa perulangan atau pemisah halaman di template."
-        );
+        ));
     }
 
     let pdf_bytes = typst_pdf::pdf(&doc, &Default::default())
-        .map_err(|err| anyhow!("Gagal mengekspor PDF dari Typst: {err:?}"))?;
+        .map_err(|err| anyhow!(tr!("Could not export the PDF from Typst: {err:?}", "Gagal mengekspor PDF dari Typst: {err:?}")))?;
 
     Ok(pdf_bytes)
 }

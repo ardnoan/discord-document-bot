@@ -359,7 +359,7 @@ async fn weak_admin_password_locks_login(app: Application) {
     app.get("/admin/login")
         .await
         .assert_ok()
-        .assert_see(WEAK_ADMIN_PASSWORD_MESSAGE)
+        .assert_see(&WEAK_ADMIN_PASSWORD_MESSAGE)
         .assert_dont_see_html("name=\"password\"");
 
     app.post("/admin/login")
@@ -4089,6 +4089,7 @@ fn preview_render_command_answers_on_stdout() {
         template: preview::ChildTemplate::Typst { source: source.into() },
         photos: 3,
         generated_at: chrono::Utc::now(),
+        lang: Default::default(),
     };
     let run = |request: &preview::ChildRequest| {
         let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_discord-doc-bot"))

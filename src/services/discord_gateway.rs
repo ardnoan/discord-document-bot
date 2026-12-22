@@ -9,6 +9,7 @@ use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
 use crate::config::services::BotSettings;
+use crate::domain::lang;
 use crate::services::background::{MESSAGE_TURN, PANIC_RESTART_WAIT, UserQueue, restart_after_panic};
 use crate::services::bot_handler;
 use crate::services::discord::{
@@ -686,9 +687,8 @@ fn handle_event(
                 let dc_clone = dc.clone();
                 let settings_clone = settings.clone();
                 messages.push(msg.author.id.clone(), MESSAGE_TURN, async move {
-                    if let Err(err) =
-                        bot_handler::handle_gateway_message(&dc_clone, &settings_clone, msg).await
-                    {
+                    let work = bot_handler::handle_gateway_message(&dc_clone, &settings_clone, msg);
+                    if let Err(err) = lang::scope(lang::default(), work).await {
                         tracing::error!(error = %err, "Failed handling MESSAGE_CREATE");
                     }
                 });
@@ -698,7 +698,7 @@ fn handle_event(
             if let Ok(inter) = serde_json::from_value::<DiscordInteraction>(data.clone()) {
                 let dc_clone = dc.clone();
                 let settings_clone = settings.clone();
-                laravel::task::spawn(async move {
+                laravel::task::spawn(lang::scope(lang::default(), async move {
                     let iid = inter.id.clone();
                     let itoken = inter.token.clone();
                     match bot_handler::handle_interaction(&settings_clone, inter).await {
@@ -729,7 +729,7 @@ fn handle_event(
                             tracing::error!(error = %err, "Gateway INTERACTION_CREATE failed");
                         }
                     }
-                });
+                }));
             }
         }
         _ => {}

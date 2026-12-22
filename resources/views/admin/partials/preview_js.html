@@ -46,7 +46,7 @@
       panel.setAttribute('aria-busy', on ? 'true' : 'false');
       buttons.forEach(function (b, i) {
         b.disabled = on;
-        b.textContent = on && b === clicked ? 'Membuat preview…' : labels[i];
+        b.textContent = on && b === clicked ? {{ tr("Making the preview…", "Membuat preview…") | js }} : labels[i];
       });
     }
 
@@ -66,12 +66,12 @@
 
     function errorText(r) {
       if (r.data && r.data.error) return r.data.error;
-      if (r.redirected) return 'Sesi admin berakhir. Muat ulang halaman lalu masuk lagi.';
-      if (r.status === 419) return 'Sesi formulir kedaluwarsa. Muat ulang halaman lalu coba lagi.';
-      if (r.status === 504) return 'Preview terlalu lama. Kurangi foto contoh atau sederhanakan template.';
-      if (r.status === 413) return 'Data preview terlalu besar.';
+      if (r.redirected) return {{ tr("Your admin login has ended. Reload the page and log in again.", "Sesi admin berakhir. Muat ulang halaman lalu masuk lagi.") | js }};
+      if (r.status === 419) return {{ tr("The form has expired. Reload the page and try again.", "Sesi formulir kedaluwarsa. Muat ulang halaman lalu coba lagi.") | js }};
+      if (r.status === 504) return {{ tr("The preview took too long. Use fewer sample photos or simplify the template.", "Preview terlalu lama. Kurangi foto contoh atau sederhanakan template.") | js }};
+      if (r.status === 413) return {{ tr("The preview data is too large.", "Data preview terlalu besar.") | js }};
       if (r.data && r.data.message) return r.data.message;
-      return 'Preview gagal (status ' + r.status + '). Muat ulang halaman lalu coba lagi.';
+      return {{ tr("The preview failed (status ", "Preview gagal (status ") | js }} + r.status + {{ tr("). Reload the page and try again.", "). Muat ulang halaman lalu coba lagi.") | js }};
     }
 
     function isDocument(type) {
@@ -90,13 +90,13 @@
       if (typeof window.docbotCurrentSchemaJson === 'function') {
         var current = window.docbotCurrentSchemaJson();
         if (current.error) {
-          showError('Isian belum lengkap: ' + current.error + ' Perbaiki di panel Isian dan bagian foto, lalu coba lagi.', current.focusId);
+          showError({{ tr("The fields are not complete: ", "Isian belum lengkap: ") | js }} + current.error + {{ tr(" Fix it in the Fields and photo sections panel, then try again.", " Perbaiki di panel Isian dan bagian foto, lalu coba lagi.") | js }}, current.focusId);
           return;
         }
         body.set('schema_text', current.json);
       }
       setBusy(true, clicked);
-      setStatus('Membuat preview…');
+      setStatus({{ tr("Making the preview…", "Membuat preview…") | js }});
       fetch(form.action, {
         method: 'POST',
         headers: { 'Accept': 'application/pdf, application/json' },
@@ -134,7 +134,7 @@
           openLink.href = pdfUrl;
           nameEl.textContent = r.name;
           result.hidden = false;
-          setStatus('Preview siap: ' + r.name + '.');
+          setStatus({{ tr("Preview ready: ", "Preview siap: ") | js }} + r.name + '.');
           if (source !== null) { scrollToPanel(); panel.focus({ preventScroll: true }); }
         } else {
           var url = URL.createObjectURL(r.blob);
@@ -145,13 +145,13 @@
           a.click();
           a.remove();
           setTimeout(function () { URL.revokeObjectURL(url); }, 10000);
-          setStatus('Dokumen Word contoh diunduh: ' + r.name + '.');
+          setStatus({{ tr("Sample Word document downloaded: ", "Dokumen Word contoh diunduh: ") | js }} + r.name + '.');
         }
       }, function () {
         setBusy(false);
         clearResult();
         setStatus('');
-        showError('Server tidak bisa dihubungi. Periksa koneksi lalu coba lagi.');
+        showError({{ tr("The server can't be reached. Check your connection and try again.", "Server tidak bisa dihubungi. Periksa koneksi lalu coba lagi.") | js }});
       });
     }
 
@@ -163,7 +163,7 @@
       sourceBtn.addEventListener('click', function () {
         if (!sourceInput.value.trim()) {
           scrollToPanel();
-          showError('Source Typst masih kosong.');
+          showError({{ tr("The Typst source is still empty.", "Source Typst masih kosong.") | js }});
           return;
         }
         run(sourceBtn, sourceInput.value);

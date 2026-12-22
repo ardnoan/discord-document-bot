@@ -5,6 +5,8 @@ use crate::config::services::{
     BotSettings, WEAK_ADMIN_PASSWORD_MESSAGE, admin_password_is_weak, invalid_trusted_proxy,
     parse_trusted_proxies,
 };
+use crate::domain::lang::{self, Lang};
+use crate::http::middleware::language::use_language;
 use crate::routes;
 use crate::services::discord::DiscordClient;
 use crate::services::telegram::TelegramClient;
@@ -24,6 +26,20 @@ pub fn configure() -> ApplicationBuilder {
             if !proxies.is_empty() {
                 let _ = middleware.try_trust_proxies(&proxies);
             }
+            let language = &config.section::<BotSettings>().default_language;
+            lang::set_default(Lang::parse(language).unwrap_or_default());
+            middleware.web(|web| {
+                web.append(use_language);
+            });
+        })
+        .with_views(|views, _| {
+            views.minijinja(|environment| {
+                // `{{ tr("English", "Indonesia") }}`: the text in the reader's language.
+                environment.add_function("tr", |en: String, id: String| {
+                    lang::pick(&en, &id).to_string()
+                });
+                environment.add_function("lang", || lang::current().code());
+            });
         })
         .with_routing(|routing, _| {
             routing
@@ -74,6 +90,21 @@ pub fn configure() -> ApplicationBuilder {
             if !settings.telegram_token.trim().is_empty() && is_serve_process() {
                 tracing::info!("TELEGRAM_BOT_TOKEN terisi — starting Telegram bot");
                 laravel::task::spawn(telegram_bot::serve_telegram(settings.clone()));
+            }
+            if settings.enable_gateway
+                && !settings.token.trim().is_empty()
+                && !settings.application_id.trim().is_empty()
+                && is_serve_process()
+            {
+                // Discord replaces the whole list, so an update can bring new commands by itself.
+                let settings = settings.clone();
+                laravel::task::spawn(async move {
+                    let client = DiscordClient::new(settings.token, settings.application_id);
+                    match client.register_commands(Some(&settings.guild_id)).await {
+                        Ok(_) => tracing::info!("Discord slash commands are up to date"),
+                        Err(err) => tracing::warn!(error = %err, "Registering slash commands failed"),
+                    }
+                });
             }
             if settings.enable_gateway && !settings.token.trim().is_empty() && is_serve_process() {
                 tracing::info!("DISCORD_ENABLE_GATEWAY=true — starting background Gateway listener");

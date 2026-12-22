@@ -4,6 +4,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::domain::lang::{pick, tr};
 use crate::domain::clock::DocTimestamp;
 
 /// Pola nama file bawaan kalau schema tidak menentukan `filename_template`.
@@ -39,11 +40,11 @@ pub struct FilenameVars<'a> {
 
 #[derive(Debug, Error)]
 pub enum SchemaError {
-    #[error("Schema tidak valid: {0}")]
+    #[error("{what}: {0}", what = pick("The schema is not valid", "Schema tidak valid"))]
     Invalid(String),
-    #[error("Gagal memparsing JSON schema: {0}")]
+    #[error("{what}: {0}", what = pick("Could not read the JSON schema", "Gagal memparsing JSON schema"))]
     Json(#[from] serde_json::Error),
-    #[error("Gagal memparsing YAML schema: {0}")]
+    #[error("{what}: {0}", what = pick("Could not read the YAML schema", "Gagal memparsing YAML schema"))]
     Yaml(#[from] yaml_serde::Error),
 }
 
@@ -231,8 +232,7 @@ impl DocSchema {
             .iter()
             .find(|f| RESERVED_FIELD_KEYS.contains(&f.key.as_str()))
         {
-            return Err(SchemaError::Invalid(format!(
-                "Kunci isian \"{0}\" dipakai untuk placeholder bawaan nama file. \
+            return Err(SchemaError::Invalid(tr!("Field key \"{0}\" is used by a built-in file name placeholder. Use another name, for example \"{0}_work\".", "Kunci isian \"{0}\" dipakai untuk placeholder bawaan nama file. \
                  Pakai nama lain, misalnya \"{0}_kerja\".",
                 f.key
             )));
@@ -246,14 +246,12 @@ impl DocSchema {
         for f in &self.fields {
             validate_key(&f.key, "field")?;
             if f.label.trim().is_empty() {
-                return Err(SchemaError::Invalid(format!(
-                    "Label untuk field '{}' tidak boleh kosong",
+                return Err(SchemaError::Invalid(tr!("The label of field '{}' can't be empty", "Label untuk field '{}' tidak boleh kosong",
                     f.key
                 )));
             }
             if !field_keys.insert(f.key.as_str()) {
-                return Err(SchemaError::Invalid(format!(
-                    "Duplikat key field: '{}'",
+                return Err(SchemaError::Invalid(tr!("Duplicate field key: '{}'", "Duplikat key field: '{}'",
                     f.key
                 )));
             }
@@ -263,14 +261,12 @@ impl DocSchema {
         for s in &self.photo_sections {
             validate_key(&s.key, "photo_section")?;
             if s.label.trim().is_empty() {
-                return Err(SchemaError::Invalid(format!(
-                    "Label untuk section foto '{}' tidak boleh kosong",
+                return Err(SchemaError::Invalid(tr!("The label of photo section '{}' can't be empty", "Label untuk section foto '{}' tidak boleh kosong",
                     s.key
                 )));
             }
             if !section_keys.insert(s.key.as_str()) {
-                return Err(SchemaError::Invalid(format!(
-                    "Duplikat key section foto: '{}'",
+                return Err(SchemaError::Invalid(tr!("Duplicate photo section key: '{}'", "Duplikat key section foto: '{}'",
                     s.key
                 )));
             }
@@ -278,17 +274,17 @@ impl DocSchema {
 
         if self.image_rules.max_width_px < 200 || self.image_rules.max_width_px > 4096 {
             return Err(SchemaError::Invalid(
-                "max_width_px harus antara 200 dan 4096".into(),
+                pick("max_width_px must be between 200 and 4096", "max_width_px harus antara 200 dan 4096").into(),
             ));
         }
         if self.image_rules.jpeg_quality < 30 || self.image_rules.jpeg_quality > 100 {
             return Err(SchemaError::Invalid(
-                "jpeg_quality harus antara 30 dan 100".into(),
+                pick("jpeg_quality must be between 30 and 100", "jpeg_quality harus antara 30 dan 100").into(),
             ));
         }
         if self.image_rules.max_photos_per_doc == 0 || self.image_rules.max_photos_per_doc > 100 {
             return Err(SchemaError::Invalid(
-                "max_photos_per_doc harus antara 1 dan 100".into(),
+                pick("max_photos_per_doc must be between 1 and 100", "max_photos_per_doc harus antara 1 dan 100").into(),
             ));
         }
 
@@ -400,7 +396,7 @@ impl PortableDocConfig {
         };
         validate_key(&cfg.slug, "slug")?;
         if cfg.name.trim().is_empty() {
-            return Err(SchemaError::Invalid("name tidak boleh kosong".into()));
+            return Err(SchemaError::Invalid(pick("name can't be empty", "name tidak boleh kosong").into()));
         }
         cfg.schema.validate_for_save()?;
         Ok(cfg)
@@ -409,16 +405,14 @@ impl PortableDocConfig {
 
 pub fn validate_key(key: &str, kind: &str) -> Result<(), SchemaError> {
     if key.is_empty() || key.len() > 64 {
-        return Err(SchemaError::Invalid(format!(
-            "Key {kind} '{key}' harus 1-64 karakter"
+        return Err(SchemaError::Invalid(tr!("Key {kind} '{key}' must be 1-64 characters", "Key {kind} '{key}' harus 1-64 karakter"
         )));
     }
     if !key
         .chars()
         .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
     {
-        return Err(SchemaError::Invalid(format!(
-            "Key {kind} '{key}' hanya boleh huruf kecil, angka, '_', atau '-'"
+        return Err(SchemaError::Invalid(tr!("Key {kind} '{key}' may only contain lowercase letters, digits, '_', or '-'", "Key {kind} '{key}' hanya boleh huruf kecil, angka, '_', atau '-'"
         )));
     }
     Ok(())

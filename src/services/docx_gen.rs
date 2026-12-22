@@ -7,6 +7,7 @@ use regex::Regex;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
+use crate::domain::lang::{pick, tr};
 use crate::services::image_proc::make_placeholder_jpeg;
 use crate::services::typst_gen::{DocumentRenderContext, RenderPhotoItem};
 
@@ -38,18 +39,18 @@ fn read_entries<R: Read + std::io::Seek>(
         let len = buf.len() as u64;
         if len > max_entry {
             anyhow::bail!(
-                "Template .docx tidak bisa dipakai: berkas {name} di dalamnya lebih dari {} MB \
+                tr!("The .docx template can't be used: file {name} inside it is larger than {} MB when unpacked.", "Template .docx tidak bisa dipakai: berkas {name} di dalamnya lebih dari {} MB \
                  setelah dibuka.",
                 mb(max_entry)
-            );
+            ));
         }
         total += len;
         if total > max_total {
             anyhow::bail!(
-                "Template .docx tidak bisa dipakai: isi seluruh berkas di dalamnya lebih dari {} MB \
+                tr!("The .docx template can't be used: the files inside it are larger than {} MB in total when unpacked.", "Template .docx tidak bisa dipakai: isi seluruh berkas di dalamnya lebih dari {} MB \
                  setelah dibuka.",
                 mb(max_total)
-            );
+            ));
         }
         entries.push((name, buf));
     }
@@ -68,7 +69,7 @@ fn read_entries<R: Read + std::io::Seek>(
 ///   one dummy Word image (`<w:drawing>...`) whose box size is preserved while maintaining aspect ratio.
 pub fn render_docx(template_bytes: &[u8], ctx: &DocumentRenderContext) -> Result<Vec<u8>> {
     let reader = Cursor::new(template_bytes);
-    let mut archive = ZipArchive::new(reader).context("Template bukan file .docx/ZIP valid")?;
+    let mut archive = ZipArchive::new(reader).context(pick("The template is not a valid .docx/ZIP file", "Template bukan file .docx/ZIP valid"))?;
 
     let mut entries = read_entries(&mut archive, MAX_ENTRY_BYTES, MAX_TOTAL_BYTES)?;
 

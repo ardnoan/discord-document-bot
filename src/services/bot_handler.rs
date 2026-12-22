@@ -11,6 +11,7 @@ use laravel::db::{self, col, values};
 use serde_json::{Value, json};
 
 use crate::config::services::BotSettings;
+use crate::domain::lang::{pick, tr};
 use crate::domain::schema::{DocSchema, OutputFormat, PortableDocConfig};
 use crate::domain::session_machine::STATUS_COLLECTING_FIELDS;
 use crate::services::discord::{
@@ -173,7 +174,7 @@ pub async fn run_deferred_job(dc: &DiscordClient, job: DeferredJob) {
         } => {
             let msg = match exec_admin_upload_template(dc, &slug, &attachment).await {
                 Ok(m) => m,
-                Err(e) => format!("Gagal mengunggah template: {e}"),
+                Err(e) => tr!("Could not upload the template: {e}", "Gagal mengunggah template: {e}"),
             };
             edit_original_or_warn(dc, &app_id, &token, &msg, &[], RESULT_PATIENCE).await;
         }
@@ -184,7 +185,7 @@ pub async fn run_deferred_job(dc: &DiscordClient, job: DeferredJob) {
         } => {
             let msg = match exec_admin_upload_schema(dc, &attachment).await {
                 Ok(m) => m,
-                Err(e) => format!("Gagal memproses schema: {e}"),
+                Err(e) => tr!("Could not process the schema: {e}", "Gagal memproses schema: {e}"),
             };
             edit_original_or_warn(dc, &app_id, &token, &msg, &[], RESULT_PATIENCE).await;
         }
@@ -204,7 +205,7 @@ pub async fn handle_interaction(
 
     let Some(user) = interaction.actor().cloned() else {
         return Ok(InteractionOutcome {
-            response: discord::msg_response("Tidak dapat mengenali pengguna.", &[], true),
+            response: discord::msg_response(pick("Could not recognise the user.", "Tidak dapat mengenali pengguna."), &[], true),
             deferred: None,
         });
     };
@@ -212,8 +213,7 @@ pub async fn handle_interaction(
     let Some(access) = check_access(settings, &user.person()).await? else {
         return Ok(InteractionOutcome {
             response: discord::msg_response(
-                &format!(
-                    "Maaf, akun Discord Anda belum diizinkan menggunakan bot ini.\n\nDiscord User ID Anda: `{}`\nMinta admin menjalankan:\n`/admin_allow user_id:{}`",
+                &tr!("Sorry, your Discord account is not allowed to use this bot yet.\n\nYour Discord User ID: `{}`\nAsk an admin to run:\n`/admin_allow user_id:{}`", "Maaf, akun Discord Anda belum diizinkan menggunakan bot ini.\n\nDiscord User ID Anda: `{}`\nMinta admin menjalankan:\n`/admin_allow user_id:{}`",
                     user.id, user.id
                 ),
                 &[],
@@ -228,7 +228,7 @@ pub async fn handle_interaction(
         INTERACTION_MESSAGE_COMPONENT => handle_component(interaction, user).await,
         INTERACTION_MODAL_SUBMIT => handle_modal_submit(interaction, user).await,
         _ => Ok(InteractionOutcome {
-            response: discord::msg_response("Tipe interaksi tidak didukung.", &[], true),
+            response: discord::msg_response(pick("This interaction type is not supported.", "Tipe interaksi tidak didukung."), &[], true),
             deferred: None,
         }),
     }
@@ -260,6 +260,13 @@ async fn handle_slash_command(
             let content = build_help_text(access.is_admin());
             Ok(InteractionOutcome {
                 response: discord::msg_response(&content, &[], true),
+                deferred: None,
+            })
+        }
+        "language" => {
+            let (content, rows) = flow::language_prompt();
+            Ok(InteractionOutcome {
+                response: discord::msg_response(&content, &rows, true),
                 deferred: None,
             })
         }
@@ -354,7 +361,7 @@ async fn handle_slash_command(
             let slug = find_string_opt(opts, "slug").unwrap_or_default();
             let Some(att) = find_attachment_opt(opts, resolved_attachments, "file") else {
                 return Ok(InteractionOutcome {
-                    response: discord::msg_response("File template wajib dilampirkan.", &[], true),
+                    response: discord::msg_response(pick("Attach a template file.", "File template wajib dilampirkan."), &[], true),
                     deferred: None,
                 });
             };
@@ -371,7 +378,7 @@ async fn handle_slash_command(
         "admin_upload_schema" if access.is_admin() => {
             let Some(att) = find_attachment_opt(opts, resolved_attachments, "file") else {
                 return Ok(InteractionOutcome {
-                    response: discord::msg_response("File schema wajib dilampirkan.", &[], true),
+                    response: discord::msg_response(pick("Attach a schema file.", "File schema wajib dilampirkan."), &[], true),
                     deferred: None,
                 });
             };
@@ -385,12 +392,12 @@ async fn handle_slash_command(
             })
         }
         c if c.starts_with("admin_") => Ok(InteractionOutcome {
-            response: discord::msg_response("Perintah ini khusus admin.", &[], true),
+            response: discord::msg_response(pick("This command is for admins only.", "Perintah ini khusus admin."), &[], true),
             deferred: None,
         }),
         _ => Ok(InteractionOutcome {
             response: discord::msg_response(
-                "Perintah tidak dikenal. Gunakan `/start` atau `/help`.",
+                pick("Unknown command. Use `/start` or `/help`.", "Perintah tidak dikenal. Gunakan `/start` atau `/help`."),
                 &[],
                 true,
             ),
@@ -454,7 +461,7 @@ async fn handle_component(
     if let Some(field_key) = action.strip_prefix("open_field:") {
         let Some(session) = get_active_session(&user.id).await? else {
             return Ok(step_reply(
-                Err("Belum ada draft aktif. Gunakan `/start`.".into()),
+                Err(pick("There is no active draft yet. Use `/start`.", "Belum ada draft aktif. Gunakan `/start`.").into()),
                 replace,
             ));
         };
@@ -497,9 +504,9 @@ async fn handle_component(
     };
     // Show `CREATE_DOC_PENDING` in place of the step, and generate in the background.
     let response = if replace {
-        discord::update_message_response(CREATE_DOC_PENDING, &[])
+        discord::update_message_response(&CREATE_DOC_PENDING, &[])
     } else {
-        discord::msg_response(CREATE_DOC_PENDING, &[], true)
+        discord::msg_response(&CREATE_DOC_PENDING, &[], true)
     };
     Ok(InteractionOutcome {
         response,
@@ -528,7 +535,7 @@ async fn handle_modal_submit(
     };
     let replace = ephemeral || tied.is_some();
     let Some(field_key) = custom_id.strip_prefix("modal_field:") else {
-        return Ok(step_reply(Err("Form tidak dikenal.".into()), replace));
+        return Ok(step_reply(Err(pick("Unknown form.", "Form tidak dikenal.").into()), replace));
     };
 
     let value = data["components"]
@@ -600,8 +607,7 @@ pub async fn handle_gateway_message(
             let _ = dc
                 .send_channel_message(
                     &msg.channel_id,
-                    &format!(
-                        "Maaf, akun Discord Anda belum diizinkan.\nUser ID Anda: `{}`\nMinta admin menjalankan `/admin_allow user_id:{}`",
+                    &tr!("Sorry, your Discord account is not allowed yet.\nYour User ID: `{}`\nAsk an admin to run `/admin_allow user_id:{}`", "Maaf, akun Discord Anda belum diizinkan.\nUser ID Anda: `{}`\nMinta admin menjalankan `/admin_allow user_id:{}`",
                         msg.author.id, msg.author.id
                     ),
                     &[],
@@ -641,6 +647,13 @@ pub async fn handle_gateway_message(
                 send_prompt(dc, &msg, &content, rows).await?;
                 return Ok(());
             }
+            "!language" => {
+                // Not `send_prompt`: the draft's step keeps its buttons.
+                let (content, rows) = flow::language_prompt();
+                dc.send_channel_message(&msg.channel_id, &content, &rows)
+                    .await?;
+                return Ok(());
+            }
             "!cancel" => {
                 let (text, _) = reply_parts(cancel_active_session(&msg.author.id).await?);
                 retire_prompt(dc, &msg.author.id, None).await;
@@ -663,7 +676,7 @@ pub async fn handle_gateway_message(
                 if let Err(err) = dc
                     .send_channel_message(
                         &msg.channel_id,
-                        "Sedang memproses foto & menyusun dokumen, mohon tunggu...",
+                        pick("Processing the photos & preparing the document, please wait...", "Sedang memproses foto & menyusun dokumen, mohon tunggu..."),
                         &[],
                     )
                     .await
@@ -689,13 +702,13 @@ pub async fn handle_gateway_message(
                     return Ok(());
                 };
                 let kept = if failure.retryable {
-                    "\n\nDraft foto Anda tetap tersimpan."
+                    pick("\n\nYour photo draft is still saved.", "\n\nDraft foto Anda tetap tersimpan.")
                 } else {
                     ""
                 };
                 dc.send_channel_message(
                     &msg.channel_id,
-                    &format!("Gagal membuat dokumen:\n{}{kept}", failure.message),
+                    &tr!("Could not create the document:\n{}{kept}", "Gagal membuat dokumen:\n{}{kept}", failure.message),
                     &[],
                 )
                 .await?;
@@ -761,23 +774,24 @@ fn incoming_photos(
 
 fn build_help_text(is_admin: bool) -> String {
     let mut text = String::from(
-        "**Panduan DocBot (Discord):**\n\
+        pick("**DocBot guide (Discord):**\n• `/start` (or `!start`) — Choose a document type & start a new draft\n• `/upload` — Upload 1–5 evidence photos at once (+ optional caption)\n• *Gateway/DM mode:* you can drag & drop photos into the chat!\n• `/status` — See the draft's progress & photo count\n• `/create_doc` — Process all photos & create the document (PDF/DOCX)\n• `/cancel` — Cancel the active draft\n• `/language` — Change the bot's language", "**Panduan DocBot (Discord):**\n\
         • `/start` (atau `!start`) — Pilih tipe dokumen & mulai draft baru\n\
         • `/upload` — Unggah 1–5 foto evidence sekaligus (+ caption opsional)\n\
         • *Mode Gateway/DM:* bisa langsung drag & drop foto ke chat!\n\
         • `/status` — Lihat progress draft & jumlah foto\n\
         • `/create_doc` — Proses semua foto & buat dokumen selesai (PDF/DOCX)\n\
-        • `/cancel` — Batalkan draft aktif",
+        • `/cancel` — Batalkan draft aktif\n\
+        • `/language` — Ganti bahasa bot"),
     );
     if is_admin {
         text.push_str(
-            "\n\n**Perintah Admin:**\n\
+            pick("\n\n**Admin commands:**\n• `/admin_users` — List whitelisted users\n• `/admin_allow` — Allow a Discord user\n• `/admin_revoke` — Revoke a user's access\n• `/admin_docs` — List document types\n• `/admin_upload_template` — Upload a `.typ` / `.docx` file\n• `/admin_upload_schema` — Upload a `.yaml` / `.json` file", "\n\n**Perintah Admin:**\n\
             • `/admin_users` — Daftar whitelist user\n\
             • `/admin_allow` — Izinkan user Discord\n\
             • `/admin_revoke` — Cabut akses user\n\
             • `/admin_docs` — Daftar tipe dokumen\n\
             • `/admin_upload_template` — Upload file `.typ` / `.docx`\n\
-            • `/admin_upload_schema` — Upload file `.yaml` / `.json`",
+            • `/admin_upload_schema` — Upload file `.yaml` / `.json`"),
         );
     }
     text
@@ -837,7 +851,7 @@ async fn exec_create_doc_deferred(
     })
     .await?;
     if from_button {
-        edit_original_or_warn(dc, app_id, token, CREATE_DOC_DONE, &[], RESULT_PATIENCE).await;
+        edit_original_or_warn(dc, app_id, token, &CREATE_DOC_DONE, &[], RESULT_PATIENCE).await;
     }
     Ok(())
 }
@@ -850,11 +864,11 @@ async fn admin_list_users_text() -> Result<String> {
         .get()
         .await?;
     if users.is_empty() {
-        return Ok("Whitelist user masih kosong.".into());
+        return Ok(pick("The user whitelist is still empty.", "Whitelist user masih kosong.").into());
     }
-    let mut lines = vec!["**Daftar User Whitelist:**".to_string()];
+    let mut lines = vec![pick("**Whitelisted users:**", "**Daftar User Whitelist:**").to_string()];
     for u in users {
-        let status = if u.is_allowed { "aktif" } else { "diblokir" };
+        let status = if u.is_allowed { pick("active", "aktif") } else { pick("blocked", "diblokir") };
         lines.push(format!(
             "• `{}` — role: `{}` ({status})",
             u.discord_user_id, u.role
@@ -866,7 +880,7 @@ async fn admin_list_users_text() -> Result<String> {
 async fn admin_allow_user_exec(discord_id: &str, role: &str) -> Result<String> {
     let id = discord_id.trim();
     if id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) {
-        return Ok("Discord User ID harus berupa angka (snowflake).".into());
+        return Ok(pick("The Discord User ID must be a number (snowflake).", "Discord User ID harus berupa angka (snowflake).").into());
     }
     let role = if role == "admin" { "admin" } else { "user" };
     let now = laravel::now();
@@ -892,7 +906,7 @@ async fn admin_allow_user_exec(discord_id: &str, role: &str) -> Result<String> {
             })
             .await?;
     }
-    Ok(format!("User `{id}` diizinkan dengan role `{role}`."))
+    Ok(tr!("User `{id}` is allowed with role `{role}`.", "User `{id}` diizinkan dengan role `{role}`."))
 }
 
 async fn admin_revoke_user_exec(discord_id: &str) -> Result<String> {
@@ -902,9 +916,9 @@ async fn admin_revoke_user_exec(discord_id: &str) -> Result<String> {
         .update(values! { is_allowed: false, updated_at: laravel::now() })
         .await?;
     if updated > 0 {
-        Ok(format!("Akses user `{id}` dicabut."))
+        Ok(tr!("Access of user `{id}` was revoked.", "Akses user `{id}` dicabut."))
     } else {
-        Ok("User ID tidak ditemukan di whitelist.".into())
+        Ok(pick("That User ID is not in the whitelist.", "User ID tidak ditemukan di whitelist.").into())
     }
 }
 
@@ -914,11 +928,11 @@ async fn admin_list_docs_text() -> Result<String> {
         .get()
         .await?;
     if docs.is_empty() {
-        return Ok("Belum ada tipe dokumen.".into());
+        return Ok(pick("There are no document types yet.", "Belum ada tipe dokumen.").into());
     }
-    let mut lines = vec!["**Tipe Dokumen Terdaftar:**".to_string()];
+    let mut lines = vec![pick("**Registered document types:**", "**Tipe Dokumen Terdaftar:**").to_string()];
     for d in docs {
-        let st = if d.is_active { "aktif" } else { "nonaktif" };
+        let st = if d.is_active { pick("active", "aktif") } else { pick("inactive", "nonaktif") };
         lines.push(format!(
             "• `{}` ({}) — format: `{}`, mode: `{}` [{st}]",
             d.slug, d.name, d.output_format, d.input_mode
@@ -938,7 +952,7 @@ async fn exec_admin_upload_template(
     } else if lower.ends_with(".typ") {
         "typst"
     } else {
-        return Ok("Format file harus `.typ` (PDF) atau `.docx` (Word).".into());
+        return Ok(pick("The file must be `.typ` (PDF) or `.docx` (Word).", "Format file harus `.typ` (PDF) atau `.docx` (Word).").into());
     };
 
     let Some(doc_type): Option<DocTypeRow> = db::table("doc_types")
@@ -946,7 +960,7 @@ async fn exec_admin_upload_template(
         .first()
         .await?
     else {
-        return Ok(format!("Tipe dokumen `{slug}` tidak ditemukan."));
+        return Ok(tr!("Document type `{slug}` was not found.", "Tipe dokumen `{slug}` tidak ditemukan."));
     };
 
     let label = discord_upload_label(doc_type.id, tpl_format, &attachment.filename).await?;
@@ -969,8 +983,7 @@ async fn exec_admin_upload_template(
         })
         .await?;
 
-    Ok(format!(
-        "Template `{}` (v{version}, format `{tpl_format}`) berhasil diaktifkan untuk dokumen `{slug}`.",
+    Ok(tr!("Template `{}` (v{version}, format `{tpl_format}`) is now active for document `{slug}`.", "Template `{}` (v{version}, format `{tpl_format}`) berhasil diaktifkan untuk dokumen `{slug}`.",
         attachment.filename
     ))
 }
@@ -1003,7 +1016,7 @@ async fn exec_admin_upload_schema(
                 updated_at: now,
             })
             .await?;
-        "diperbarui"
+        pick("updated", "diperbarui")
     } else {
         db::table("doc_types")
             .insert(values! {
@@ -1020,11 +1033,10 @@ async fn exec_admin_upload_schema(
                 updated_at: now,
             })
             .await?;
-        "dibuat"
+        pick("created", "dibuat")
     };
 
-    Ok(format!(
-        "Tipe dokumen `{}` ({}) berhasil {action}! Pastikan template aktif sudah diunggah via `/admin_upload_template slug:{}`.",
+    Ok(tr!("Document type `{}` ({}) was {action}! Make sure an active template is uploaded with `/admin_upload_template slug:{}`.", "Tipe dokumen `{}` ({}) berhasil {action}! Pastikan template aktif sudah diunggah via `/admin_upload_template slug:{}`.",
         cfg.slug, cfg.name, cfg.slug
     ))
 }

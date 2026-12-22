@@ -8,6 +8,7 @@ use laravel::Result;
 use serde_json::Value;
 
 use crate::config::services::BotSettings;
+use crate::domain::lang::{self, Text, pick, tr};
 use crate::domain::platform::Platform;
 use crate::domain::session_machine::STATUS_COLLECTING_FIELDS;
 use crate::services::background::{
@@ -22,13 +23,17 @@ use crate::services::telegram::{
 };
 use crate::services::ui::ButtonRows;
 
-const HELP: &str = "**Panduan DocBot (Telegram):**\n\
+const HELP: Text = Text {
+    en: "**DocBot guide (Telegram):**\n• `/start` — Choose a document and start a new draft\n• Send photos right here, several at once is fine. Send them as a **File** to keep the text in them sharp\n• `/status` — See what is in the draft\n• `/create_doc` — Create the document (PDF/DOCX) from the draft\n• `/skip` — Skip an optional field\n• `/cancel` — Cancel the draft\n• `/language` — Change the bot's language",
+    id: "**Panduan DocBot (Telegram):**\n\
     • `/start` — Pilih dokumen dan mulai draft baru\n\
     • Kirim foto langsung di chat ini, boleh beberapa sekaligus. Kirim sebagai **File** supaya tulisan di foto tetap tajam\n\
     • `/status` — Lihat isi draft\n\
     • `/create_doc` — Buat dokumen (PDF/DOCX) dari draft\n\
     • `/skip` — Lewati isian opsional\n\
-    • `/cancel` — Batalkan draft";
+    • `/cancel` — Batalkan draft\n\
+    • `/language` — Ganti bahasa bot",
+};
 
 /// Waits between attempts to show how Create Doc went.
 const RESULT_RETRIES: [Duration; 3] = [
@@ -39,13 +44,30 @@ const RESULT_RETRIES: [Duration; 3] = [
 
 const READABLE_EXTENSIONS: [&str; 8] = ["jpg", "jpeg", "png", "webp", "gif", "bmp", "tif", "tiff"];
 
-const PRIVATE_ONLY: &str =
-    "Bot ini dipakai lewat chat pribadi. Buka chat dengan bot ini, lalu ketik /start.";
+const PRIVATE_ONLY: Text = Text {
+    en: "This bot works in private chat. Open a chat with the bot, then type /start.",
+    id: "Bot ini dipakai lewat chat pribadi. Buka chat dengan bot ini, lalu ketik /start.",
+};
 
-const TROUBLE: &str =
-    "Ada gangguan, pesan terakhir mungkin belum tersimpan. Cek `/status` sebelum mengirimnya lagi.";
+const TROUBLE: Text = Text {
+    en: "Something went wrong, so your last message may not be saved. Check `/status` before sending it again.",
+    id: "Ada gangguan, pesan terakhir mungkin belum tersimpan. Cek `/status` sebelum mengirimnya lagi.",
+};
 
-const GENERATING: &str = "Dokumen Anda sedang disusun. Tunggu sampai selesai, ya.";
+const GENERATING: Text = Text {
+    en: "Your document is being prepared. Please wait until it is done.",
+    id: "Dokumen Anda sedang disusun. Tunggu sampai selesai, ya.",
+};
+
+/// Why a file was skipped.
+const NOT_AN_IMAGE: Text = Text {
+    en: "not a JPG, PNG, WEBP, GIF, BMP, or TIFF image",
+    id: "bukan gambar JPG, PNG, WEBP, GIF, BMP, atau TIFF",
+};
+const TOO_LARGE: Text = Text {
+    en: "larger than 20 MB",
+    id: "lebih besar dari 20 MB",
+};
 
 /// Image files the document pipeline can read. iPhones send HEIC, which it can't.
 const READABLE_IMAGES: [&str; 6] = [
@@ -178,7 +200,7 @@ pub enum Work {
     /// Photos sent together, such as an album, which Telegram delivers one by one.
     Photos {
         first: Message,
-        photos: Vec<std::result::Result<IncomingPhoto, &'static str>>,
+        photos: Vec<std::result::Result<IncomingPhoto, Text>>,
     },
     Pressed(CallbackQuery),
 }
@@ -269,7 +291,7 @@ fn caption_of(message: &Message) -> Option<String> {
 fn photo_in(
     message: &Message,
     album_caption: Option<&String>,
-) -> Option<std::result::Result<IncomingPhoto, &'static str>> {
+) -> Option<std::result::Result<IncomingPhoto, Text>> {
     let photo = |file_id: &str| IncomingPhoto {
         url: file_id.into(),
         id: None,
@@ -289,16 +311,24 @@ fn photo_in(
         Some(mime) => READABLE_IMAGES.contains(&mime),
     };
     if !readable {
-        return Some(Err("bukan gambar JPG, PNG, WEBP, GIF, BMP, atau TIFF"));
+        return Some(Err(NOT_AN_IMAGE));
     }
     if document.file_size.unwrap_or(0) > MAX_DOWNLOAD_BYTES as u64 {
-        return Some(Err("lebih besar dari 20 MB"));
+        return Some(Err(TOO_LARGE));
     }
     Some(Ok(photo(&document.file_id)))
 }
 
 #[doc(hidden)]
 pub async fn handle(client: &TelegramClient, settings: &BotSettings, work: Work) -> Result<()> {
+    lang::scope(lang::default(), handle_in_language(client, settings, work)).await
+}
+
+async fn handle_in_language(
+    client: &TelegramClient,
+    settings: &BotSettings,
+    work: Work,
+) -> Result<()> {
     if let Work::Message(message) | Work::Photos { first: message, .. } = &work
         && message.chat.is_private()
     {
@@ -321,15 +351,14 @@ pub async fn handle(client: &TelegramClient, settings: &BotSettings, work: Work)
     };
     // Telegram won't deliver the message again, so the user has to know.
     if done.is_err() && chat.is_private() {
-        let _ = client.send_message(chat.id, TROUBLE, &Vec::new()).await;
+        let _ = client.send_message(chat.id, &TROUBLE, &Vec::new()).await;
     }
     done
 }
 
 /// Tells someone who is not on the whitelist why the bot does nothing.
 async fn refuse(client: &TelegramClient, chat: i64, person: &Person) -> Result<()> {
-    let text = format!(
-        "Maaf, akun Telegram Anda belum diizinkan memakai bot ini.\n\nID Telegram Anda: `{}`\nMinta admin menambahkannya di web admin, menu **Whitelist**, dengan platform **Telegram**.",
+    let text = tr!("Sorry, your Telegram account is not allowed to use this bot yet.\n\nYour Telegram ID: `{}`\nAsk an admin to add it in the web admin, menu **Whitelist**, with platform **Telegram**.", "Maaf, akun Telegram Anda belum diizinkan memakai bot ini.\n\nID Telegram Anda: `{}`\nMinta admin menambahkannya di web admin, menu **Whitelist**, dengan platform **Telegram**.",
         Platform::id_of(&person.key)
     );
     client.send_message(chat, &text, &Vec::new()).await?;
@@ -366,7 +395,7 @@ async fn handle_message(
         .map(|word| word.split('@').next().unwrap_or(word).to_ascii_lowercase());
     if !message.chat.is_private() {
         if command.as_deref() == Some("/start") {
-            client.send_message(chat, PRIVATE_ONLY, &Vec::new()).await?;
+            client.send_message(chat, &PRIVATE_ONLY, &Vec::new()).await?;
         }
         return Ok(());
     }
@@ -391,12 +420,12 @@ async fn handle_message(
         return refuse(client, chat, &person).await;
     }
     if text.is_empty() {
-        let only = "Bot ini hanya menerima foto dan teks.";
+        let only = pick("This bot only takes photos and text.", "Bot ini hanya menerima foto dan teks.");
         client.send_message(chat, only, &Vec::new()).await?;
         return Ok(());
     }
     if generating {
-        client.send_message(chat, GENERATING, &Vec::new()).await?;
+        client.send_message(chat, &GENERATING, &Vec::new()).await?;
         return Ok(());
     }
 
@@ -410,6 +439,12 @@ async fn handle_message(
             }
             (content, Vec::new())
         }
+        Some("/language") => {
+            // Not `send_step`: the draft's step keeps its buttons.
+            let (content, rows) = flow::language_prompt();
+            client.send_message(chat, &content, &rows).await?;
+            return Ok(());
+        }
         Some("/help") => (HELP.into(), Vec::new()),
         Some("/status") => flow::build_status_prompt(key).await?,
         Some("/cancel") => {
@@ -422,7 +457,7 @@ async fn handle_message(
         Some("/create_doc" | "/done") => match flow::claim_for_create_doc(key, None).await? {
             Ok(claim) => {
                 let pending = client
-                    .send_message(chat, CREATE_DOC_PENDING, &Vec::new())
+                    .send_message(chat, &CREATE_DOC_PENDING, &Vec::new())
                     .await;
                 let pending = match pending {
                     Ok(id) => id,
@@ -436,7 +471,7 @@ async fn handle_message(
             Err(notice) => (notice, Vec::new()),
         },
         Some(_) => (
-            "Perintah tidak dikenal. Ketik `/help` untuk panduan.".into(),
+            pick("Unknown command. Type `/help` for the guide.", "Perintah tidak dikenal. Ketik `/help` untuk panduan.").into(),
             Vec::new(),
         ),
         None => {
@@ -445,12 +480,12 @@ async fn handle_message(
                     flow::reply_parts(flow::submit_field_value(key, None, text).await?)
                 }
                 Some(_) => (
-                    "Kirim foto untuk draft ini, atau `/create_doc` kalau sudah lengkap. `/status` menampilkan isinya."
+                    pick("Send photos for this draft, or `/create_doc` when it is complete. `/status` shows what is in it.", "Kirim foto untuk draft ini, atau `/create_doc` kalau sudah lengkap. `/status` menampilkan isinya.")
                         .into(),
                     Vec::new(),
                 ),
                 None => (
-                    "Belum ada draft. Ketik `/start` untuk memilih dokumen.".into(),
+                    pick("There is no draft yet. Type `/start` to choose a document.", "Belum ada draft. Ketik `/start` untuk memilih dokumen.").into(),
                     Vec::new(),
                 ),
             }
@@ -482,7 +517,7 @@ async fn handle_photos(
     client: &TelegramClient,
     settings: &BotSettings,
     first: Message,
-    photos: Vec<std::result::Result<IncomingPhoto, &'static str>>,
+    photos: Vec<std::result::Result<IncomingPhoto, Text>>,
 ) -> Result<()> {
     if !first.chat.is_private() {
         return Ok(());
@@ -498,7 +533,7 @@ async fn handle_photos(
     if access.is_none() {
         return refuse(client, chat, &person).await;
     }
-    let refused: Vec<&str> = photos
+    let refused: Vec<Text> = photos
         .iter()
         .filter_map(|p| p.as_ref().err().copied())
         .collect();
@@ -509,14 +544,14 @@ async fn handle_photos(
 
     let mut notice = String::new();
     if let Some(reason) = refused.first() {
-        notice = format!("{} file dilewati: {reason}.", refused.len());
+        notice = tr!("{} file(s) skipped: {reason}.", "{} file dilewati: {reason}.", refused.len());
     }
     if usable.is_empty() {
         client.send_message(chat, &notice, &Vec::new()).await?;
         return Ok(());
     }
     if generating {
-        let text = format!("{GENERATING} Foto ini tidak disimpan.");
+        let text = tr!("{GENERATING} This photo was not saved.", "{GENERATING} Foto ini tidak disimpan.");
         client.send_message(chat, &text, &Vec::new()).await?;
         return Ok(());
     }
@@ -550,13 +585,27 @@ async fn handle_button(
         let _ = client
             .answer_callback(
                 &query.id,
-                Some("Akun Anda belum diizinkan memakai bot ini."),
+                Some(pick("Your account is not allowed to use this bot yet.", "Akun Anda belum diizinkan memakai bot ini.")),
             )
             .await;
         return Ok(());
     };
     let chat = message.chat.id;
     let data = query.data.as_deref().unwrap_or("");
+    if let Some(chosen) = flow::language_choice(data) {
+        let content = flow::choose_language(&person.key, chosen).await?;
+        let no_rows = Vec::new();
+        let (_, shown, menu) = tokio::join!(
+            client.answer_callback(&query.id, None),
+            replace(client, chat, message.message_id, &content, &no_rows),
+            client.set_chat_commands(chat),
+        );
+        if let Err(err) = menu {
+            tracing::debug!(error = %err, "The command menu keeps its old language");
+        }
+        shown?;
+        return Ok(());
+    }
     let pressed = flow::press_button(&person.key, data).await;
     // Whatever happens next, the button must stop spinning. Telegram refuses answers to presses
     // that waited too long, for example while the bot was down; the press itself still counts.
@@ -564,7 +613,7 @@ async fn handle_button(
 
     match pressed {
         Err(err) => {
-            let popup = "Terjadi kesalahan. Coba lagi sebentar.";
+            let popup = pick("Something went wrong. Try again in a moment.", "Terjadi kesalahan. Coba lagi sebentar.");
             let _ = client.answer_callback(&query.id, Some(popup)).await;
             return Err(err);
         }
@@ -590,7 +639,9 @@ async fn handle_button(
                 client.send_message(chat, &notice, &Vec::new()).await?;
             }
             // These buttons can never work again.
-            if [flow::OLD_BUTTON, flow::DRAFT_INACTIVE, flow::STEP_STALE].contains(&notice.as_str())
+            if [flow::OLD_BUTTON, flow::DRAFT_INACTIVE, flow::STEP_STALE]
+                .iter()
+                .any(|text| text.is(&notice))
             {
                 remove_buttons(client, chat, message.message_id).await;
             }
@@ -601,7 +652,7 @@ async fn handle_button(
                 client,
                 chat,
                 message.message_id,
-                CREATE_DOC_PENDING,
+                &CREATE_DOC_PENDING,
                 &no_rows,
             );
             let (_, shown) = tokio::join!(stop_spinning(), show);

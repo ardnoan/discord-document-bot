@@ -11,6 +11,7 @@ use laravel::Result;
 use laravel::db::{self, Values, col, values};
 
 use crate::config::services::BotSettings;
+use crate::domain::lang::{self, Lang, Text, pick, tr};
 use crate::domain::platform::Platform;
 use crate::domain::schema::{DocSchema, InputMode, OutputFormat};
 use crate::domain::session_machine::{
@@ -28,25 +29,45 @@ use crate::services::ui::{ButtonDef, ButtonRows, SelectDef};
 
 /// `custom_id` of the `/start` select menu of document choices.
 pub const START_SELECT_ID: &str = "pilih_dokumen";
-pub const CHOICE_UNAVAILABLE: &str = "Pilihan ini sudah tidak aktif. Jalankan /start lagi.";
+pub const CHOICE_UNAVAILABLE: Text = Text {
+    en: "This choice is no longer available. Run /start again.",
+    id: "Pilihan ini sudah tidak aktif. Jalankan /start lagi.",
+};
 /// Shown in place of the Create Doc message while the document is generated.
-pub const CREATE_DOC_PENDING: &str = "Sedang menyusun dokumen…";
+pub const CREATE_DOC_PENDING: Text = Text {
+    en: "Preparing your document…",
+    id: "Sedang menyusun dokumen…",
+};
 /// What the Create Doc message says once the file was posted publicly below it.
-pub const CREATE_DOC_DONE: &str = "Dokumen selesai ✓ — file dikirim di bawah.";
+pub const CREATE_DOC_DONE: Text = Text {
+    en: "Document finished ✓ — the file is sent below.",
+    id: "Dokumen selesai ✓ — file dikirim di bawah.",
+};
 /// Answer to a button of a draft that is not the user's current one.
-pub const OLD_BUTTON: &str =
-    "Tombol ini bukan untuk draft Anda yang sekarang. Ketik /status untuk melihatnya.";
+pub const OLD_BUTTON: Text = Text {
+    en: "This button does not belong to your current draft. Type /status to see it.",
+    id: "Tombol ini bukan untuk draft Anda yang sekarang. Ketik /status untuk melihatnya.",
+};
 /// Answer to Create Doc while a job for the same draft still runs.
-pub const CREATE_DOC_BUSY: &str = "Dokumen sedang disusun.";
+pub const CREATE_DOC_BUSY: Text = Text {
+    en: "The document is being prepared.",
+    id: "Dokumen sedang disusun.",
+};
 /// Answer to a "Coba lagi" button whose draft was cancelled, completed or replaced.
-pub const DRAFT_INACTIVE: &str = "Draft ini sudah tidak aktif. Jalankan /start lagi.";
+pub const DRAFT_INACTIVE: Text = Text {
+    en: "This draft is no longer active. Run /start again.",
+    id: "Draft ini sudah tidak aktif. Jalankan /start lagi.",
+};
 /// `custom_id` prefix of "Coba lagi": `create_doc:<session_id>` retries that one draft.
 pub const CREATE_DOC_RETRY_PREFIX: &str = "create_doc:";
 /// A draft `generating` for longer than this lost its job (the process died mid-generation),
 /// so Create Doc may claim it again.
 pub const STALE_CLAIM_MINUTES: i64 = 15;
 /// Answer to a button or modal of a step the draft has already moved past.
-pub const STEP_STALE: &str = "Langkah ini sudah lewat. Lanjutkan dari pesan terbaru.";
+pub const STEP_STALE: Text = Text {
+    en: "This step has already passed. Continue from the latest message.",
+    id: "Langkah ini sudah lewat. Lanjutkan dari pesan terbaru.",
+};
 
 /// Outcome of a step: `Ok` is the next prompt; `Err` is a notice sent on its own, leaving the
 /// message and its buttons in place so the user can fix things and try again.
@@ -97,12 +118,12 @@ pub fn create_doc_failure_reply(
     session_id: i64,
 ) -> (String, ButtonRows) {
     if !from_button || !retryable {
-        return (format!("Gagal membuat dokumen: {err}"), Vec::new());
+        return (tr!("Could not create the document: {err}", "Gagal membuat dokumen: {err}"), Vec::new());
     }
     (
-        format!("Gagal membuat dokumen: {err}\n\nDraft Anda tetap tersimpan. Tekan **Coba lagi**."),
+        tr!("Could not create the document: {err}\n\nYour draft is still saved. Press **Try again**.", "Gagal membuat dokumen: {err}\n\nDraft Anda tetap tersimpan. Tekan **Coba lagi**."),
         vec![vec![ButtonDef::success(
-            "Coba lagi",
+            pick("Try again", "Coba lagi"),
             format!("{CREATE_DOC_RETRY_PREFIX}{session_id}"),
         )]],
     )
@@ -120,6 +141,8 @@ pub struct WhitelistRow {
     pub full_name: Option<String>,
     pub role: String,
     pub is_allowed: bool,
+    /// Chosen with `/language`; `None` = the bot's default.
+    pub language: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -146,6 +169,7 @@ pub struct CreateDocFailure {
     pub retryable: bool,
 }
 
+/// Whether `user` may use the bot. From here on, the running [`lang::scope`] is in their language.
 pub async fn check_access(settings: &BotSettings, user: &Person) -> Result<Option<AccessInfo>> {
     let existing: Option<WhitelistRow> = db::table("discord_users")
         .filter(col("discord_user_id").eq(&user.key))
@@ -156,6 +180,9 @@ pub async fn check_access(settings: &BotSettings, user: &Person) -> Result<Optio
     let is_bootstrap_admin = !bootstrap.is_empty() && bootstrap == user.key;
 
     if let Some(row) = existing {
+        if let Some(chosen) = row.language.as_deref().and_then(Lang::parse) {
+            lang::set(chosen);
+        }
         // Preserve any custom name configured by Admin in the whitelist!
         // Only fill `full_name` from the platform if it is empty or still the default placeholder.
         let keep_existing_name = row
@@ -257,25 +284,25 @@ pub async fn build_start_prompt(user_key: &str) -> Result<(String, Option<Select
     if choices.is_empty() {
         let text = match Platform::of(user_key) {
             Platform::Discord => {
-                "Belum ada tipe dokumen aktif. Tambahkan melalui Web Admin atau `/admin_upload_schema`."
+                pick("There is no active document type yet. Add one in the web admin or with `/admin_upload_schema`.", "Belum ada tipe dokumen aktif. Tambahkan melalui Web Admin atau `/admin_upload_schema`.")
             }
-            Platform::Telegram => "Belum ada tipe dokumen aktif. Hubungi admin.",
+            Platform::Telegram => pick("There is no active document type yet. Contact an admin.", "Belum ada tipe dokumen aktif. Hubungi admin."),
         };
         return Ok((text.into(), None));
     }
 
     let select = SelectDef {
         custom_id: START_SELECT_ID.into(),
-        placeholder: "Pilih versi dan template dokumen".into(),
+        placeholder: pick("Choose a document version and template", "Pilih versi dan template dokumen").into(),
         options: choices.into_iter().map(|c| (c.label, c.id)).collect(),
     };
 
     let mut text = String::from(
-        "Selamat datang di **DocBot**!\nPilih jenis dokumen (versi dan template) yang ingin dibuat:",
+        pick("Welcome to **DocBot**!\nChoose the document (version and template) you want to create:", "Selamat datang di **DocBot**!\nPilih jenis dokumen (versi dan template) yang ingin dibuat:"),
     );
     if draft.is_some() {
         text.push_str(
-            "\n\n*(Anda masih memiliki draft aktif — cek `/status` atau `/create_doc`. Memilih tipe baru akan mengganti draft lama.)*",
+            pick("\n\n*(You still have an active draft — see `/status` or `/create_doc`. Choosing a new type replaces the old draft.)*", "\n\n*(Anda masih memiliki draft aktif — cek `/status` atau `/create_doc`. Memilih tipe baru akan mengganti draft lama.)*"),
         );
     }
     Ok((text, Some(select)))
@@ -284,7 +311,7 @@ pub async fn build_start_prompt(user_key: &str) -> Result<(String, Option<Select
 /// Old `start_doc:<slug>` button: start a draft on that version without pinning a template, so
 /// generation uses the newest active one.
 pub async fn start_session_for_slug(user_key: &str, slug: &str) -> Result<StepReply> {
-    let unavailable = || Err("Tipe dokumen tidak ditemukan atau nonaktif.".to_string());
+    let unavailable = || Err(pick("The document type was not found or is inactive.", "Tipe dokumen tidak ditemukan atau nonaktif.").to_string());
     let doc_type_id: Option<i64> = db::table("doc_types")
         .filter(col("slug").eq(slug) & col("is_active").eq(true))
         .value("id")
@@ -382,12 +409,11 @@ pub fn render_step_prompt(
         if let Some(key) = step_key {
             if let Some(field) = schema.find_field(key) {
                 let req_tag = if field.required {
-                    " (wajib)"
+                    pick(" (required)", " (wajib)")
                 } else {
-                    " (opsional)"
+                    pick(" (optional)", " (opsional)")
                 };
-                let mut msg = format!(
-                    "**[{}]**\nMasukkan data: **{}**{}",
+                let mut msg = tr!("**[{}]**\nEnter: **{}**{}", "**[{}]**\nMasukkan data: **{}**{}",
                     title, field.label, req_tag
                 );
                 if let Some(ph) = &field.placeholder {
@@ -398,23 +424,23 @@ pub fn render_step_prompt(
                 let mut row1 = Vec::new();
                 match platform {
                     Platform::Discord => {
-                        msg.push_str("\n\n*Klik tombol di bawah untuk mengisi lewat form modal, atau ketik langsung di chat (jika mode Gateway aktif).*");
+                        msg.push_str(pick("\n\n*Click the button below to fill it in with a form, or type it in the chat (if Gateway mode is on).*", "\n\n*Klik tombol di bawah untuk mengisi lewat form modal, atau ketik langsung di chat (jika mode Gateway aktif).*"));
                         row1.push(ButtonDef::primary(
-                            format!("Isi: {}", field.label),
+                            tr!("Fill in: {}", "Isi: {}", field.label),
                             format!("open_field:{}", field.key),
                         ));
                     }
                     Platform::Telegram => {
-                        msg.push_str("\n\n*Ketik jawabannya di chat ini.*");
+                        msg.push_str(pick("\n\n*Type your answer in this chat.*", "\n\n*Ketik jawabannya di chat ini.*"));
                     }
                 }
                 if !field.required {
                     row1.push(ButtonDef::secondary(
-                        "Lewati (Skip)",
+                        pick("Skip", "Lewati (Skip)"),
                         format!("skip_field:{}", field.key),
                     ));
                 }
-                let row2 = vec![ButtonDef::danger("Batalkan Draft", "cancel_doc")];
+                let row2 = vec![ButtonDef::danger(pick("Cancel draft", "Batalkan Draft"), "cancel_doc")];
                 return (msg, vec![row1, row2]);
             }
         }
@@ -423,12 +449,11 @@ pub fn render_step_prompt(
     if let Some(sec_key) = step_key {
         if let Some(sec) = schema.find_section(sec_key) {
             let min_info = if sec.min_photos > 0 {
-                format!("minimal {} foto", sec.min_photos)
+                tr!("at least {} photo(s)", "minimal {} foto", sec.min_photos)
             } else {
-                "opsional".into()
+                pick("optional", "opsional").into()
             };
-            let mut msg = format!(
-                "**[{}]**\nSilakan unggah foto untuk bagian:\n• **{}** ({})",
+            let mut msg = tr!("**[{}]**\nUpload photos for this section:\n• **{}** ({})", "**[{}]**\nSilakan unggah foto untuk bagian:\n• **{}** ({})",
                 title, sec.label, min_info
             );
             if let Some(desc) = &sec.description {
@@ -438,10 +463,10 @@ pub fn render_step_prompt(
             }
             msg.push_str(match platform {
                 Platform::Discord => {
-                    "\n\nGunakan `/upload` (bisa 1–5 foto sekaligus), atau langsung drag & drop foto ke DM/channel jika mode Gateway aktif."
+                    pick("\n\nUse `/upload` (1–5 photos at once), or drag & drop photos into the DM/channel if Gateway mode is on.", "\n\nGunakan `/upload` (bisa 1–5 foto sekaligus), atau langsung drag & drop foto ke DM/channel jika mode Gateway aktif.")
                 }
                 Platform::Telegram => {
-                    "\n\nKirim fotonya di chat ini, boleh beberapa sekaligus. Kirim sebagai **File** kalau tulisannya harus tetap tajam."
+                    pick("\n\nSend the photos in this chat, several at once is fine. Send them as a **File** if the text in them must stay sharp.", "\n\nKirim fotonya di chat ini, boleh beberapa sekaligus. Kirim sebagai **File** kalau tulisannya harus tetap tajam.")
                 }
             });
 
@@ -450,11 +475,11 @@ pub fn render_step_prompt(
             let mut rows = Vec::new();
             let mut nav_row = Vec::new();
             if prev_exists {
-                nav_row.push(ButtonDef::secondary("Bagian Sebelumnya", "prev_section"));
+                nav_row.push(ButtonDef::secondary(pick("Previous section", "Bagian Sebelumnya"), "prev_section"));
             }
             if next_exists {
                 nav_row.push(ButtonDef::primary(
-                    "Lanjut Bagian Berikutnya",
+                    pick("Next section", "Lanjut Bagian Berikutnya"),
                     "next_section",
                 ));
             }
@@ -462,8 +487,8 @@ pub fn render_step_prompt(
                 rows.push(nav_row);
             }
             rows.push(vec![
-                ButtonDef::success("Create Doc Sekarang", "create_doc"),
-                ButtonDef::danger("Batalkan", "cancel_doc"),
+                ButtonDef::success(pick("Create Doc now", "Create Doc Sekarang"), "create_doc"),
+                ButtonDef::danger(pick("Cancel", "Batalkan"), "cancel_doc"),
             ]);
             return (msg, rows);
         }
@@ -471,20 +496,19 @@ pub fn render_step_prompt(
 
     let how = match platform {
         Platform::Discord => {
-            "Silakan unggah foto-foto Anda dengan `/upload` (atau langsung drag & drop di mode Gateway)."
+            pick("Upload your photos with `/upload` (or drag & drop them in Gateway mode).", "Silakan unggah foto-foto Anda dengan `/upload` (atau langsung drag & drop di mode Gateway).")
         }
         Platform::Telegram => {
-            "Kirim foto-foto Anda di chat ini, boleh beberapa sekaligus. Kirim sebagai **File** kalau tulisannya harus tetap tajam."
+            pick("Send your photos in this chat, several at once is fine. Send them as a **File** if the text in them must stay sharp.", "Kirim foto-foto Anda di chat ini, boleh beberapa sekaligus. Kirim sebagai **File** kalau tulisannya harus tetap tajam.")
         }
     };
-    let msg = format!(
-        "**[{title}]**\n{how}\nSetelah selesai, klik **Create Doc** atau ketik `/create_doc`."
+    let msg = tr!("**[{title}]**\n{how}\nWhen you are done, click **Create Doc** or type `/create_doc`.", "**[{title}]**\n{how}\nSetelah selesai, klik **Create Doc** atau ketik `/create_doc`."
     );
     (
         msg,
         vec![vec![
             ButtonDef::success("Create Doc", "create_doc"),
-            ButtonDef::danger("Batalkan", "cancel_doc"),
+            ButtonDef::danger(pick("Cancel", "Batalkan"), "cancel_doc"),
         ]],
     )
 }
@@ -495,7 +519,7 @@ pub async fn submit_field_value(
     value: &str,
 ) -> Result<StepReply> {
     let Some(session) = get_active_session(user_key).await? else {
-        return Ok(Err("Belum ada draft aktif. Gunakan `/start`.".into()));
+        return Ok(Err(pick("There is no active draft yet. Use `/start`.", "Belum ada draft aktif. Gunakan `/start`.").into()));
     };
     let doc_type: DocTypeRow = db::table("doc_types")
         .find_or_fail(session.doc_type_id)
@@ -513,11 +537,11 @@ pub async fn submit_field_value(
         .clone()
         .filter(|_| session.status == STATUS_COLLECTING_FIELDS)
     else {
-        return Ok(Err("Tidak ada field aktif.".into()));
+        return Ok(Err(pick("There is no active field.", "Tidak ada field aktif.").into()));
     };
     let required = schema.find_field(&current_key).is_some_and(|f| f.required);
     if required && value.trim().is_empty() {
-        return Ok(Err("Field ini wajib diisi.".into()));
+        return Ok(Err(pick("This field is required.", "Field ini wajib diisi.").into()));
     }
 
     let mut fields: BTreeMap<String, String> =
@@ -557,7 +581,7 @@ pub fn is_current_field(session: &DocSessionRow, field_key: &str) -> bool {
 /// `expected_key` is the field named on the skip button; `None` for buttons sent before it was.
 pub async fn skip_current_field(user_key: &str, expected_key: Option<&str>) -> Result<StepReply> {
     let Some(session) = get_active_session(user_key).await? else {
-        return Ok(Err("Belum ada draft aktif.".into()));
+        return Ok(Err(pick("There is no active draft yet.", "Belum ada draft aktif.").into()));
     };
     let current = expected_key.or(session.current_step_key.as_deref());
     if !current.is_some_and(|key| is_current_field(&session, key)) {
@@ -568,7 +592,7 @@ pub async fn skip_current_field(user_key: &str, expected_key: Option<&str>) -> R
         .await?;
     let schema = DocSchema::from_json(&doc_type.schema_json).map_err(lerr)?;
     let Some(current_key) = session.current_step_key.clone() else {
-        return Ok(Err("Tidak ada field aktif.".into()));
+        return Ok(Err(pick("There is no active field.", "Tidak ada field aktif.").into()));
     };
 
     if schema
@@ -576,7 +600,7 @@ pub async fn skip_current_field(user_key: &str, expected_key: Option<&str>) -> R
         .map(|f| f.required)
         .unwrap_or(false)
     {
-        return Ok(Err("Field ini wajib diisi dan tidak bisa dilewati.".into()));
+        return Ok(Err(pick("This field is required and can't be skipped.", "Field ini wajib diisi dan tidak bisa dilewati.").into()));
     }
 
     let (next_status, next_step) = session_machine::advance_after_field(&schema, &current_key);
@@ -601,7 +625,7 @@ pub async fn skip_current_field(user_key: &str, expected_key: Option<&str>) -> R
 
 pub async fn move_to_section(user_key: &str, forward: bool) -> Result<StepReply> {
     let Some(session) = get_active_session(user_key).await? else {
-        return Ok(Err("Belum ada draft aktif.".into()));
+        return Ok(Err(pick("There is no active draft yet.", "Belum ada draft aktif.").into()));
     };
     let doc_type: DocTypeRow = db::table("doc_types")
         .find_or_fail(session.doc_type_id)
@@ -632,7 +656,7 @@ pub async fn move_to_section(user_key: &str, forward: bool) -> Result<StepReply>
         )))
     } else {
         Ok(Err(
-            "Tidak ada bagian lain di arah tersebut. Tekan **Create Doc** pada pesan langkah untuk membuat dokumen."
+            pick("There is no other section in that direction. Press **Create Doc** on the step message to create the document.", "Tidak ada bagian lain di arah tersebut. Tekan **Create Doc** pada pesan langkah untuk membuat dokumen.")
                 .into(),
         ))
     }
@@ -658,7 +682,7 @@ pub async fn save_photos(
 ) -> Result<(String, ButtonRows)> {
     let Some(session) = session else {
         return Ok((
-            "Belum ada draft dokumen aktif. Gunakan `/start` terlebih dahulu sebelum mengirim foto."
+            pick("There is no active document draft yet. Use `/start` before sending photos.", "Belum ada draft dokumen aktif. Gunakan `/start` terlebih dahulu sebelum mengirim foto.")
                 .into(),
             Vec::new(),
         ));
@@ -666,7 +690,7 @@ pub async fn save_photos(
 
     if photos.is_empty() {
         return Ok((
-            "Tidak ada file gambar valid (PNG/JPG/WEBP) yang terdeteksi.".into(),
+            pick("No valid image file (PNG/JPG/WEBP) was found.", "Tidak ada file gambar valid (PNG/JPG/WEBP) yang terdeteksi.").into(),
             Vec::new(),
         ));
     }
@@ -692,8 +716,7 @@ pub async fn save_photos(
         .saturating_sub(total_existing);
     if remaining == 0 {
         return Ok((
-            format!(
-                "Batas maksimum foto tercapai ({} foto). Gunakan `/create_doc` untuk menyelesaikan.",
+            tr!("The photo limit is reached ({} photos). Use `/create_doc` to finish.", "Batas maksimum foto tercapai ({} foto). Gunakan `/create_doc` untuk menyelesaikan.",
                 schema.image_rules.max_photos_per_doc
             ),
             vec![vec![ButtonDef::success("Create Doc", "create_doc")]],
@@ -748,11 +771,11 @@ pub async fn save_photos(
     let mut rows = Vec::new();
     let mut nav_row = Vec::new();
     if prev_exists {
-        nav_row.push(ButtonDef::secondary("Bagian Sebelumnya", "prev_section"));
+        nav_row.push(ButtonDef::secondary(pick("Previous section", "Bagian Sebelumnya"), "prev_section"));
     }
     if next_exists {
         nav_row.push(ButtonDef::primary(
-            "Lanjut Bagian Berikutnya",
+            pick("Next section", "Lanjut Bagian Berikutnya"),
             "next_section",
         ));
     }
@@ -761,7 +784,7 @@ pub async fn save_photos(
     }
     rows.push(vec![
         ButtonDef::success("Create Doc", "create_doc"),
-        ButtonDef::danger("Batalkan", "cancel_doc"),
+        ButtonDef::danger(pick("Cancel", "Batalkan"), "cancel_doc"),
     ]);
 
     let sec_label = section_key
@@ -772,15 +795,14 @@ pub async fn save_photos(
 
     let left_out = photos.len() - saved;
     let next = if left_out > 0 {
-        format!(
-            "{left_out} foto lain **tidak disimpan** karena batasnya {} foto. Klik **Create Doc**.",
+        tr!("{left_out} more photo(s) were **not saved** because the limit is {} photos. Click **Create Doc**.", "{left_out} foto lain **tidak disimpan** karena batasnya {} foto. Klik **Create Doc**.",
             schema.image_rules.max_photos_per_doc
         )
     } else {
-        "Kirim lagi atau klik **Create Doc**.".into()
+        pick("Send more or click **Create Doc**.", "Kirim lagi atau klik **Create Doc**.").into()
     };
     Ok((
-        format!("{saved} foto tersimpan{sec_label} (total draft: **{total_now}** foto). {next}"),
+        tr!("{saved} photo(s) saved{sec_label} (draft total: **{total_now}**). {next}", "{saved} foto tersimpan{sec_label} (total draft: **{total_now}** foto). {next}"),
         rows,
     ))
 }
@@ -788,7 +810,7 @@ pub async fn save_photos(
 pub async fn build_status_prompt(user_key: &str) -> Result<(String, ButtonRows)> {
     let Some(session) = get_active_session(user_key).await? else {
         return Ok((
-            "Tidak ada draft aktif saat ini. Gunakan `/start` untuk mulai.".into(),
+            pick("There is no active draft right now. Use `/start` to begin.", "Tidak ada draft aktif saat ini. Gunakan `/start` untuk mulai.").into(),
             Vec::new(),
         ));
     };
@@ -804,8 +826,7 @@ pub async fn build_status_prompt(user_key: &str) -> Result<(String, ButtonRows)>
         .await?;
 
     let title = session_title(&doc_type, session.template_id).await?;
-    let mut msg = format!(
-        "**Status Draft:** {} ({})\nMode: `{}`\n",
+    let mut msg = tr!("**Draft status:** {} ({})\nMode: `{}`\n", "**Status Draft:** {} ({})\nMode: `{}`\n",
         title,
         doc_type.output_format.to_ascii_uppercase(),
         doc_type.input_mode
@@ -817,14 +838,13 @@ pub async fn build_status_prompt(user_key: &str) -> Result<(String, ButtonRows)>
             msg.push_str(&format!("• {}: {}\n", f.label, val));
         }
     }
-    msg.push_str(&format!("\n**Total Foto:** {}\n", photos.len()));
+    msg.push_str(&tr!("\n**Total photos:** {}\n", "\n**Total Foto:** {}\n", photos.len()));
     for s in &schema.photo_sections {
         let c = photos
             .iter()
             .filter(|p| p.section_key.as_deref() == Some(s.key.as_str()))
             .count();
-        msg.push_str(&format!(
-            "• {}: {} foto (min {})\n",
+        msg.push_str(&tr!("• {}: {} photo(s) (min {})\n", "• {}: {} foto (min {})\n",
             s.label, c, s.min_photos
         ));
     }
@@ -833,7 +853,7 @@ pub async fn build_status_prompt(user_key: &str) -> Result<(String, ButtonRows)>
         msg,
         vec![vec![
             ButtonDef::success("Create Doc", "create_doc"),
-            ButtonDef::danger("Batalkan", "cancel_doc"),
+            ButtonDef::danger(pick("Cancel", "Batalkan"), "cancel_doc"),
         ]],
     ))
 }
@@ -850,11 +870,11 @@ pub async fn cancel_active_session(user_key: &str) -> Result<StepReply> {
         .await?;
     Ok(if updated > 0 {
         Ok((
-            "Draft aktif telah dibatalkan. Gunakan `/start` untuk mulai baru.".into(),
+            pick("The active draft was cancelled. Use `/start` to begin a new one.", "Draft aktif telah dibatalkan. Gunakan `/start` untuk mulai baru.").into(),
             Vec::new(),
         ))
     } else {
-        Err("Tidak ada draft aktif yang perlu dibatalkan.".into())
+        Err(pick("There is no active draft to cancel.", "Tidak ada draft aktif yang perlu dibatalkan.").into())
     })
 }
 
@@ -879,8 +899,7 @@ pub async fn validate_ready_for_create_doc(session: &DocSessionRow) -> Result<Op
     let missing_fields = session_machine::missing_required_fields(input_mode, &schema, &fields);
     if !missing_fields.is_empty() {
         let labels: Vec<&str> = missing_fields.iter().map(|f| f.label.as_str()).collect();
-        return Ok(Some(format!(
-            "Masih ada data wajib yang belum diisi: **{}**\nSilakan lengkapi terlebih dahulu.",
+        return Ok(Some(tr!("Some required data is still missing: **{}**\nPlease complete it first.", "Masih ada data wajib yang belum diisi: **{}**\nSilakan lengkapi terlebih dahulu.",
             labels.join(", ")
         )));
     }
@@ -894,8 +913,7 @@ pub async fn validate_ready_for_create_doc(session: &DocSessionRow) -> Result<Op
     let photo_errs =
         session_machine::missing_required_photos(input_mode, &schema, &counts, photos.len());
     if !photo_errs.is_empty() {
-        return Ok(Some(format!(
-            "Belum bisa membuat dokumen:\n{}",
+        return Ok(Some(tr!("The document can't be created yet:\n{}", "Belum bisa membuat dokumen:\n{}",
             photo_errs.join("\n")
         )));
     }
@@ -939,8 +957,7 @@ pub async fn resolve_creator_info(user: &Person) -> CreatorInfo {
 }
 
 pub fn doc_caption(doc: &GeneratedDocument, doc_name: &str) -> String {
-    format!(
-        "**{}** selesai! ({} foto • {} • {} KB)\n`{}`",
+    tr!("**{}** is ready! ({} photo(s) • {} • {} KB)\n`{}`", "**{}** selesai! ({} foto • {} • {} KB)\n`{}`",
         doc_name,
         doc.photo_count,
         doc.filename,
@@ -994,7 +1011,7 @@ pub async fn claim_for_create_doc(
             return Ok(Err(DRAFT_INACTIVE.into()));
         }
         return Ok(Err(
-            "Belum ada draft aktif. Gunakan `/start` terlebih dahulu.".into(),
+            pick("There is no active draft yet. Use `/start` first.", "Belum ada draft aktif. Gunakan `/start` terlebih dahulu.").into(),
         ));
     };
     if let Some(err_msg) = validate_ready_for_create_doc(&session).await? {
@@ -1052,6 +1069,54 @@ pub async fn release_stale_claim(session: &DocSessionRow) -> Result<()> {
         tracing::warn!(session_id = session.id, "Released a stale create_doc claim");
     }
     Ok(())
+}
+
+/// `custom_id` prefix of the `/language` buttons: `lang:<code>`.
+const LANGUAGE_PREFIX: &str = "lang:";
+
+/// `/language`: the current language and a button for each. In both languages, for someone who
+/// can't read the current one.
+pub fn language_prompt() -> (String, ButtonRows) {
+    let buttons = [Lang::En, Lang::Id].map(|lang| {
+        let id = format!("{LANGUAGE_PREFIX}{}", lang.code());
+        if lang == lang::current() {
+            ButtonDef::primary(lang.name(), id)
+        } else {
+            ButtonDef::secondary(lang.name(), id)
+        }
+    });
+    let text = format!(
+        "**Language / Bahasa:** {}\nChoose the bot's language. / Pilih bahasa bot.",
+        lang::current().name()
+    );
+    (text, vec![buttons.into()])
+}
+
+/// The language of a `/language` button.
+pub fn language_choice(custom_id: &str) -> Option<Lang> {
+    Lang::parse(custom_id.strip_prefix(LANGUAGE_PREFIX)?)
+}
+
+/// Remembers the language of `user_key` and answers in it.
+pub async fn choose_language(user_key: &str, chosen: Lang) -> Result<String> {
+    let saved = db::table("discord_users")
+        .filter(col("discord_user_id").eq(user_key))
+        .update(values! { language: chosen.code(), updated_at: laravel::now() })
+        .await?;
+    if saved == 0 {
+        // With BOT_OPEN_ACCESS people can use the bot without a row to keep the choice in.
+        return Ok(pick(
+            "Your language can only be saved after an admin adds you to the whitelist.",
+            "Bahasa Anda baru bisa disimpan setelah admin menambahkan Anda ke whitelist.",
+        )
+        .into());
+    }
+    lang::set(chosen);
+    Ok(pick(
+        "The bot now speaks **English** to you. Change it any time with `/language`.",
+        "Bot sekarang memakai **Bahasa Indonesia** untuk Anda. Ganti kapan saja dengan `/language`.",
+    )
+    .into())
 }
 
 /// What a pressed button leads to.
@@ -1124,6 +1189,10 @@ pub async fn press_button(user_key: &str, custom_id: &str) -> Result<Pressed> {
 }
 
 async fn press_plain_button(user_key: &str, custom_id: &str) -> Result<Pressed> {
+    if let Some(chosen) = language_choice(custom_id) {
+        let text = choose_language(user_key, chosen).await?;
+        return Ok(Pressed::Reply(Ok((text, Vec::new()))));
+    }
     if catalog::parse_choice_id(custom_id).is_some() {
         let step = start_session_for_choice(user_key, custom_id).await?;
         return Ok(Pressed::Reply(
@@ -1151,7 +1220,7 @@ async fn press_plain_button(user_key: &str, custom_id: &str) -> Result<Pressed> 
         "next_section" => move_to_section(user_key, true).await?,
         "cancel_doc" => cancel_active_session(user_key).await?,
         "create_doc" => return press_create_doc(user_key, None).await,
-        _ => Err("Tombol tidak dikenal.".into()),
+        _ => Err(pick("Unknown button.", "Tombol tidak dikenal.").into()),
     };
     Ok(Pressed::Reply(reply))
 }
@@ -1225,7 +1294,7 @@ pub async fn try_generate_claimed(
             .await
     };
     let (session, creator) = tokio::join!(session, resolve_creator_info(user));
-    let session = session?.ok_or_else(|| laravel::Error::msg("Draft aktif tidak ditemukan."))?;
+    let session = session?.ok_or_else(|| laravel::Error::msg(pick("The active draft was not found.", "Draft aktif tidak ditemukan.")))?;
     let doc_type: DocTypeRow = db::table("doc_types")
         .find_or_fail(session.doc_type_id)
         .await?;
@@ -1418,7 +1487,7 @@ mod tests {
             let (content, rows) =
                 create_doc_failure_reply(&failure.message, true, failure.retryable, session_id);
             assert!(
-                content.contains(expected) && content.contains("Coba lagi"),
+                content.contains(&*expected) && content.contains("Coba lagi"),
                 "{content}"
             );
             assert_eq!(rows[0][0].custom_id, format!("create_doc:{session_id}"));

@@ -12,6 +12,7 @@ use serde::Serialize;
 use subtle::ConstantTimeEq;
 
 use crate::config::services::{BotSettings, WEAK_ADMIN_PASSWORD_MESSAGE, admin_password_is_weak};
+use crate::domain::lang::{Text, pick, tr};
 use crate::domain::clock::wib_timestamp;
 use crate::domain::platform::Platform;
 use crate::domain::schema::{
@@ -43,8 +44,10 @@ const MAX_USER_ID_DIGITS: usize = 20;
 const MAX_FILENAME_PATTERN_CHARS: usize = 200;
 
 /// Warning after a template change leaves an active version without a usable template.
-const NO_ACTIVE_TEMPLATE_WARNING: &str =
-    "Versi ini tidak lagi muncul di /start karena tidak punya template aktif.";
+const NO_ACTIVE_TEMPLATE_WARNING: Text = Text {
+    en: "This version no longer appears in /start because it has no active template.",
+    id: "Versi ini tidak lagi muncul di /start karena tidak punya template aktif.",
+};
 
 #[derive(Debug, Clone, db::FromRow, Serialize)]
 pub struct AdminDocTypeView {
@@ -117,7 +120,10 @@ pub struct FilenamePlaceholderView {
 }
 
 /// A log whose document can't be looked up: unknown, never located, or an unreadable location.
-const FILE_NOT_RECORDED: &str = "Lokasi dokumen ini tidak tercatat.";
+const FILE_NOT_RECORDED: Text = Text {
+    en: "This document's location was not recorded.",
+    id: "Lokasi dokumen ini tidak tercatat.",
+};
 
 #[derive(Debug, Clone, db::FromRow)]
 struct LogFileRow {
@@ -409,7 +415,10 @@ pub async fn login_submit(
         let minutes = seconds.div_ceil(60).max(1);
         session.flash(
             "flash_error",
-            format!("Terlalu banyak percobaan login. Coba lagi dalam {minutes} menit."),
+            tr!(
+                "Too many login attempts. Try again in {minutes} minute(s).",
+                "Terlalu banyak percobaan login. Coba lagi dalam {minutes} menit."
+            ),
         );
         return Ok(Redirect::to("/admin/login"));
     }
@@ -423,7 +432,7 @@ pub async fn login_submit(
         return Ok(Redirect::to("/admin"));
     }
     tracing::warn!(ip = %ip, "Login admin gagal");
-    session.flash("flash_error", "Password admin salah.");
+    session.flash("flash_error", pick("Wrong admin password.", "Password admin salah."));
     Ok(Redirect::to("/admin/login"))
 }
 
@@ -677,8 +686,7 @@ pub async fn doc_types_new_version(
         Ok((new_id, version, slug)) => {
             session.flash(
                 "flash_ok",
-                format!(
-                    "Versi v{version} ({slug}) dibuat dalam keadaan nonaktif beserta template aktifnya. \
+                tr!("Version v{version} ({slug}) was created as inactive, with its active templates. Activate it when it is ready to use.", "Versi v{version} ({slug}) dibuat dalam keadaan nonaktif beserta template aktifnya. \
                      Aktifkan setelah siap dipakai."
                 ),
             );
@@ -688,8 +696,11 @@ pub async fn doc_types_new_version(
             tracing::warn!(doc_type_id = id, error = %e, "Gagal membuat versi baru: bentrok unik");
             session.flash(
                 "flash_error",
-                "Gagal membuat versi baru: slug atau nomor versi berikutnya sudah dipakai. \
-                 Muat ulang halaman lalu coba lagi, atau ganti slug yang bentrok.",
+                pick(
+                    "The new version was not created: the next slug or version number is already used. Reload the page and try again, or change the slug that clashes.",
+                    "Gagal membuat versi baru: slug atau nomor versi berikutnya sudah dipakai. \
+                     Muat ulang halaman lalu coba lagi, atau ganti slug yang bentrok.",
+                ),
             );
             Ok(Redirect::to("/admin/doc-types"))
         }
@@ -782,7 +793,7 @@ pub async fn doc_types_store(session: Session, request: Request) -> laravel::Res
             json,
             &session,
             "/admin/doc-types/new",
-            format!("Slug '{slug}' sudah terdaftar."),
+            tr!("Slug '{slug}' is already registered.", "Slug '{slug}' sudah terdaftar."),
         ));
     }
 
@@ -862,8 +873,8 @@ pub async fn doc_types_store(session: Session, request: Request) -> laravel::Res
         json,
         &session,
         format!("/admin/doc-types/{id}"),
-        "Tipe dokumen baru berhasil dibuat beserta template minimal siap pakai. Anda bisa \
-         langsung upload/edit template di bawah."
+        pick("The new document type was created with a minimal template that is ready to use. You can upload/edit the template below.", "Tipe dokumen baru berhasil dibuat beserta template minimal siap pakai. Anda bisa \
+         langsung upload/edit template di bawah.")
             .to_string(),
     ))
 }
@@ -1074,22 +1085,22 @@ fn filename_placeholders(schema: &DocSchema) -> Vec<FilenamePlaceholderView> {
         description: description.to_string(),
     };
     let mut list = vec![
-        item("slug", "slug versi ini"),
-        item("versi", "nomor versi"),
-        item("template", "label template yang dipilih"),
-        item("tanggal", "tanggal WIB, misalnya 21-12-2026"),
-        item("jam", "jam WIB, misalnya 14-19"),
-        item("pembuat", "nama pembuat dari whitelist"),
-        item("username", "username platform pembuat"),
+        item("slug", pick("slug of this version", "slug versi ini")),
+        item("versi", pick("version number", "nomor versi")),
+        item("template", pick("label of the chosen template", "label template yang dipilih")),
+        item("tanggal", pick("date in WIB, for example 21-12-2026", "tanggal WIB, misalnya 21-12-2026")),
+        item("jam", pick("time in WIB, for example 14-19", "jam WIB, misalnya 14-19")),
+        item("pembuat", pick("creator's name from the whitelist", "nama pembuat dari whitelist")),
+        item("username", pick("creator's platform username", "username platform pembuat")),
     ];
     list.extend(
         schema
             .fields
             .iter()
-            .map(|f| item(&f.key, &format!("isian \"{}\"", f.label))),
+            .map(|f| item(&f.key, &tr!("field \"{}\"", "isian \"{}\"", f.label))),
     );
-    list.push(item("date", "lama: sama dengan {tanggal}-{jam}"));
-    list.push(item("date_only", "lama: sama dengan {tanggal}"));
+    list.push(item("date", pick("old: same as {tanggal}-{jam}", "lama: sama dengan {tanggal}-{jam}")));
+    list.push(item("date_only", pick("old: same as {tanggal}", "lama: sama dengan {tanggal}")));
     list
 }
 
@@ -1111,7 +1122,7 @@ pub async fn doc_types_filename(
         Err(e) => {
             session.flash(
                 "flash_error",
-                format!("Schema tersimpan tidak bisa dibaca: {e}"),
+                tr!("The saved schema can't be read: {e}", "Schema tersimpan tidak bisa dibaca: {e}"),
             );
             return Ok(back);
         }
@@ -1135,7 +1146,7 @@ pub async fn doc_types_filename(
         .filter(col("id").eq(id))
         .update(values! { schema_json: schema_json, updated_at: laravel::now() })
         .await?;
-    session.flash("flash_ok", format!("Pola nama file disimpan: {pattern}"));
+    session.flash("flash_ok", tr!("File name pattern saved: {pattern}", "Pola nama file disimpan: {pattern}"));
     Ok(back)
 }
 
@@ -1143,8 +1154,7 @@ pub async fn doc_types_filename(
 /// placeholders (listed). `None` when it is fine.
 fn filename_pattern_error(schema: &DocSchema, pattern: &str) -> Option<String> {
     if pattern.chars().count() > MAX_FILENAME_PATTERN_CHARS {
-        return Some(format!(
-            "Pola nama file paling panjang {MAX_FILENAME_PATTERN_CHARS} karakter. Pola lama tetap \
+        return Some(tr!("The file name pattern can have at most {MAX_FILENAME_PATTERN_CHARS} characters. The old pattern is still used.", "Pola nama file paling panjang {MAX_FILENAME_PATTERN_CHARS} karakter. Pola lama tetap \
              dipakai."
         ));
     }
@@ -1157,8 +1167,7 @@ fn filename_pattern_error(schema: &DocSchema, pattern: &str) -> Option<String> {
         .map(|u| format!("{{{u}}}"))
         .collect::<Vec<_>>()
         .join(", ");
-    Some(format!(
-        "Placeholder tidak dikenal: {list}. Periksa ejaannya atau pakai placeholder dari daftar. \
+    Some(tr!("Unknown placeholder: {list}. Check the spelling or use a placeholder from the list. The old pattern is still used.", "Placeholder tidak dikenal: {list}. Periksa ejaannya atau pakai placeholder dari daftar. \
          Pola lama tetap dipakai."
     ))
 }
@@ -1213,11 +1222,11 @@ pub async fn doc_types_update(
         })
         .await?;
 
-    let mut message = "Isian tersimpan.".to_string();
+    let mut message = pick("Fields saved.", "Isian tersimpan.").to_string();
     let format_changed = OutputFormat::from_str_loose(&stored.output_format) != output_format;
     if format_changed && !version_still_on_start(id).await? {
         message.push(' ');
-        message.push_str(NO_ACTIVE_TEMPLATE_WARNING);
+        message.push_str(&NO_ACTIVE_TEMPLATE_WARNING);
     }
     Ok(form_saved(json, &session, back, message))
 }
@@ -1252,10 +1261,9 @@ pub async fn doc_types_preview(
         .template_source
         .as_deref()
         .filter(|s| !s.trim().is_empty());
-    for (text, what) in [(schema_text, "Schema"), (source, "Source Typst")] {
+    for (text, what) in [(schema_text, "Schema"), (source, pick("Typst source", "Source Typst"))] {
         if text.is_some_and(|t| t.len() > MAX_PREVIEW_TEXT_BYTES) {
-            return invalid(format!(
-                "{what} terlalu besar untuk preview (maksimal {} KB).",
+            return invalid(tr!("{what} is too large for a preview (at most {} KB).", "{what} terlalu besar untuk preview (maksimal {} KB).",
                 MAX_PREVIEW_TEXT_BYTES / 1024
             ));
         }
@@ -1265,8 +1273,7 @@ pub async fn doc_types_preview(
         Some(raw) => match raw.parse::<usize>() {
             Ok(n) if (1..=MAX_PREVIEW_PHOTOS).contains(&n) => n,
             _ => {
-                return invalid(format!(
-                    "Jumlah foto contoh harus 1 sampai {MAX_PREVIEW_PHOTOS}."
+                return invalid(tr!("The number of sample photos must be 1 to {MAX_PREVIEW_PHOTOS}.", "Jumlah foto contoh harus 1 sampai {MAX_PREVIEW_PHOTOS}."
                 ));
             }
         },
@@ -1277,7 +1284,7 @@ pub async fn doc_types_preview(
         .as_deref()
         .and_then(|v| v.trim().parse::<i64>().ok())
     else {
-        return invalid("Pilih template untuk preview.".into());
+        return invalid(pick("Choose a template to preview.", "Pilih template untuk preview.").into());
     };
     let template: Option<DocTemplateRow> = db::table("doc_templates")
         .select([
@@ -1294,16 +1301,15 @@ pub async fn doc_types_preview(
         .first()
         .await?;
     let Some(template) = template.filter(|t| t.doc_type_id == id) else {
-        return invalid("Template tidak ditemukan di versi ini.".into());
+        return invalid(pick("The template was not found in this version.", "Template tidak ditemukan di versi ini.").into());
     };
     let format = OutputFormat::from_str_loose(&doc.output_format);
     if template.format != format.template_format() {
         let (has, wants) = match format {
-            OutputFormat::Pdf => ("Word", "PDF (template Typst)"),
-            OutputFormat::Docx => ("Typst", "DOCX (template Word)"),
+            OutputFormat::Pdf => ("Word", pick("PDF (Typst template)", "PDF (template Typst)")),
+            OutputFormat::Docx => ("Typst", pick("DOCX (Word template)", "DOCX (template Word)")),
         };
-        return invalid(format!(
-            "Template ini berformat {has}, sedangkan versi ini menghasilkan {wants}. Pilih \
+        return invalid(tr!("This template is in {has} format, but this version produces {wants}. Choose another template or change the output format.", "Template ini berformat {has}, sedangkan versi ini menghasilkan {wants}. Pilih \
              template lain atau ubah format output."
         ));
     }
@@ -1322,8 +1328,7 @@ pub async fn doc_types_preview(
         None => match DocSchema::from_json(&doc.schema_json) {
             Ok(schema) => schema,
             Err(e) => {
-                return invalid(format!(
-                    "Schema tersimpan tidak bisa dibaca: {}",
+                return invalid(tr!("The saved schema can't be read: {}", "Schema tersimpan tidak bisa dibaca: {}",
                     schema_error_message(&e)
                 ));
             }
@@ -1340,13 +1345,13 @@ pub async fn doc_types_preview(
             Some(source) => PreviewTemplate::Typst(source.to_string()),
             None => match String::from_utf8(template.content_bytes) {
                 Ok(source) => PreviewTemplate::Typst(source),
-                Err(_) => return invalid("Template Typst ini bukan teks UTF-8 yang valid.".into()),
+                Err(_) => return invalid(pick("This Typst template is not valid UTF-8 text.", "Template Typst ini bukan teks UTF-8 yang valid.").into()),
             },
         },
         OutputFormat::Docx => {
             if source.is_some() {
                 return invalid(
-                    "Source dari editor hanya bisa dipakai dengan template Typst.".into(),
+                    pick("Source from the editor can only be used with a Typst template.", "Source dari editor hanya bisa dipakai dengan template Typst.").into(),
                 );
             }
             PreviewTemplate::Docx(template.content_bytes)
@@ -1402,7 +1407,7 @@ pub async fn doc_types_toggle(
             .filter(col("id").eq(id))
             .update(values! { is_active: !active, updated_at: laravel::now() })
             .await?;
-        session.flash("flash_ok", "Status tipe dokumen diperbarui.");
+        session.flash("flash_ok", pick("Document type status updated.", "Status tipe dokumen diperbarui."));
     }
     Ok(Redirect::to("/admin/doc-types"))
 }
@@ -1412,7 +1417,7 @@ pub async fn doc_types_delete(
     session: Session,
 ) -> laravel::Result<Redirect> {
     db::table("doc_types").filter(col("id").eq(id)).delete().await?;
-    session.flash("flash_ok", "Tipe dokumen dihapus.");
+    session.flash("flash_ok", pick("Document type deleted.", "Tipe dokumen dihapus."));
     Ok(Redirect::to("/admin/doc-types"))
 }
 
@@ -1421,7 +1426,7 @@ pub async fn doc_types_delete(
 fn schema_error_message(e: &SchemaError) -> String {
     match e {
         SchemaError::Invalid(_) => e.to_string(),
-        _ => format!("Schema tidak valid: {e}"),
+        _ => tr!("The schema is not valid: {e}", "Schema tidak valid: {e}"),
     }
 }
 
@@ -1438,7 +1443,7 @@ fn label_or_filename(typed: Option<&str>, filename: &str) -> String {
 /// Flash error for a label longer than [`MAX_LABEL_CHARS`] characters.
 fn label_length_error(label: &str) -> Option<String> {
     (label.chars().count() > MAX_LABEL_CHARS).then(|| {
-        format!("Label template paling panjang {MAX_LABEL_CHARS} karakter. Tidak ada yang diubah.")
+        tr!("A template label can have at most {MAX_LABEL_CHARS} characters. Nothing was changed.", "Label template paling panjang {MAX_LABEL_CHARS} karakter. Tidak ada yang diubah.")
     })
 }
 
@@ -1483,13 +1488,13 @@ pub async fn templates_upload(
     } else if lower.ends_with(".typ") {
         "typst"
     } else {
-        session.flash("flash_error", "File template harus berekstensi .typ atau .docx");
+        session.flash("flash_error", pick("The template file must end in .typ or .docx", "File template harus berekstensi .typ atau .docx"));
         return Ok(Redirect::to(format!("/admin/doc-types/{doc_type_id}")));
     };
 
     let bytes = form.template_file.bytes().await?;
     if bytes.is_empty() {
-        session.flash("flash_error", "File template kosong.");
+        session.flash("flash_error", pick("The template file is empty.", "File template kosong."));
         return Ok(Redirect::to(format!("/admin/doc-types/{doc_type_id}")));
     }
 
@@ -1521,8 +1526,7 @@ pub async fn templates_upload(
 
     session.flash(
         "flash_ok",
-        format!(
-            "Template '{filename}' (v{version}, label \"{label}\") berhasil diunggah dan \
+        tr!("Template '{filename}' (v{version}, label \"{label}\") was uploaded and activated. Other active templates with the same label were deactivated.", "Template '{filename}' (v{version}, label \"{label}\") berhasil diunggah dan \
              diaktifkan. Template aktif lain berlabel sama dinonaktifkan."
         ),
     );
@@ -1537,7 +1541,7 @@ pub async fn templates_save_typst(
     let form = request.parse::<SaveTypstSourceInput>()?;
     let source = form.typst_source.trim();
     if source.is_empty() {
-        session.flash("flash_error", "Isi template Typst tidak boleh kosong.");
+        session.flash("flash_error", pick("The Typst template can't be empty.", "Isi template Typst tidak boleh kosong."));
         return Ok(Redirect::to(format!("/admin/doc-types/{doc_type_id}")));
     }
 
@@ -1565,7 +1569,7 @@ pub async fn templates_save_typst(
                 _ => {
                     session.flash(
                         "flash_error",
-                        "Template yang diedit tidak ditemukan atau bukan template Typst versi ini.",
+                        pick("The template being edited was not found or is not a Typst template of this version.", "Template yang diedit tidak ditemukan atau bukan template Typst versi ini."),
                     );
                     return Ok(Redirect::to(format!("/admin/doc-types/{doc_type_id}")));
                 }
@@ -1598,8 +1602,7 @@ pub async fn templates_save_typst(
 
     session.flash(
         "flash_ok",
-        format!(
-            "Template Typst '{filename}' (v{version}, label \"{label}\") berhasil disimpan & \
+        tr!("Typst template '{filename}' (v{version}, label \"{label}\") was saved & activated.", "Template Typst '{filename}' (v{version}, label \"{label}\") berhasil disimpan & \
              diaktifkan."
         ),
     );
@@ -1618,7 +1621,7 @@ pub async fn templates_delete(
         .filter(col("id").eq(template_id))
         .delete()
         .await?;
-    session.flash("flash_ok", format!("Template '{}' dihapus.", row.filename));
+    session.flash("flash_ok", tr!("Template '{}' deleted.", "Template '{}' dihapus.", row.filename));
     Ok(Redirect::to(format!("/admin/doc-types/{}", row.doc_type_id)))
 }
 
@@ -1664,14 +1667,14 @@ pub async fn templates_toggle(
     })
     .await?;
     let state = if active {
-        "diaktifkan"
+        pick("activated", "diaktifkan")
     } else {
-        "dinonaktifkan"
+        pick("deactivated", "dinonaktifkan")
     };
-    let mut message = format!("Template \"{label}\" {state}.");
+    let mut message = tr!("Template \"{label}\" {state}.", "Template \"{label}\" {state}.");
     if !active && !version_still_on_start(row.doc_type_id).await? {
         message.push(' ');
-        message.push_str(NO_ACTIVE_TEMPLATE_WARNING);
+        message.push_str(&NO_ACTIVE_TEMPLATE_WARNING);
     }
     session.flash("flash_ok", message);
     Ok(Redirect::to(format!(
@@ -1726,8 +1729,7 @@ pub async fn templates_label(
     {
         session.flash(
             "flash_error",
-            format!(
-                "Label \"{label}\" sudah dipakai template aktif lain di versi ini. Label lama \
+            tr!("Label \"{label}\" is already used by another active template of this version. The old label is kept.", "Label \"{label}\" sudah dipakai template aktif lain di versi ini. Label lama \
                  tetap dipakai."
             ),
         );
@@ -1739,7 +1741,7 @@ pub async fn templates_label(
         .await?;
     session.flash(
         "flash_ok",
-        format!("Label template diubah menjadi \"{label}\"."),
+        tr!("Template label changed to \"{label}\".", "Label template diubah menjadi \"{label}\"."),
     );
     Ok(Redirect::to(format!(
         "/admin/doc-types/{}",
@@ -1806,14 +1808,14 @@ pub async fn users_store(session: Session, request: Request) -> laravel::Result<
         Some(value) => Platform::parse(value),
     };
     let Some(platform) = platform else {
-        session.flash("flash_error", "Pilih platform Discord atau Telegram.");
+        session.flash("flash_error", pick("Choose the Discord or Telegram platform.", "Pilih platform Discord atau Telegram."));
         return Ok(Redirect::to("/admin/users"));
     };
     let id = form.user_id.trim();
     if id.is_empty() || id.len() > MAX_USER_ID_DIGITS || !id.chars().all(|c| c.is_ascii_digit()) {
         session.flash(
             "flash_error",
-            format!("ID {} harus berupa angka, bukan username.", platform.label()),
+            tr!("The {} ID must be a number, not a username.", "ID {} harus berupa angka, bukan username.", platform.label()),
         );
         return Ok(Redirect::to("/admin/users"));
     }
@@ -1848,7 +1850,7 @@ pub async fn users_store(session: Session, request: Request) -> laravel::Result<
             })
             .await?;
     }
-    session.flash("flash_ok", "User whitelist berhasil disimpan.");
+    session.flash("flash_ok", pick("Whitelist user saved.", "User whitelist berhasil disimpan."));
     Ok(Redirect::to("/admin/users"))
 }
 
@@ -1862,7 +1864,7 @@ pub async fn users_toggle(Params(id): Params<i64>, session: Session) -> laravel:
             .filter(col("id").eq(id))
             .update(values! { is_allowed: !allowed, updated_at: laravel::now() })
             .await?;
-        session.flash("flash_ok", "Status akses user diperbarui.");
+        session.flash("flash_ok", pick("User access updated.", "Status akses user diperbarui."));
     }
     Ok(Redirect::to("/admin/users"))
 }
@@ -1878,7 +1880,7 @@ pub async fn users_role(
         .filter(col("id").eq(id))
         .update(values! { role: role, updated_at: laravel::now() })
         .await?;
-    session.flash("flash_ok", "Role user diperbarui.");
+    session.flash("flash_ok", pick("User role updated.", "Role user diperbarui."));
     Ok(Redirect::to("/admin/users"))
 }
 
@@ -1896,13 +1898,13 @@ pub async fn users_name(
             updated_at: laravel::now(),
         })
         .await?;
-    session.flash("flash_ok", "Nama pembuat dokumen (whitelist) diperbarui.");
+    session.flash("flash_ok", pick("Document creator name (whitelist) updated.", "Nama pembuat dokumen (whitelist) diperbarui."));
     Ok(Redirect::to("/admin/users"))
 }
 
 pub async fn users_delete(Params(id): Params<i64>, session: Session) -> laravel::Result<Redirect> {
     db::table("discord_users").filter(col("id").eq(id)).delete().await?;
-    session.flash("flash_ok", "User dihapus dari whitelist.");
+    session.flash("flash_ok", pick("User removed from the whitelist.", "User dihapus dari whitelist."));
     Ok(Redirect::to("/admin/users"))
 }
 
@@ -1966,7 +1968,7 @@ pub async fn logs_download(
             Err(err) => err.to_string(),
         },
         Some(SentLogFile::Telegram(..)) if !telegram.is_configured() => {
-            "Dokumen ini dikirim lewat Telegram, tapi TELEGRAM_BOT_TOKEN sedang kosong.".into()
+            pick("This document was sent through Telegram, but TELEGRAM_BOT_TOKEN is empty.", "Dokumen ini dikirim lewat Telegram, tapi TELEGRAM_BOT_TOKEN sedang kosong.").into()
         }
         Some(SentLogFile::Telegram(sent, filename)) => {
             match telegram.download(&sent.file_id).await {
@@ -1975,7 +1977,7 @@ pub async fn logs_download(
                         .into_response()
                         .with_header("cache-control", "no-store"));
                 }
-                Err(err) => format!("Dokumen tidak bisa diambil: {err}"),
+                Err(err) => tr!("The document can't be fetched: {err}", "Dokumen tidak bisa diambil: {err}"),
             }
         }
         None => FILE_NOT_RECORDED.into(),

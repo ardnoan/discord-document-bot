@@ -19,6 +19,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
+use crate::domain::lang::{self, Lang, Text, pick, tr};
 use crate::domain::clock::{DocTimestamp, wib_timestamp};
 use crate::domain::schema::{DocSchema, FilenameVars, OutputFormat};
 use crate::services::doc_service::DocTypeRow;
@@ -44,12 +45,26 @@ pub const DEFAULT_PREVIEW_PHOTOS: usize = 3;
 /// Batas ukuran `schema_text` dan `template_source`, dalam byte.
 pub const MAX_PREVIEW_TEXT_BYTES: usize = 200 * 1024;
 
-pub const BUSY_MESSAGE: &str = "Preview lain sedang dibuat, coba lagi sebentar.";
-pub const DRAINING_MESSAGE: &str = "Preview sebelumnya masih diselesaikan, coba lagi sebentar.";
-pub const RENDER_BUSY_MESSAGE: &str = "Server sedang membuat dokumen lain, coba lagi sebentar.";
-pub const TIMEOUT_MESSAGE: &str =
-    "Preview terlalu lama (lebih dari 20 detik). Kurangi foto contoh atau sederhanakan template.";
-pub const HEAVY_MESSAGE: &str = "Template terlalu berat untuk dirender (batas memori/waktu).";
+pub const BUSY_MESSAGE: Text = Text {
+    en: "Another preview is being made, try again in a moment.",
+    id: "Preview lain sedang dibuat, coba lagi sebentar.",
+};
+pub const DRAINING_MESSAGE: Text = Text {
+    en: "The previous preview is still finishing, try again in a moment.",
+    id: "Preview sebelumnya masih diselesaikan, coba lagi sebentar.",
+};
+pub const RENDER_BUSY_MESSAGE: Text = Text {
+    en: "The server is making another document, try again in a moment.",
+    id: "Server sedang membuat dokumen lain, coba lagi sebentar.",
+};
+pub const TIMEOUT_MESSAGE: Text = Text {
+    en: "The preview took too long (more than 20 seconds). Use fewer sample photos or simplify the template.",
+    id: "Preview terlalu lama (lebih dari 20 detik). Kurangi foto contoh atau sederhanakan template.",
+};
+pub const HEAVY_MESSAGE: Text = Text {
+    en: "The template is too heavy to render (memory/time limit).",
+    id: "Template terlalu berat untuk dirender (batas memori/waktu).",
+};
 
 /// Panjang pesan error template paling panjang yang dikirim ke browser, dalam karakter.
 const MAX_ERROR_CHARS: usize = 1000;
@@ -472,6 +487,9 @@ pub struct ChildRequest {
     pub photos: usize,
     /// Waktu dokumen contoh (UTC), dipilih proses induk.
     pub generated_at: DateTime<Utc>,
+    /// Bahasa pesan error.
+    #[serde(default)]
+    pub lang: Lang,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -508,6 +526,7 @@ impl ChildRequest {
             },
             photos: request.photos,
             generated_at,
+            lang: lang::current(),
         }
     }
 
@@ -538,8 +557,7 @@ impl ChildRequest {
 /// proses anak; tidak menyentuh database atau berkas.
 pub fn render_child_request(request: &ChildRequest) -> Result<(Vec<u8>, String), String> {
     if !(1..=MAX_PREVIEW_PHOTOS).contains(&request.photos) {
-        return Err(format!(
-            "Jumlah foto contoh harus 1 sampai {MAX_PREVIEW_PHOTOS}."
+        return Err(tr!("The number of sample photos must be 1 to {MAX_PREVIEW_PHOTOS}.", "Jumlah foto contoh harus 1 sampai {MAX_PREVIEW_PHOTOS}."
         ));
     }
     let format = request.output_format();
@@ -551,7 +569,7 @@ pub fn render_child_request(request: &ChildRequest) -> Result<(Vec<u8>, String),
         ChildTemplate::Docx { bytes_base64 } => {
             let bytes = BASE64
                 .decode(bytes_base64)
-                .map_err(|e| format!("Template Word rusak: {e}"))?;
+                .map_err(|e| tr!("The Word template is damaged: {e}", "Template Word rusak: {e}"))?;
             render_docx(&bytes, &ctx)
         }
     }
@@ -564,10 +582,14 @@ pub fn answer_child_input(input: &[u8]) -> ChildResponse {
     let request: ChildRequest = match serde_json::from_slice(input) {
         Ok(request) => request,
         Err(e) => {
-            return ChildResponse::Error(format!("Permintaan preview tidak valid: {e}"));
+            return ChildResponse::Error(tr!("The preview request is not valid: {e}", "Permintaan preview tidak valid: {e}"));
         }
     };
-    let rendered = std::panic::catch_unwind(|| render_child_request(&request));
+    lang::sync_scope(request.lang, || answer_child_request(&request))
+}
+
+fn answer_child_request(request: &ChildRequest) -> ChildResponse {
+    let rendered = std::panic::catch_unwind(|| render_child_request(request));
     match rendered {
         Ok(Ok((bytes, filename))) => ChildResponse::Ok {
             bytes_base64: BASE64.encode(bytes),
@@ -575,7 +597,7 @@ pub fn answer_child_input(input: &[u8]) -> ChildResponse {
         },
         Ok(Err(error)) => ChildResponse::Error(error),
         Err(_) => {
-            ChildResponse::Error("Renderer berhenti tidak terduga saat membuat preview.".into())
+            ChildResponse::Error(pick("The renderer stopped unexpectedly while making the preview.", "Renderer berhenti tidak terduga saat membuat preview.").into())
         }
     }
 }
@@ -608,7 +630,7 @@ pub fn run_child_stdio() -> std::io::Result<()> {
         .take(MAX_CHILD_STDIN_BYTES + 1)
         .read_to_end(&mut input)?;
     let response = if input.len() as u64 > MAX_CHILD_STDIN_BYTES {
-        ChildResponse::Error("Data preview terlalu besar.".into())
+        ChildResponse::Error(pick("The preview data is too large.", "Data preview terlalu besar.").into())
     } else {
         answer_child_input(&input)
     };
@@ -894,8 +916,7 @@ pub async fn render_preview(
     request: PreviewRequest,
 ) -> Result<(Vec<u8>, String, OutputFormat), PreviewError> {
     if !(1..=MAX_PREVIEW_PHOTOS).contains(&request.photos) {
-        return Err(PreviewError::Invalid(format!(
-            "Jumlah foto contoh harus 1 sampai {MAX_PREVIEW_PHOTOS}."
+        return Err(PreviewError::Invalid(tr!("The number of sample photos must be 1 to {MAX_PREVIEW_PHOTOS}.", "Jumlah foto contoh harus 1 sampai {MAX_PREVIEW_PHOTOS}."
         )));
     }
     let gate = PREVIEW_LOCK.try_acquire().map_err(|_| {
@@ -908,9 +929,9 @@ pub async fn render_preview(
     let slot = render_limit::try_acquire().ok_or(PreviewError::RenderBusy)?;
     let format = request.template.output_format();
     let input = serde_json::to_vec(&ChildRequest::from_preview(request, Utc::now()))
-        .map_err(|e| PreviewError::Template(format!("Permintaan preview tidak valid: {e}")))?;
+        .map_err(|e| PreviewError::Template(tr!("The preview request is not valid: {e}", "Permintaan preview tidak valid: {e}")))?;
 
-    let cannot_run = |e| PreviewError::Template(format!("Preview tidak bisa dijalankan: {e}"));
+    let cannot_run = |e| PreviewError::Template(tr!("The preview can't be started: {e}", "Preview tidak bisa dijalankan: {e}"));
     let (program, cwd) = child_program().map_err(cannot_run)?;
     let (cwd, child_dir) = match cwd {
         Some(cwd) => (cwd, None),
@@ -921,8 +942,7 @@ pub async fn render_preview(
     };
     let mut command = child_command(&program, &cwd);
     let mut child = command.spawn().map_err(|e| {
-        PreviewError::Template(format!(
-            "Preview tidak bisa dijalankan ({}): {e}",
+        PreviewError::Template(tr!("The preview can't be started ({}): {e}", "Preview tidak bisa dijalankan ({}): {e}",
             program.display()
         ))
     })?;
@@ -953,12 +973,11 @@ pub async fn render_preview(
         }) => {
             let bytes = BASE64
                 .decode(bytes_base64)
-                .map_err(|e| PreviewError::Template(format!("Hasil preview rusak: {e}")))?;
+                .map_err(|e| PreviewError::Template(tr!("The preview result is damaged: {e}", "Hasil preview rusak: {e}")))?;
             Ok((bytes, filename, format))
         }
         Some(ChildResponse::Error(error)) => Err(PreviewError::Template(trim_error(&error))),
-        None if run.stdout_overflow => Err(PreviewError::Template(format!(
-            "Hasil preview lebih dari {MAX_PREVIEW_DOC_MB} MB."
+        None if run.stdout_overflow => Err(PreviewError::Template(tr!("The preview result is larger than {MAX_PREVIEW_DOC_MB} MB.", "Hasil preview lebih dari {MAX_PREVIEW_DOC_MB} MB."
         ))),
         None => {
             let stderr = String::from_utf8_lossy(&run.stderr);
@@ -1151,6 +1170,10 @@ mod tests {
         let pages = "#for i in range(121) [#if i > 0 { pagebreak() } x]";
         let error = error_of(through_protocol(&child_request(pages, 1)));
         assert!(error.contains("121 halaman"), "{error}");
+        let mut request = child_request(pages, 1);
+        request.lang = Lang::En;
+        let error = error_of(through_protocol(&request));
+        assert!(error.contains("121 pages"), "{error}");
         let error = error_of(through_protocol(&child_request("Halo", 7)));
         assert!(error.contains("1 sampai 6"), "{error}");
         let error = error_of(answer_child_input(b"{bukan json"));

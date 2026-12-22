@@ -8,7 +8,7 @@ Dokumen bawaan pertama (via seeder): **D2P (Document to Production)**.
 
 1. **HTTP Interactions Endpoint (`POST /webhook/discord`) — Cocok untuk Free Hosting (Render / Koyeb):**
    - Berjalan di **1 port HTTP** yang sama dengan Web Admin (`/admin`), sudah diverifikasi **Ed25519 signature** wajib dari Discord.
-   - Mendukung slash command (`/start`, `/upload` 1–5 foto sekaligus, `/status`, `/create_doc`, `/cancel`, `/help`), **tombol interaktif**, dan **Modal Form** untuk input metadata mode `guided`.
+   - Mendukung slash command (`/start`, `/upload` 1–5 foto sekaligus, `/status`, `/create_doc`, `/cancel`, `/language`, `/help`), **tombol interaktif**, dan **Modal Form** untuk input metadata mode `guided`.
 2. **Gateway WebSocket (`bot:gateway`) — Cocok untuk Lokal / VPS:**
    - Tanpa perlu ngrok/public URL! User bisa langsung **drag & drop banyak foto (hingga 10 per pesan)** ke DM atau channel, mengetik jawaban metadata langsung di chat, atau memakai `!start`, `!status`, `!create_doc`, `!cancel`.
    - Bisa juga diaktifkan di dalam proses web server dengan `DISCORD_ENABLE_GATEWAY=true`.
@@ -121,11 +121,20 @@ Wispbyte memberi IP:port tanpa HTTPS, jadi bot memakai **mode Gateway** (slash c
    Untuk Telegram, tambahkan `TELEGRAM_BOT_TOKEN` (lihat *Mengaktifkan Telegram*).
    `TRUSTED_PROXIES` biarkan kosong: Wispbyte tanpa proxy, jadi header `X-Forwarded-For` tidak dipercaya.
 6. **Discord Developer Portal:** aktifkan *Message Content Intent*, dan **kosongkan** *Interactions Endpoint URL*
-   (kalau diisi, interaksi tidak dikirim lewat Gateway). Daftarkan command sekali dari laptop: `cargo run -- bot:register`.
+   (kalau diisi, interaksi tidak dikirim lewat Gateway). Slash command didaftarkan otomatis setiap kali server
+   dengan `DISCORD_ENABLE_GATEWAY=true` menyala.
 7. **Start** di Console. Log harus menampilkan migrasi, seeder, lalu `starting background Gateway listener`.
    Update berikutnya cukup push ke `main`, tunggu Actions hijau, lalu **Restart** server.
 
 > `/admin` di Wispbyte berjalan lewat HTTP biasa (tanpa TLS): pakai `ADMIN_PASSWORD` yang kuat dan unik.
+
+## Bahasa (English / Indonesia)
+
+Bawaannya bahasa Inggris. Atur `DEFAULT_LANGUAGE=id` di Environment kalau bawaannya mau bahasa Indonesia.
+
+- **Web admin:** tombol **EN / ID** di menu dan di halaman login. Pilihan disimpan di browser itu.
+- **Bot:** setiap user memilih sendiri lewat `/language` (di chat Discord bisa juga `!language`). Pilihan disimpan bersama data whitelist-nya.
+- Isi dokumen, label isian, dan nama placeholder tidak diterjemahkan; semuanya mengikuti template.
 
 ## Custom Template Tanpa Coding
 

@@ -1,9 +1,9 @@
 <!doctype html>
-<html lang="id">
+<html lang="{{ lang() }}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Masuk — DocBot</title>
+  <title>{{ tr("Log in", "Masuk") }} — DocBot</title>
 {% include "layouts.pixel" %}
   <style>
     /* Layar judul: satu-satunya halaman yang boleh "ramai". */
@@ -27,6 +27,7 @@
     .title-screen .dialog, .title-screen .box { text-align: left; }
     .title-screen .box { padding: 6px 22px 24px; }
     .title-screen .btn { margin-top: 18px; font-size: 12px; padding: 14px; }
+    .title-screen .lang { justify-content: center; margin-top: 22px; }
     .title-screen .hint { margin: 12px 0 0; font-size: 19px; }
   </style>
 </head>
@@ -34,7 +35,7 @@
   <main class="title-screen">
     {% include "layouts.crab" %}
     <h1 class="title-logo">DOCBOT</h1>
-    <p class="title-sub">Panel admin bot dokumen</p>
+    <p class="title-sub">{{ tr("Admin panel of the document bot", "Panel admin bot dokumen") }}</p>
 
     {% if error %}
       <div class="dialog err" role="alert"><p>{{ error }}</p></div>
@@ -43,12 +44,13 @@
     {% if not locked %}
       <form class="box" method="POST" action="/admin/login">
         {{ csrf_field() }}
-        <label for="password">Password admin</label>
+        <label for="password">{{ tr("Admin password", "Password admin") }}</label>
         <input id="password" name="password" type="password" required autofocus autocomplete="current-password">
-        <button class="btn block" type="submit">Masuk</button>
-        <p class="hint">Password diatur lewat <code>ADMIN_PASSWORD</code> di Environment server.</p>
+        <button class="btn block" type="submit">{{ tr("Log in", "Masuk") }}</button>
+        <p class="hint">{{ tr("The password is set with <code>ADMIN_PASSWORD</code> in the server's Environment.", "Password diatur lewat <code>ADMIN_PASSWORD</code> di Environment server.") | safe }}</p>
       </form>
     {% endif %}
+    {% include "layouts.lang_switch" %}
   </main>
 </body>
 </html>

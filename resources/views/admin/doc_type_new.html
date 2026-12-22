@@ -1,62 +1,62 @@
 {% extends "layouts.admin" %}
-{% block title %}Buat tipe dokumen{% endblock %}
+{% block title %}{{ tr("Create document type", "Buat tipe dokumen") }}{% endblock %}
 {% block content %}
   <div class="page-head">
     <div>
-      <h1 class="page-title">Buat tipe dokumen</h1>
-      <p class="page-sub">Template minimal langsung dibuatkan saat disimpan. Setelah itu Anda bisa upload file Word/Typst atau mengedit template di halaman edit.</p>
+      <h1 class="page-title">{{ tr("Create document type", "Buat tipe dokumen") }}</h1>
+      <p class="page-sub">{{ tr("A minimal template is made when you save. After that you can upload a Word/Typst file or edit the template on the edit page.", "Template minimal langsung dibuatkan saat disimpan. Setelah itu Anda bisa upload file Word/Typst atau mengedit template di halaman edit.") }}</p>
     </div>
-    <a class="btn line" href="/admin/doc-types">Kembali</a>
+    <a class="btn line" href="/admin/doc-types">{{ tr("Back", "Kembali") }}</a>
   </div>
 
   <form method="POST" action="/admin/doc-types" data-fields-editor data-yaml-source="#schema_text">
     {{ csrf_field() }}
     <div class="dialog err" id="fields-error" role="alert" tabindex="-1" hidden><p></p></div>
     <section class="box">
-      <h2>Identitas dokumen</h2>
+      <h2>{{ tr("Document identity", "Identitas dokumen") }}</h2>
       <div class="form-grid">
         <div>
-          <label for="slug">Slug (unik, huruf kecil dan strip)</label>
+          <label for="slug">{{ tr("Slug (unique, lowercase letters and dashes)", "Slug (unik, huruf kecil dan strip)") }}</label>
           <input id="slug" name="slug" type="text" class="mono" required autofocus placeholder="berita-acara">
         </div>
         <div>
-          <label for="name">Nama dokumen</label>
+          <label for="name">{{ tr("Document name", "Nama dokumen") }}</label>
           <input id="name" name="name" type="text" required placeholder="Berita Acara UAT">
         </div>
         <div>
-          <label for="output_format">Format output</label>
+          <label for="output_format">{{ tr("Output format", "Format output") }}</label>
           <select id="output_format" name="output_format">
-            <option value="pdf">PDF (template Typst)</option>
-            <option value="docx">DOCX (template Word)</option>
+            <option value="pdf">{{ tr("PDF (Typst template)", "PDF (template Typst)") }}</option>
+            <option value="docx">{{ tr("DOCX (Word template)", "DOCX (template Word)") }}</option>
           </select>
         </div>
         <div>
-          <label for="input_mode">Mode input bot</label>
+          <label for="input_mode">{{ tr("Bot input mode", "Mode input bot") }}</label>
           <select id="input_mode" name="input_mode">
-            <option value="free">Free: langsung upload foto, lalu Create Doc</option>
-            <option value="guided">Guided: tanya isian dan foto per bagian</option>
+            <option value="free">{{ tr("Free: upload photos right away, then Create Doc", "Free: langsung upload foto, lalu Create Doc") }}</option>
+            <option value="guided">{{ tr("Guided: ask for fields and photos per section", "Guided: tanya isian dan foto per bagian") }}</option>
           </select>
         </div>
       </div>
-      <label for="description">Deskripsi singkat (opsional)</label>
-      <input id="description" name="description" type="text" placeholder="Tampil ke user saat memilih dokumen">
+      <label for="description">{{ tr("Short description (optional)", "Deskripsi singkat (opsional)") }}</label>
+      <input id="description" name="description" type="text" placeholder="{{ tr("Shown to users when they choose a document", "Tampil ke user saat memilih dokumen") }}">
     </section>
 
     <section class="box" id="fields-editor" aria-labelledby="fields-h">
-      <h2 id="fields-h">Isian dan bagian foto</h2>
-      <p class="hint">Kosongkan untuk mode Free tanpa isian tambahan. Pola nama file diatur di halaman edit setelah disimpan.</p>
-      <noscript><p class="hint">Editor baris butuh JavaScript. Tanpa JavaScript, isi schema lewat Mode lanjutan di bawah.</p></noscript>
+      <h2 id="fields-h">{{ tr("Fields and photo sections", "Isian dan bagian foto") }}</h2>
+      <p class="hint">{{ tr("Leave empty for Free mode without extra fields. The file name pattern is set on the edit page after saving.", "Kosongkan untuk mode Free tanpa isian tambahan. Pola nama file diatur di halaman edit setelah disimpan.") }}</p>
+      <noscript><p class="hint">{{ tr("The row editor needs JavaScript. Without it, fill in the schema with Advanced mode below.", "Editor baris butuh JavaScript. Tanpa JavaScript, isi schema lewat Mode lanjutan di bawah.") }}</p></noscript>
       <div data-needs-js hidden>
         {% include "admin.partials.fields_rows" %}
       </div>
       <details class="advanced" id="advanced-details">
-        <summary>Mode lanjutan: YAML/JSON</summary>
-        <p class="hint">Kalau diisi, schema ini yang dipakai dan baris di atas diabaikan. Boleh juga menempel config lengkap.</p>
+        <summary>{{ tr("Advanced mode: YAML/JSON", "Mode lanjutan: YAML/JSON") }}</summary>
+        <p class="hint">{{ tr("If filled in, this schema is used and the rows above are ignored. You can also paste a full config.", "Kalau diisi, schema ini yang dipakai dan baris di atas diabaikan. Boleh juga menempel config lengkap.") }}</p>
         <label for="schema_text">Schema (<code>fields</code>, <code>photo_sections</code>, <code>image_rules</code>)</label>
         <textarea id="schema_text" name="schema_text" rows="10" class="mono" placeholder="fields: []&#10;photo_sections: []&#10;image_rules:&#10;  max_width_px: 1600&#10;  jpeg_quality: 85&#10;  max_photos_per_doc: 30"></textarea>
       </details>
       <p class="hint vars">
-        Variabel pembuat dan waktu WIB untuk isi template:
+        {{ tr("Creator and WIB time variables for the template:", "Variabel pembuat dan waktu WIB untuk isi template:") }}
         <span class="code-chip">{% raw %}{{generated_by}}{% endraw %}</span>
         <span class="code-chip">{% raw %}{{generated_by_id}}{% endraw %}</span>
         <span class="code-chip">{% raw %}{{generated_by_username}}{% endraw %}</span>
@@ -67,8 +67,8 @@
     </section>
 
     <div class="form-actions">
-      <button class="btn" type="submit">Simpan dan lanjut ke template</button>
-      <a class="btn line" href="/admin/doc-types">Batal</a>
+      <button class="btn" type="submit">{{ tr("Save and continue to the template", "Simpan dan lanjut ke template") }}</button>
+      <a class="btn line" href="/admin/doc-types">{{ tr("Cancel", "Batal") }}</a>
     </div>
   </form>
   <script type="application/json" id="schema-data">{{ schema_data | safe }}</script>
