@@ -4333,6 +4333,51 @@ fn assert_public_pdf(request: &fake_discord::Recorded) {
     assert!(bytes.starts_with(b"%PDF"));
 }
 
+/// The file columns of one `generation_logs` row.
+#[derive(db::FromRow, Debug, PartialEq)]
+struct FileColumns {
+    filename: Option<String>,
+    file_size: Option<i64>,
+    file_platform: Option<String>,
+    file_ref: Option<String>,
+}
+
+const NO_FILE: FileColumns = FileColumns {
+    filename: None,
+    file_size: None,
+    file_platform: None,
+    file_ref: None,
+};
+
+async fn latest_log_file() -> laravel::Result<FileColumns> {
+    Ok(db::table("generation_logs")
+        .select(["filename", "file_size", "file_platform", "file_ref"])
+        .order_by(col("id").desc())
+        .first()
+        .await?
+        .expect("a log row"))
+}
+
+/// The newest log points at the file `request` uploaded, as Discord's answer located it.
+async fn assert_location_saved(request: &fake_discord::Recorded) -> laravel::Result<()> {
+    let log = latest_log_file().await?;
+    let (filename, bytes) = request.file().expect("an uploaded file");
+    let message = request.answer();
+    assert_eq!(log.filename, Some(filename));
+    assert_eq!(log.file_size, Some(bytes.len() as i64));
+    assert_eq!(log.file_platform.as_deref(), Some("discord"));
+    let file_ref: Value = serde_json::from_str(log.file_ref.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        file_ref,
+        json!({
+            "channel_id": message["channel_id"],
+            "message_id": message["id"],
+            "attachment_id": message["attachments"][0]["id"],
+        })
+    );
+    Ok(())
+}
+
 #[laravel::test]
 async fn create_doc_button_delivers_public_file_end_to_end(
     app: Application,
@@ -4352,6 +4397,7 @@ async fn create_doc_button_delivers_public_file_end_to_end(
     assert_eq!(requests[1].payload()["content"], CREATE_DOC_DONE);
     assert_eq!(requests[1].payload()["components"], json!([]));
     assert_eq!(session_status(draft).await?, "completed");
+    assert_location_saved(&requests[0]).await?;
     Ok(())
 }
 
@@ -4368,6 +4414,7 @@ async fn create_doc_upload_failure_offers_retry_end_to_end(
     run_create_doc(&discord, click("create_doc")).await?;
 
     assert_eq!(session_status(draft).await?, before);
+    assert_eq!(latest_log_file().await?, NO_FILE);
     let requests = discord.api_requests();
     assert_eq!(
         methods_and_paths(&requests),
@@ -4397,6 +4444,7 @@ async fn create_doc_upload_failure_offers_retry_end_to_end(
     assert_public_pdf(&requests[0]);
     assert_eq!(requests[1].payload()["content"], CREATE_DOC_DONE);
     assert_eq!(session_status(draft).await?, "completed");
+    assert_location_saved(&requests[0]).await?;
     Ok(())
 }
 
@@ -4431,6 +4479,7 @@ async fn slash_and_gateway_create_doc_deliver_end_to_end(app: Application) -> la
     assert_eq!(methods_and_paths(&requests), [("PATCH", ORIGINAL)]);
     assert_public_pdf(&requests[0]);
     assert_eq!(session_status(draft).await?, "completed");
+    assert_location_saved(&requests[0]).await?;
 
     // `!create_doc`: a notice, then the file, both as channel messages from the bot.
     const CHANNEL: &str = "/channels/555666777/messages";
@@ -4448,5 +4497,40 @@ async fn slash_and_gateway_create_doc_deliver_end_to_end(app: Application) -> la
     assert!(requests[0].file().is_none());
     assert_public_pdf(&requests[1]);
     assert_eq!(session_status(draft).await?, "completed");
+    assert_location_saved(&requests[1]).await?;
+    Ok(())
+}
+
+/// Discord accepted the file, but its answer doesn't say where: the document is still done.
+#[laravel::test]
+async fn unreadable_upload_answer_still_completes_create_doc(
+    app: Application,
+) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let discord = FakeDiscord::start();
+    for answer in [
+        r#"{"id":"1","channel_id":"2"}"#,
+        r#"{"id":"1","channel_id":"2","attachments":[]}"#,
+        r#"{"id":"1","channel_id":"2","attachments":[{"filename":"a.pdf"}]}"#,
+        r#"{"channel_id":"2","attachments":[{"id":"3"}]}"#,
+        r#"{"id":"../1","channel_id":"2","attachments":[{"id":"3"}]}"#,
+        "bukan json",
+        "",
+    ] {
+        let draft = draft_with_photo(&app, &discord).await?;
+        discord.clear();
+        discord.reply_next("POST", FOLLOWUP, 200, answer);
+        run_create_doc(&discord, click("create_doc")).await?;
+
+        assert_eq!(session_status(draft).await?, "completed", "{answer}");
+        assert_eq!(latest_log_file().await?, NO_FILE, "{answer}");
+        let requests = discord.api_requests();
+        assert_eq!(requests.len(), 2, "{answer}");
+        assert_eq!(
+            requests[1].payload()["content"],
+            CREATE_DOC_DONE,
+            "{answer}"
+        );
+    }
     Ok(())
 }

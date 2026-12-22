@@ -4,7 +4,12 @@ use reqwest::multipart::{Form, Part};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::services::stored_file::StoredFile;
+
 pub const DISCORD_API_BASE: &str = "https://discord.com/api/v10";
+
+/// `StoredFile::platform` of files sent by this module.
+pub const FILE_PLATFORM: &str = "discord";
 
 // Interaction types
 pub const INTERACTION_PING: u8 = 1;
@@ -144,6 +149,57 @@ pub struct DiscordMessage {
     pub content: String,
     #[serde(default)]
     pub attachments: Vec<DiscordAttachment>,
+}
+
+/// Where a file the bot sent is on Discord; serialized as `StoredFile::file_ref`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SentFile {
+    pub channel_id: String,
+    pub message_id: String,
+    pub attachment_id: String,
+}
+
+impl SentFile {
+    /// Read the location from the message object Discord answers an upload with.
+    fn from_message(body: &str) -> Option<Self> {
+        let message: Value = serde_json::from_str(body).ok()?;
+        let id = |value: &Value| value.as_str().map(str::to_string);
+        let sent = Self {
+            channel_id: id(&message["channel_id"])?,
+            message_id: id(&message["id"])?,
+            attachment_id: id(&message["attachments"][0]["id"])?,
+        };
+        sent.has_valid_ids().then_some(sent)
+    }
+
+    /// Discord IDs are digits only. Anything else must not end up in an API path.
+    fn has_valid_ids(&self) -> bool {
+        [&self.channel_id, &self.message_id, &self.attachment_id]
+            .iter()
+            .all(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+    }
+
+    pub fn into_stored(self, filename: &str, size: usize) -> StoredFile {
+        StoredFile {
+            platform: FILE_PLATFORM.into(),
+            file_ref: json!(self),
+            filename: filename.into(),
+            size: size as i64,
+        }
+    }
+}
+
+/// The location in Discord's answer to a successful upload. `None` is only logged: the file has
+/// already reached the user, so an unreadable answer is not a failure.
+async fn read_sent_file(resp: reqwest::Response) -> Option<SentFile> {
+    let sent = match resp.text().await {
+        Ok(body) => SentFile::from_message(&body),
+        Err(_) => None,
+    };
+    if sent.is_none() {
+        tracing::warn!("Discord accepted a file but its answer has no readable file location");
+    }
+    sent
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -589,7 +645,7 @@ impl DiscordClient {
         filename: &str,
         mime_type: &str,
         bytes: Vec<u8>,
-    ) -> Result<()> {
+    ) -> Result<Option<SentFile>> {
         let url = self.api_url(format_args!(
             "/webhooks/{app_id}/{interaction_token}/messages/@original"
         ));
@@ -620,7 +676,7 @@ impl DiscordClient {
                 "Discord upload doc error ({status}): {body}"
             )));
         }
-        Ok(())
+        Ok(read_sent_file(resp).await)
     }
 
     /// Post a new, public followup message for the interaction with a generated file attached.
@@ -632,7 +688,7 @@ impl DiscordClient {
         filename: &str,
         mime_type: &str,
         bytes: Vec<u8>,
-    ) -> Result<()> {
+    ) -> Result<Option<SentFile>> {
         let url = self.api_url(format_args!("/webhooks/{app_id}/{interaction_token}"));
         let file_part = Part::bytes(bytes)
             .file_name(filename.to_string())
@@ -656,7 +712,7 @@ impl DiscordClient {
                 "Discord followup doc error ({status}): {body}"
             )));
         }
-        Ok(())
+        Ok(read_sent_file(resp).await)
     }
 
     /// Send a regular message in a Discord channel/DM (used by Gateway mode).
@@ -716,7 +772,7 @@ impl DiscordClient {
         filename: &str,
         mime_type: &str,
         bytes: Vec<u8>,
-    ) -> Result<()> {
+    ) -> Result<Option<SentFile>> {
         let url = self.api_url(format_args!("/channels/{channel_id}/messages"));
         let payload = followup_file_payload(content);
         let file_part = Part::bytes(bytes)
@@ -741,7 +797,7 @@ impl DiscordClient {
                 "Discord send file error ({status}): {body}"
             )));
         }
-        Ok(())
+        Ok(read_sent_file(resp).await)
     }
 
     /// Download a Discord attachment URL; if expired (403/404) and message metadata exists,

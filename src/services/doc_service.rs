@@ -13,6 +13,7 @@ use crate::services::discord::DiscordClient;
 use crate::services::docx_gen::render_docx;
 use crate::services::image_proc::process_image;
 use crate::services::render_limit;
+use crate::services::stored_file::StoredFile;
 use crate::services::typst_gen::{
     CreatorInfo, DocumentRenderContext, RenderFieldItem, RenderPhotoItem, RenderSectionItem,
     render_typst_pdf,
@@ -439,12 +440,13 @@ pub async fn generate_document_for_session(
 }
 
 /// Update the generation log row with Discord upload duration (`upload_ms`), final `total_ms`,
-/// and recalculated bottleneck stage.
+/// recalculated bottleneck stage, and where the sent file is (`file`, when known).
 pub async fn record_upload_timing(
     log_id: Option<i64>,
     mut metrics: GenerationMetrics,
     upload_ms: i64,
     filename: &str,
+    file: Option<StoredFile>,
 ) {
     metrics.upload_ms = upload_ms;
     metrics.total_ms =
@@ -475,6 +477,20 @@ pub async fn record_upload_timing(
                     updated_at: laravel::now(),
                 })
                 .await;
+        }
+        if let Some(file) = file {
+            let saved = db::table("generation_logs")
+                .filter(col("id").eq(id))
+                .update(values! {
+                    filename: file.filename,
+                    file_size: file.size,
+                    file_platform: file.platform,
+                    file_ref: file.file_ref.to_string(),
+                })
+                .await;
+            if let Err(err) = saved {
+                tracing::warn!(error = %err, log_id = id, "Saving the sent file's location failed");
+            }
         }
     }
 }

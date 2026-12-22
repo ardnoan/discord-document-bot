@@ -14,12 +14,13 @@ use crate::services::catalog::{self, StartOutcome};
 use crate::services::discord::{
     self, ButtonDef, CALLBACK_PONG, DiscordAttachment, DiscordClient, DiscordInteraction,
     DiscordMessage, DiscordUser, INTERACTION_APP_COMMAND, INTERACTION_MESSAGE_COMPONENT,
-    INTERACTION_MODAL_SUBMIT, INTERACTION_PING, SelectDef,
+    INTERACTION_MODAL_SUBMIT, INTERACTION_PING, SelectDef, SentFile,
 };
 use crate::services::doc_service::{
     DocSessionRow, DocTypeRow, SessionPhotoRow, generate_document_for_session,
     log_generation_error, record_upload_timing,
 };
+use crate::services::stored_file::StoredFile;
 
 /// `custom_id` of the `/start` select menu of document choices.
 const START_SELECT_ID: &str = "pilih_dokumen";
@@ -760,6 +761,7 @@ pub async fn handle_gateway_message(
                 let failure = match generate_claimed(dc, &msg.author, &claim).await {
                     Ok((doc, doc_name)) => {
                         let caption = doc_caption(&doc, &doc_name);
+                        let size = doc.bytes.len();
                         let t_send = std::time::Instant::now();
                         let send_res = dc
                             .send_channel_file(
@@ -771,10 +773,17 @@ pub async fn handle_gateway_message(
                             )
                             .await;
                         let upload_ms = t_send.elapsed().as_millis() as i64;
-                        record_upload_timing(doc.log_id, doc.metrics, upload_ms, &doc.filename)
-                            .await;
+                        let file = sent_location(&send_res, &doc.filename, size);
+                        record_upload_timing(
+                            doc.log_id,
+                            doc.metrics,
+                            upload_ms,
+                            &doc.filename,
+                            file,
+                        )
+                        .await;
                         match send_res {
-                            Ok(()) => {
+                            Ok(_) => {
                                 complete_claim(&claim).await;
                                 return Ok(());
                             }
@@ -1517,6 +1526,16 @@ async fn resolve_creator_info(user: &DiscordUser) -> crate::services::typst_gen:
 
 type GeneratedDocument = crate::services::doc_service::GeneratedDocument;
 
+/// Where the document is after `send_res`, when it was sent and Discord said where.
+fn sent_location(
+    send_res: &Result<Option<SentFile>>,
+    filename: &str,
+    size: usize,
+) -> Option<StoredFile> {
+    let sent = send_res.as_ref().ok()?.clone()?;
+    Some(sent.into_stored(filename, size))
+}
+
 fn doc_caption(doc: &GeneratedDocument, doc_name: &str) -> String {
     format!(
         "**{}** selesai! ({} foto • {} • {} KB)\n`{}`",
@@ -1720,6 +1739,7 @@ async fn exec_create_doc_deferred(
 ) -> std::result::Result<(), CreateDocFailure> {
     let (doc, doc_name) = generate_claimed(dc, user, claim).await?;
     let caption = doc_caption(&doc, &doc_name);
+    let size = doc.bytes.len();
     let t_send = std::time::Instant::now();
     // `@original` of a button is the clicker's ephemeral step message, so the finished document
     // goes out as a new public message; `/create_doc`'s `@original` is already public.
@@ -1745,7 +1765,8 @@ async fn exec_create_doc_deferred(
         .await
     };
     let upload_ms = t_send.elapsed().as_millis() as i64;
-    record_upload_timing(doc.log_id, doc.metrics, upload_ms, &doc.filename).await;
+    let file = sent_location(&send_res, &doc.filename, size);
+    record_upload_timing(doc.log_id, doc.metrics, upload_ms, &doc.filename, file).await;
     if let Err(err) = send_res {
         return Err(release_claim_failure(claim, err.to_string()).await);
     }

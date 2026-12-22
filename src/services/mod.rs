@@ -8,4 +8,5 @@ pub mod image_proc;
 pub mod preview;
 pub mod render_limit;
 pub mod seeder;
+pub mod stored_file;
 pub mod typst_gen;

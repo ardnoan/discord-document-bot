@@ -20,9 +20,15 @@ pub struct Recorded {
     pub authorization: Option<String>,
     content_type: String,
     body: Vec<u8>,
+    answer: Vec<u8>,
 }
 
 impl Recorded {
+    /// What this server answered, e.g. the created message.
+    pub fn answer(&self) -> Value {
+        serde_json::from_slice(&self.answer).unwrap_or(Value::Null)
+    }
+
     /// The message payload: the JSON body, or the `payload_json` part of an upload.
     pub fn payload(&self) -> Value {
         let body = match self.part("payload_json") {
@@ -177,14 +183,14 @@ fn answer(stream: TcpStream, state: &State) -> std::io::Result<()> {
     let mut body = vec![0; length];
     reader.read_exact(&mut body)?;
 
-    let request = Recorded {
+    let mut request = Recorded {
         method,
         path,
         authorization,
         content_type,
         body,
+        answer: Vec::new(),
     };
-    state.requests.lock().unwrap().push(request.clone());
 
     let overridden = {
         let mut overrides = state.overrides.lock().unwrap();
@@ -197,6 +203,8 @@ fn answer(stream: TcpStream, state: &State) -> std::io::Result<()> {
         Some(o) => (o.status, "application/json", o.body.into_bytes()),
         None => default_answer(&request, state),
     };
+    request.answer = bytes.clone();
+    state.requests.lock().unwrap().push(request);
     let mut stream = reader.into_inner();
     write!(
         stream,
