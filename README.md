@@ -35,7 +35,7 @@ Dokumen bawaan pertama (via seeder): **D2P (Document to Production)**.
 3. Dari tab **Bot**, klik **Reset Token** → salin ke `DISCORD_BOT_TOKEN`.
    - *(Khusus jika memakai mode `bot:gateway`)*: aktifkan **Message Content Intent** di tab **Bot**.
 4. Invite bot ke server Anda (atau aktifkan User Install):
-   - Tab **OAuth2** → **URL Generator** → pilih scope `bot` dan `applications.commands` → permission `Send Messages`, `Attach Files`, `Read Message History`.
+   - Tab **OAuth2** → **URL Generator** → pilih scope `bot` dan `applications.commands` → permission `View Channels`, `Send Messages`, `Attach Files`, `Read Message History`. Tombol **Unduh** di admin membaca lagi pesan dokumen, jadi bot perlu bisa melihat channel tempat dokumen dikirim.
 
 ## Pengembangan Lokal (SQLite + Gateway, Tanpa ngrok)
 

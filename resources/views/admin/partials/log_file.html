@@ -1,0 +1,8 @@
+{# Cell of one log row: download the sent document again. Failed logs show nothing. #}
+{% if log.status == 'success' %}
+  {% if log.has_file %}
+    <a class="btn line small" href="/admin/logs/{{ log.id }}/download" aria-label="Unduh dokumen #{{ log.id }}">Unduh</a>
+  {% else %}
+    <span class="muted">Tidak tercatat</span>
+  {% endif %}
+{% endif %}

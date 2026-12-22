@@ -6,6 +6,7 @@ use crate::config::services::{
     parse_trusted_proxies,
 };
 use crate::routes;
+use crate::services::discord::DiscordClient;
 use crate::services::{discord_gateway, preview, seeder};
 
 laravel::db::migrations!(fn migrations = "database/migrations");
@@ -27,6 +28,16 @@ pub fn configure() -> ApplicationBuilder {
             routing
                 .web(routes::web::routes)
                 .routes(routes::webhooks::routes);
+        })
+        .with_services(|app| {
+            // Built on first use. Tests swap in a client that talks to a fake Discord server.
+            app.singleton(async |app| {
+                let settings = app.config().section::<BotSettings>();
+                Ok(DiscordClient::new(
+                    settings.token.clone(),
+                    settings.application_id.clone(),
+                ))
+            });
         })
         .booted(async |_| {
             // The admin preview child renders one document from stdin and exits: no database,

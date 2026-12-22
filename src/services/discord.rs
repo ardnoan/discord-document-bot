@@ -172,6 +172,12 @@ impl SentFile {
         sent.has_valid_ids().then_some(sent)
     }
 
+    /// Read a location back from `StoredFile::file_ref`.
+    pub fn from_file_ref(file_ref: &str) -> Option<Self> {
+        let sent: Self = serde_json::from_str(file_ref).ok()?;
+        sent.has_valid_ids().then_some(sent)
+    }
+
     /// Discord IDs are digits only. Anything else must not end up in an API path.
     fn has_valid_ids(&self) -> bool {
         [&self.channel_id, &self.message_id, &self.attachment_id]
@@ -187,6 +193,39 @@ impl SentFile {
             size: size as i64,
         }
     }
+}
+
+/// Why the current URL of a sent file could not be fetched. The text is shown to the admin.
+#[derive(Debug, thiserror::Error)]
+pub enum FileUrlError {
+    #[error("Pesan dokumen ini sudah dihapus di Discord.")]
+    Deleted,
+    #[error("Bot tidak bisa membaca channel tempat dokumen ini dikirim.")]
+    NoAccess,
+    /// Anything else; the reason is only for the log.
+    #[error("Discord tidak bisa dihubungi. Coba lagi sebentar.")]
+    Unavailable(String),
+}
+
+impl FileUrlError {
+    fn unavailable(reason: impl std::fmt::Display) -> Self {
+        Self::Unavailable(reason.to_string())
+    }
+}
+
+/// `url` when it is an HTTPS link on exactly one of Discord's CDN hosts, the only places an
+/// admin download may be redirected to.
+fn discord_cdn_url(url: &str) -> Option<String> {
+    let url = reqwest::Url::parse(url).ok()?;
+    let trusted = url.scheme() == "https"
+        && matches!(
+            url.host_str(),
+            Some("cdn.discordapp.com" | "media.discordapp.net")
+        )
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none();
+    trusted.then(|| url.into())
 }
 
 /// The location in Discord's answer to a successful upload. `None` is only logged: the file has
@@ -847,12 +886,24 @@ impl DiscordClient {
         )))
     }
 
+    /// A fresh signed CDN link to a file the bot sent before.
+    pub async fn sent_file_url(
+        &self,
+        sent: &SentFile,
+    ) -> std::result::Result<String, FileUrlError> {
+        let url = self
+            .fetch_attachment_url(&sent.channel_id, &sent.message_id, &sent.attachment_id)
+            .await?;
+        discord_cdn_url(&url)
+            .ok_or_else(|| FileUrlError::unavailable("attachment URL is not on Discord's CDN"))
+    }
+
     async fn fetch_attachment_url(
         &self,
         channel_id: &str,
         message_id: &str,
         attachment_id: &str,
-    ) -> Result<String> {
+    ) -> std::result::Result<String, FileUrlError> {
         let url = self.api_url(format_args!("/channels/{channel_id}/messages/{message_id}"));
         let resp = self
             .http
@@ -860,15 +911,24 @@ impl DiscordClient {
             .header("Authorization", self.auth_header())
             .send()
             .await
-            .map_err(dc_err)?
+            .map_err(FileUrlError::unavailable)?;
+        match resp.status().as_u16() {
+            404 => return Err(FileUrlError::Deleted),
+            403 => return Err(FileUrlError::NoAccess),
+            _ => {}
+        }
+        let msg: DiscordMessage = resp
             .error_for_status()
-            .map_err(dc_err)?;
-        let msg: DiscordMessage = resp.json().await.map_err(dc_err)?;
+            .map_err(FileUrlError::unavailable)?
+            .json()
+            .await
+            .map_err(FileUrlError::unavailable)?;
+        // The message can outlive its file: attachments can be removed on their own.
         msg.attachments
             .into_iter()
             .find(|a| a.id == attachment_id)
             .map(|a| a.url)
-            .ok_or_else(|| dc_err("Attachment ID tidak ditemukan pada pesan Discord"))
+            .ok_or(FileUrlError::Deleted)
     }
 
     /// Fetch the Gateway WebSocket URL from Discord (`GET /gateway/bot`).
@@ -946,6 +1006,32 @@ mod tests {
         assert!(verify_discord_signature(&pk_hex, &sig_hex, ts, body));
         assert!(!verify_discord_signature(&pk_hex, &sig_hex, ts, br#"{"type":2}"#));
         assert!(!verify_discord_signature(&pk_hex, "deadbeef", ts, body));
+    }
+
+    #[test]
+    fn only_exact_discord_cdn_hosts_are_redirect_targets() {
+        for url in [
+            "https://cdn.discordapp.com/attachments/1/2/a.pdf?ex=1&is=2&hm=3",
+            "https://media.discordapp.net/attachments/1/2/a.pdf",
+        ] {
+            assert_eq!(discord_cdn_url(url).as_deref(), Some(url));
+        }
+        for url in [
+            "http://cdn.discordapp.com/a.pdf",
+            "https://cdn.discordapp.com.evil.test/a.pdf",
+            "https://evil.test/cdn.discordapp.com/a.pdf",
+            "https://cdn.discordapp.com@evil.test/a.pdf",
+            "https://user:pw@cdn.discordapp.com/a.pdf",
+            "https://cdn.discordapp.com:8443/a.pdf",
+            "https://discordapp.com/a.pdf",
+            "https://x.cdn.discordapp.com/a.pdf",
+            "https://evil.test\\@cdn.discordapp.com/a.pdf",
+            "//cdn.discordapp.com/a.pdf",
+            "javascript:alert(1)",
+            "",
+        ] {
+            assert_eq!(discord_cdn_url(url), None, "{url}");
+        }
     }
 
     #[test]

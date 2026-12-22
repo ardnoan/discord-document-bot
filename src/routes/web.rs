@@ -47,5 +47,6 @@ pub fn routes(route: &mut Router) {
         route.post("/admin/users/{id}/delete", admin::users_delete);
 
         route.get("/admin/logs", admin::logs_index);
+        route.get("/admin/logs/{id}/download", admin::logs_download);
     });
 }

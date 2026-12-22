@@ -71,8 +71,8 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 struct Override {
     method: String,
     path: String,
-    status: u16,
-    body: String,
+    /// `None` closes the connection without answering.
+    answer: Option<(u16, String)>,
 }
 
 #[derive(Default)]
@@ -121,11 +121,19 @@ impl FakeDiscord {
 
     /// Answer the next `method path` (path below the API base) with this status and body.
     pub fn reply_next(&self, method: &str, path: &str, status: u16, body: impl ToString) {
+        self.override_next(method, path, Some((status, body.to_string())));
+    }
+
+    /// Close the connection of the next `method path` without an answer.
+    pub fn hang_up_next(&self, method: &str, path: &str) {
+        self.override_next(method, path, None);
+    }
+
+    fn override_next(&self, method: &str, path: &str, answer: Option<(u16, String)>) {
         self.state.overrides.lock().unwrap().push(Override {
             method: method.into(),
             path: format!("/api{path}"),
-            status,
-            body: body.to_string(),
+            answer,
         });
     }
 
@@ -200,7 +208,14 @@ fn answer(stream: TcpStream, state: &State) -> std::io::Result<()> {
             .map(|i| overrides.remove(i))
     };
     let (status, kind, bytes) = match overridden {
-        Some(o) => (o.status, "application/json", o.body.into_bytes()),
+        Some(Override { answer: None, .. }) => {
+            state.requests.lock().unwrap().push(request);
+            return Ok(());
+        }
+        Some(Override {
+            answer: Some((status, body)),
+            ..
+        }) => (status, "application/json", body.into_bytes()),
         None => default_answer(&request, state),
     };
     request.answer = bytes.clone();

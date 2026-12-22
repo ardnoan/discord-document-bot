@@ -33,6 +33,7 @@
               <th>Format</th>
               <th>Waktu per tahap</th>
               <th>Status</th>
+              <th>File</th>
             </tr>
           </thead>
           <tbody>
@@ -111,6 +112,7 @@
                     <span class="tag err">Error</span>
                   {% endif %}
                 </td>
+                <td>{% include "admin.partials.log_file" %}</td>
               </tr>
             {% endfor %}
           </tbody>

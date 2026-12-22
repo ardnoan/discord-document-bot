@@ -4534,3 +4534,253 @@ async fn unreadable_upload_answer_still_completes_create_doc(
     }
     Ok(())
 }
+
+// ==================== Downloading a sent document from the admin ====================
+
+const MESSAGE: &str = "/channels/999888777/messages/1500000000000000000";
+const FILE_REF: &str = r#"{"channel_id":"999888777","message_id":"1500000000000000000","attachment_id":"1500000000000000001"}"#;
+const CDN_URL: &str =
+    "https://cdn.discordapp.com/attachments/999888777/1500000000000000001/d2p.pdf?ex=1&is=2&hm=3";
+const FILE_DELETED: &str = "Pesan dokumen ini sudah dihapus di Discord.";
+const FILE_NO_ACCESS: &str = "Bot tidak bisa membaca channel tempat dokumen ini dikirim.";
+const DISCORD_UNREACHABLE: &str = "Discord tidak bisa dihubungi. Coba lagi sebentar.";
+const FILE_NOT_RECORDED: &str = "Lokasi dokumen ini tidak tercatat.";
+
+async fn insert_log(
+    status: &str,
+    platform: Option<&str>,
+    file_ref: Option<&str>,
+) -> laravel::Result<i64> {
+    let now = laravel::now();
+    db::table("generation_logs")
+        .insert_get_id(
+            values! {
+                session_id: 1i64,
+                discord_user_id: ADMIN_KEY,
+                doc_type_slug: "d2p",
+                output_format: "pdf",
+                photo_count: 1i32,
+                duration_ms: 10i64,
+                status: status,
+                file_platform: platform,
+                file_ref: file_ref,
+                created_at: now.clone(),
+                updated_at: now,
+            },
+            "id",
+        )
+        .await
+}
+
+/// Discord's message object holding one attachment with this id and URL.
+fn message_with_attachment(id: &str, url: &str) -> Value {
+    json!({
+        "id": "1500000000000000000",
+        "channel_id": "999888777",
+        "author": { "id": APP_ID, "username": "docbot", "bot": true },
+        "attachments": [{ "id": id, "filename": "d2p.pdf", "size": 9, "url": url }],
+    })
+}
+
+async fn download(app: &Application, log_id: i64) -> TestResponse {
+    app.get(&format!("/admin/logs/{log_id}/download"))
+        .with_session(admin_session())
+        .await
+}
+
+fn assert_download_refused(step: &str, resp: &TestResponse, message: &str) {
+    assert_eq!(resp.status(), 302, "{step}");
+    resp.assert_redirect_to("/admin/logs");
+    assert_eq!(flash_error_of(resp), message, "{step}");
+}
+
+#[laravel::test]
+async fn sent_document_downloads_from_a_fresh_discord_link(
+    app: Application,
+) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let discord = FakeDiscord::start();
+    app.swap(fake_client(&discord));
+
+    // The log Create Doc itself wrote is enough to find the file again.
+    draft_with_photo(&app, &discord).await?;
+    run_create_doc(&discord, click("create_doc")).await?;
+    let message = discord.api_requests()[0].answer();
+    let path = format!(
+        "/channels/{}/messages/{}",
+        message["channel_id"].as_str().unwrap(),
+        message["id"].as_str().unwrap()
+    );
+    let log_id: Option<i64> = db::table("generation_logs")
+        .order_by(col("id").desc())
+        .value("id")
+        .await?;
+
+    discord.clear();
+    discord.reply_next("GET", &path, 200, &message);
+    let resp = download(&app, log_id.unwrap()).await;
+    assert_eq!(resp.status(), 302);
+    resp.assert_redirect_to(message["attachments"][0]["url"].as_str().unwrap());
+
+    // Only the message was asked for, as the bot; the file itself is left to the browser.
+    let requests = discord.api_requests();
+    assert_eq!(methods_and_paths(&requests), [("GET", path.as_str())]);
+    assert_eq!(
+        requests[0].authorization.as_deref(),
+        Some("Bot test-bot-token")
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn failed_downloads_explain_why_on_the_log_page(app: Application) -> laravel::Result<()> {
+    let discord = FakeDiscord::start();
+    app.swap(fake_client(&discord));
+    let log_id = insert_log("success", Some("discord"), Some(FILE_REF)).await?;
+
+    let same_id = |url: &str| message_with_attachment("1500000000000000001", url).to_string();
+    let no_files = json!({
+        "id": "1500000000000000000",
+        "channel_id": "999888777",
+        "author": { "id": APP_ID, "username": "docbot" },
+        "attachments": [],
+    });
+    let cases = [
+        (
+            "message deleted",
+            404,
+            r#"{"code":10008}"#.to_string(),
+            FILE_DELETED,
+        ),
+        (
+            "attachment deleted",
+            200,
+            no_files.to_string(),
+            FILE_DELETED,
+        ),
+        (
+            "another attachment only",
+            200,
+            message_with_attachment("77", CDN_URL).to_string(),
+            FILE_DELETED,
+        ),
+        (
+            "no access",
+            403,
+            r#"{"code":50001}"#.to_string(),
+            FILE_NO_ACCESS,
+        ),
+        ("bad token", 401, "{}".to_string(), DISCORD_UNREACHABLE),
+        ("rate limited", 429, "{}".to_string(), DISCORD_UNREACHABLE),
+        ("Discord down", 500, "{}".to_string(), DISCORD_UNREACHABLE),
+        ("not JSON", 200, "<html>".to_string(), DISCORD_UNREACHABLE),
+        (
+            "lookalike host",
+            200,
+            same_id("https://cdn.discordapp.com.evil.test/d2p.pdf"),
+            DISCORD_UNREACHABLE,
+        ),
+        (
+            "plain http",
+            200,
+            same_id("http://cdn.discordapp.com/d2p.pdf"),
+            DISCORD_UNREACHABLE,
+        ),
+    ];
+    for (step, status, body, message) in cases {
+        discord.reply_next("GET", MESSAGE, status, body);
+        assert_download_refused(step, &download(&app, log_id).await, message);
+    }
+    discord.hang_up_next("GET", MESSAGE);
+    assert_download_refused(
+        "network",
+        &download(&app, log_id).await,
+        DISCORD_UNREACHABLE,
+    );
+
+    // The message really shows up on the page, not only in the session.
+    app.get("/admin/logs")
+        .with_session(json!({ "admin_authed": true, "flash_error": FILE_DELETED }))
+        .await
+        .assert_ok()
+        .assert_see(FILE_DELETED);
+
+    // The other CDN host works, and nothing above broke the log itself.
+    let media = CDN_URL.replace("cdn.discordapp.com", "media.discordapp.net");
+    discord.reply_next("GET", MESSAGE, 200, same_id(&media));
+    download(&app, log_id).await.assert_redirect_to(&media);
+    Ok(())
+}
+
+#[laravel::test]
+async fn logs_without_a_usable_location_are_not_asked_from_discord(
+    app: Application,
+) -> laravel::Result<()> {
+    let discord = FakeDiscord::start();
+    app.swap(fake_client(&discord));
+    assert_download_refused("unknown id", &download(&app, 999).await, FILE_NOT_RECORDED);
+
+    for (platform, file_ref) in [
+        (None, None),
+        (Some("discord"), None),
+        (Some("telegram"), Some(FILE_REF)),
+        (Some("discord"), Some("bukan json")),
+        (Some("discord"), Some(r#"{"channel_id":"1"}"#)),
+        (
+            Some("discord"),
+            Some(r#"{"channel_id":"../users","message_id":"@me","attachment_id":"1"}"#),
+        ),
+    ] {
+        let log_id = insert_log("success", platform, file_ref).await?;
+        let step = format!("{platform:?} {file_ref:?}");
+        assert_download_refused(&step, &download(&app, log_id).await, FILE_NOT_RECORDED);
+    }
+    assert_eq!(discord.api_requests().len(), 0);
+    Ok(())
+}
+
+#[laravel::test]
+async fn download_needs_an_admin_login(app: Application) -> laravel::Result<()> {
+    let discord = FakeDiscord::start();
+    app.swap(fake_client(&discord));
+    let log_id = insert_log("success", Some("discord"), Some(FILE_REF)).await?;
+    app.get(&format!("/admin/logs/{log_id}/download"))
+        .await
+        .assert_redirect_to("/admin/login");
+    assert_eq!(discord.api_requests().len(), 0);
+    Ok(())
+}
+
+/// The table row of log `id`, up to the end of its last cell.
+fn log_row(html: &str, id: i64) -> &str {
+    element_text(html, &format!("<td class=\"mono\">#{id}</td>"), "</tr>")
+}
+
+#[laravel::test]
+async fn log_tables_offer_download_only_with_a_location(app: Application) -> laravel::Result<()> {
+    let sent = insert_log("success", Some("discord"), Some(FILE_REF)).await?;
+    // Logs from before this feature have NULL in every file column.
+    let old = insert_log("success", None, None).await?;
+    let failed = insert_log("error", None, None).await?;
+
+    for page in ["/admin", "/admin/logs"] {
+        let html = app
+            .get(page)
+            .with_session(admin_session())
+            .await
+            .assert_ok()
+            .text();
+        let link = |id: i64| format!("href=\"/admin/logs/{id}/download\"");
+
+        let row = log_row(&html, sent);
+        assert!(row.contains(&link(sent)), "{page}: {row}");
+        assert!(!row.contains("Tidak tercatat"), "{page}: {row}");
+        let row = log_row(&html, old);
+        assert!(row.contains("Tidak tercatat"), "{page}: {row}");
+        assert!(!row.contains("/download"), "{page}: {row}");
+        let row = log_row(&html, failed);
+        assert!(!row.contains("Tidak tercatat"), "{page}: {row}");
+        assert!(!row.contains("/download"), "{page}: {row}");
+    }
+    Ok(())
+}

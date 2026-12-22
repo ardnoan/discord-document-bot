@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use laravel::config::Section;
+use laravel::container::Inject;
 use laravel::db::{self, col, values};
 use laravel::http::{Download, UploadedFile, header};
 use laravel::prelude::*;
@@ -17,6 +18,7 @@ use crate::domain::schema::{
     SchemaError, validate_key,
 };
 use crate::services::bot_handler::{label_from_filename, save_new_template};
+use crate::services::discord::{DiscordClient, FILE_PLATFORM, SentFile};
 use crate::services::doc_service::{DocTemplateRow, DocTypeRow, GenerationMetrics, PhotoTiming};
 use crate::services::docx_gen::build_starter_docx;
 use crate::services::preview::{
@@ -108,6 +110,15 @@ pub struct FilenamePlaceholderView {
     pub description: String,
 }
 
+/// A log whose document can't be looked up: unknown, never located, or an unreadable location.
+const FILE_NOT_RECORDED: &str = "Lokasi dokumen ini tidak tercatat.";
+
+#[derive(Debug, Clone, db::FromRow)]
+struct LogFileRow {
+    file_platform: Option<String>,
+    file_ref: Option<String>,
+}
+
 #[derive(Debug, Clone, db::FromRow)]
 struct ActiveTemplateRow {
     doc_type_id: i64,
@@ -143,6 +154,7 @@ pub struct AdminLogView {
     pub status: String,
     pub error_message: Option<String>,
     pub metrics_json: Option<String>,
+    pub file_ref: Option<String>,
 }
 
 #[laravel::input]
@@ -273,6 +285,8 @@ pub struct AdminLogDisplay {
     pub status: String,
     pub error_message: Option<String>,
     pub metrics: Option<AdminLogMetricsView>,
+    /// Whether the sent document's location is known, so it can be downloaded again.
+    pub has_file: bool,
 }
 
 async fn enrich_logs(rows: Vec<AdminLogView>) -> laravel::Result<Vec<AdminLogDisplay>> {
@@ -316,6 +330,7 @@ async fn enrich_logs(rows: Vec<AdminLogView>) -> laravel::Result<Vec<AdminLogDis
                 status: r.status,
                 error_message: r.error_message,
                 metrics,
+                has_file: r.file_ref.is_some(),
             }
         })
         .collect())
@@ -412,6 +427,7 @@ pub async fn dashboard(session: Session) -> laravel::Result<View> {
             "status",
             "error_message",
             "metrics_json",
+            "file_ref",
         ])
         .order_by(col("id").desc())
         .limit(100)
@@ -1849,7 +1865,7 @@ pub async fn users_delete(Params(id): Params<i64>, session: Session) -> laravel:
 
 // ==================== LOGS ====================
 
-pub async fn logs_index() -> laravel::Result<View> {
+pub async fn logs_index(session: Session) -> laravel::Result<View> {
     let rows: Vec<AdminLogView> = db::table("generation_logs")
         .select([
             "id",
@@ -1861,18 +1877,50 @@ pub async fn logs_index() -> laravel::Result<View> {
             "status",
             "error_message",
             "metrics_json",
+            "file_ref",
         ])
         .order_by(col("id").desc())
         .limit(100)
         .get()
         .await?;
     let logs = enrich_logs(rows).await?;
+    let flash_error: Option<String> = session.get("flash_error");
 
     Ok(view(
         "admin.logs",
         data! {
             active_nav => "logs",
             logs,
+            flash_error,
         },
     ))
+}
+
+/// Send the browser to a fresh Discord link for the log's document. The file itself never
+/// passes through this server.
+pub async fn logs_download(
+    Params(id): Params<i64>,
+    session: Session,
+    discord: Inject<DiscordClient>,
+) -> laravel::Result<Redirect> {
+    let row: Option<LogFileRow> = db::table("generation_logs")
+        .select(["file_platform", "file_ref"])
+        .filter(col("id").eq(id))
+        .first()
+        .await?;
+    let sent = row
+        .filter(|r| r.file_platform.as_deref() == Some(FILE_PLATFORM))
+        .and_then(|r| SentFile::from_file_ref(r.file_ref.as_deref()?));
+    let Some(sent) = sent else {
+        session.flash("flash_error", FILE_NOT_RECORDED);
+        return Ok(Redirect::to("/admin/logs"));
+    };
+    match discord.sent_file_url(&sent).await {
+        Ok(url) => Ok(Redirect::to(url)),
+        Err(err) => {
+            tracing::warn!(log_id = id, error = ?err, "Document download link not available");
+            session.flash("flash_error", err.to_string());
+            Ok(Redirect::to("/admin/logs"))
+        }
+    }
 }
