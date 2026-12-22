@@ -31,6 +31,11 @@ pub struct BotSettings {
     #[env("BOOTSTRAP_ADMIN_DISCORD_ID", default = "")]
     pub bootstrap_admin_discord_id: String,
 
+    /// Telegram bot token from @BotFather. Empty = no Telegram bot. Telegram users always need the
+    /// whitelist, whatever `BOT_OPEN_ACCESS` says.
+    #[env("TELEGRAM_BOT_TOKEN", default = "")]
+    pub telegram_token: String,
+
     /// Shared password for the Web Admin Panel at /admin.
     #[env("ADMIN_PASSWORD", default = "")]
     pub admin_password: String,

@@ -138,7 +138,7 @@
                 <td>
                   <span class="who">{{ log.creator_name or log.creator_username or "Tanpa nama" }}</span>
                   {% if log.creator_name and log.creator_username %}<span class="muted">@{{ log.creator_username }}</span>{% endif %}
-                  <span class="who-sub">{{ log.discord_user_id }}</span>
+                  <span class="who-sub">{{ log.platform }} {{ log.platform_id }}</span>
                 </td>
                 <td><code>{{ log.doc_type_slug }}</code></td>
                 <td><span class="tag line">{{ log.output_format }}</span></td>

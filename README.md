@@ -1,6 +1,6 @@
 # Universal Discord Document Automation Bot (Laravel Rust)
 
-Bot Discord serbaguna untuk mengumpulkan foto/evidence dan membuat dokumen otomatis (**PDF via Typst** maupun **Word `.docx`**) dengan arsitektur **zero-hardcode** dan optimasi **free hosting** (single native binary, hemat RAM, tanpa LibreOffice/Chromium).
+Bot Discord dan Telegram serbaguna untuk mengumpulkan foto/evidence dan membuat dokumen otomatis (**PDF via Typst** maupun **Word `.docx`**) dengan arsitektur **zero-hardcode** dan optimasi **free hosting** (single native binary, hemat RAM, tanpa LibreOffice/Chromium).
 
 Dokumen bawaan pertama (via seeder): **D2P (Document to Production)**.
 
@@ -20,7 +20,7 @@ Dokumen bawaan pertama (via seeder): **D2P (Document to Production)**.
   - **PDF (`.pdf`)** via `typst` + `typst-pdf` (compile in-memory, font embedded).
   - **Word (`.docx`)** via manipulasi XML ZIP (`zip` + `quick-xml`) dari template Microsoft Word / Google Docs asli.
 - **Manajemen No-Code:**
-  - **Web Admin Panel (`/admin`)**: Kelola tipe dokumen, editor YAML/JSON schema, upload/download/rollback template, whitelist Discord ID, dan riwayat log.
+  - **Web Admin Panel (`/admin`)**: Kelola tipe dokumen, editor YAML/JSON schema, upload/download/rollback template, whitelist user Discord dan Telegram, dan riwayat log.
   - **Discord Admin Slash Commands**: `/admin_users`, `/admin_allow`, `/admin_revoke`, `/admin_docs`, `/admin_upload_template`, `/admin_upload_schema`.
 - **Hemat Storage & RAM:**
   - Template disimpan di PostgreSQL (`BYTEA`), tahan ephemeral filesystem.
@@ -36,6 +36,24 @@ Dokumen bawaan pertama (via seeder): **D2P (Document to Production)**.
    - *(Khusus jika memakai mode `bot:gateway`)*: aktifkan **Message Content Intent** di tab **Bot**.
 4. Invite bot ke server Anda (atau aktifkan User Install):
    - Tab **OAuth2** → **URL Generator** → pilih scope `bot` dan `applications.commands` → permission `View Channels`, `Send Messages`, `Attach Files`, `Read Message History`. Tombol **Unduh** di admin membaca lagi pesan dokumen, jadi bot perlu bisa melihat channel tempat dokumen dikirim. Dokumen yang dibuat di DM grup atau server yang tidak punya bot ini (mode User Install) tidak bisa diunduh dari admin.
+
+## Mengaktifkan Telegram (opsional)
+
+Alurnya sama dengan Discord, dengan tipe dokumen, template, whitelist, dan log yang sama. Bot memakai long polling,
+jadi tidak perlu HTTPS atau alamat publik.
+
+1. Di Telegram, buka [@BotFather](https://t.me/BotFather) → `/newbot` → ikuti petunjuknya → salin token yang diberikan.
+2. Isi token itu ke environment `TELEGRAM_BOT_TOKEN`, lalu jalankan ulang server. Log menampilkan `Telegram bot READY!`.
+   Kalau kosong, bagian Telegram tidak berjalan.
+3. Setiap user mengirim `/start` ke bot. Yang belum terdaftar mendapat balasan berisi ID Telegram-nya; tambahkan ID itu
+   di `/admin` → **Whitelist** dengan platform **Telegram**.
+
+Hal yang berbeda dari Discord:
+
+- Whitelist selalu berlaku di Telegram, juga saat `BOT_OPEN_ACCESS=true`. Akun Discord dan Telegram seseorang didaftarkan terpisah.
+- Hanya lewat chat pribadi dengan bot, tidak di grup. Isian dijawab dengan mengetik, dan `/skip` melewati isian opsional.
+- Foto yang dikirim biasa dikompres Telegram. Kirim sebagai **File** (JPG/PNG/WEBP, maksimal 20 MB) kalau tulisannya harus tetap tajam.
+- Satu token hanya untuk satu server. Jangan menjalankan bot lokal dengan token produksi.
 
 ## Pengembangan Lokal (SQLite + Gateway, Tanpa ngrok)
 
@@ -100,6 +118,7 @@ Wispbyte memberi IP:port tanpa HTTPS, jadi bot memakai **mode Gateway** (slash c
    `SERVER_HOST=0.0.0.0`, `SERVER_PORT` = port di tab *Ports*, `DB_CONNECTION=postgres`, `DATABASE_URL` (Neon),
    `SESSION_DRIVER=database`, `DISCORD_ENABLE_GATEWAY=true`, `DISCORD_BOT_TOKEN`, `DISCORD_APPLICATION_ID`,
    `DISCORD_PUBLIC_KEY`, `BOOTSTRAP_ADMIN_DISCORD_ID`, `ADMIN_PASSWORD` (minimal 12 karakter), `BOT_OPEN_ACCESS=false`.
+   Untuk Telegram, tambahkan `TELEGRAM_BOT_TOKEN` (lihat *Mengaktifkan Telegram*).
    `TRUSTED_PROXIES` biarkan kosong: Wispbyte tanpa proxy, jadi header `X-Forwarded-For` tidak dipercaya.
 6. **Discord Developer Portal:** aktifkan *Message Content Intent*, dan **kosongkan** *Interactions Endpoint URL*
    (kalau diisi, interaksi tidak dikirim lewat Gateway). Daftarkan command sekali dari laptop: `cargo run -- bot:register`.

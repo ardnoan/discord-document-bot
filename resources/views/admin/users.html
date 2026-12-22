@@ -10,13 +10,24 @@
 
   <section class="box">
     <h2>Tambah atau ubah user</h2>
-    <p class="hint">Cara mengambil ID: aktifkan <strong>Developer Mode</strong> di pengaturan Discord, klik kanan profil user, lalu pilih <strong>Copy User ID</strong>. ID yang sudah ada akan diperbarui.</p>
+    <p class="hint">Akun Discord dan Telegram didaftarkan terpisah. ID yang sudah ada akan diperbarui.</p>
+    <ul class="hint">
+      <li><strong>ID Discord</strong>: aktifkan <strong>Developer Mode</strong> di pengaturan Discord, klik kanan profil user, lalu pilih <strong>Copy User ID</strong>.</li>
+      <li><strong>ID Telegram</strong>: minta user mengirim <code>/start</code> ke bot. Bot membalas dengan ID-nya kalau ia belum terdaftar.</li>
+    </ul>
     <form method="POST" action="/admin/users">
       {{ csrf_field() }}
-      <div class="form-grid three">
+      <div class="form-grid">
         <div>
-          <label for="discord_user_id">Discord User ID</label>
-          <input id="discord_user_id" name="discord_user_id" type="text" inputmode="numeric" required placeholder="123456789012345678">
+          <label for="platform">Platform</label>
+          <select id="platform" name="platform">
+            <option value="discord">Discord</option>
+            <option value="telegram">Telegram</option>
+          </select>
+        </div>
+        <div>
+          <label for="user_id">ID user (angka)</label>
+          <input id="user_id" name="user_id" type="text" inputmode="numeric" pattern="[0-9]+" maxlength="20" required placeholder="123456789012345678">
         </div>
         <div>
           <label for="full_name">Nama lengkap (untuk dokumen)</label>
@@ -26,7 +37,7 @@
           <label for="role">Role</label>
           <select id="role" name="role">
             <option value="user">User: membuat dokumen</option>
-            <option value="admin">Admin: + perintah /admin_*</option>
+            <option value="admin">Admin: + perintah /admin_* di Discord</option>
           </select>
         </div>
       </div>
@@ -55,13 +66,13 @@
             {% for u in users %}
               <tr>
                 <td>
-                  <span class="who">{% if u.username %}@{{ u.username }}{% else %}User Discord{% endif %}</span>
-                  <span class="who-sub">{{ u.discord_user_id }}</span>
+                  <span class="who">{% if u.username %}@{{ u.username }}{% else %}User {{ u.platform }}{% endif %}</span>
+                  <span class="who-sub">{{ u.platform }} {{ u.platform_id }}</span>
                 </td>
                 <td style="min-width: 260px;">
                   <form class="inline-form" method="POST" action="/admin/users/{{ u.id }}/name" style="width: 100%;">
                     {{ csrf_field() }}
-                    <input type="text" name="full_name" value="{{ u.full_name or '' }}" placeholder="Isi nama lengkap" aria-label="Nama di dokumen untuk {{ u.username or u.discord_user_id }}">
+                    <input type="text" name="full_name" value="{{ u.full_name or '' }}" placeholder="Isi nama lengkap" aria-label="Nama di dokumen untuk {{ u.username or u.platform_id }}">
                     <button class="btn small secondary" type="submit">Simpan</button>
                   </form>
                 </td>

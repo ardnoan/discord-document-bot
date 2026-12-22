@@ -13,12 +13,14 @@ use subtle::ConstantTimeEq;
 
 use crate::config::services::{BotSettings, WEAK_ADMIN_PASSWORD_MESSAGE, admin_password_is_weak};
 use crate::domain::clock::wib_timestamp;
+use crate::domain::platform::Platform;
 use crate::domain::schema::{
     DEFAULT_FILENAME_TEMPLATE, DocSchema, FilenameVars, InputMode, OutputFormat, PortableDocConfig,
     SchemaError, validate_key,
 };
-use crate::services::bot_handler::{label_from_filename, save_new_template};
-use crate::services::discord::{DiscordClient, FILE_PLATFORM, SentFile};
+use crate::services::bot_handler::save_new_template;
+use crate::services::catalog::label_from_filename;
+use crate::services::discord::{DiscordClient, SentFile};
 use crate::services::doc_service::{DocTemplateRow, DocTypeRow, GenerationMetrics, PhotoTiming};
 use crate::services::docx_gen::build_starter_docx;
 use crate::services::preview::{
@@ -26,12 +28,16 @@ use crate::services::preview::{
     PreviewRequest, PreviewTemplate, render_preview,
 };
 use crate::services::seeder::{STARTER_D2P_SCHEMA_YAML, STARTER_D2P_TYPST};
+use crate::services::telegram::{SentDocument, TelegramClient};
 
 /// Label of the starter template created together with a new document type.
 const STARTER_LABEL: &str = "Standar";
 
 /// Longest template label, in characters (matches `maxlength` in the forms).
 const MAX_LABEL_CHARS: usize = 100;
+
+/// Longest user ID accepted; Discord and Telegram IDs have at most 19 digits today.
+const MAX_USER_ID_DIGITS: usize = 20;
 
 /// Longest filename pattern, in characters (matches `maxlength` in the form).
 const MAX_FILENAME_PATTERN_CHARS: usize = 200;
@@ -115,6 +121,7 @@ const FILE_NOT_RECORDED: &str = "Lokasi dokumen ini tidak tercatat.";
 
 #[derive(Debug, Clone, db::FromRow)]
 struct LogFileRow {
+    filename: Option<String>,
     file_platform: Option<String>,
     file_ref: Option<String>,
 }
@@ -222,9 +229,30 @@ pub struct DocTypeEditQuery {
     pub template: Option<i64>,
 }
 
+/// A whitelist row as shown: the platform by name and its ID without our prefix.
+#[derive(Debug, Clone, Serialize)]
+pub struct AdminUserDisplay {
+    #[serde(flatten)]
+    pub user: AdminUserView,
+    pub platform: &'static str,
+    pub platform_id: String,
+}
+
+impl From<AdminUserView> for AdminUserDisplay {
+    fn from(user: AdminUserView) -> Self {
+        Self {
+            platform: Platform::of(&user.discord_user_id).label(),
+            platform_id: Platform::id_of(&user.discord_user_id).into(),
+            user,
+        }
+    }
+}
+
 #[laravel::input]
 pub struct AddUserInput {
-    pub discord_user_id: String,
+    /// Missing in forms opened before Telegram support: Discord.
+    pub platform: Option<String>,
+    pub user_id: String,
     pub full_name: Option<String>,
     pub role: String,
 }
@@ -275,7 +303,8 @@ impl From<GenerationMetrics> for AdminLogMetricsView {
 #[derive(Debug, Clone, Serialize)]
 pub struct AdminLogDisplay {
     pub id: i64,
-    pub discord_user_id: String,
+    pub platform: &'static str,
+    pub platform_id: String,
     pub creator_name: Option<String>,
     pub creator_username: Option<String>,
     pub doc_type_slug: String,
@@ -320,7 +349,8 @@ async fn enrich_logs(rows: Vec<AdminLogView>) -> laravel::Result<Vec<AdminLogDis
                 .map(AdminLogMetricsView::from);
             AdminLogDisplay {
                 id: r.id,
-                discord_user_id: r.discord_user_id,
+                platform: Platform::of(&r.discord_user_id).label(),
+                platform_id: Platform::id_of(&r.discord_user_id).into(),
                 creator_name,
                 creator_username,
                 doc_type_slug: r.doc_type_slug,
@@ -1755,6 +1785,7 @@ pub async fn users_index(session: Session) -> laravel::Result<View> {
         .order_by(col("id").asc())
         .get()
         .await?;
+    let users: Vec<AdminUserDisplay> = users.into_iter().map(Into::into).collect();
     let flash_ok: Option<String> = session.get("flash_ok");
     let flash_error: Option<String> = session.get("flash_error");
     Ok(view(
@@ -1770,21 +1801,33 @@ pub async fn users_index(session: Session) -> laravel::Result<View> {
 
 pub async fn users_store(session: Session, request: Request) -> laravel::Result<Redirect> {
     let form = request.parse::<AddUserInput>()?;
-    let discord_id = form.discord_user_id.trim();
-    if discord_id.is_empty() || !discord_id.chars().all(|c| c.is_ascii_digit()) {
-        session.flash("flash_error", "Discord User ID harus berupa angka (snowflake).");
+    let platform = match form.platform.as_deref() {
+        None => Some(Platform::Discord),
+        Some(value) => Platform::parse(value),
+    };
+    let Some(platform) = platform else {
+        session.flash("flash_error", "Pilih platform Discord atau Telegram.");
+        return Ok(Redirect::to("/admin/users"));
+    };
+    let id = form.user_id.trim();
+    if id.is_empty() || id.len() > MAX_USER_ID_DIGITS || !id.chars().all(|c| c.is_ascii_digit()) {
+        session.flash(
+            "flash_error",
+            format!("ID {} harus berupa angka, bukan username.", platform.label()),
+        );
         return Ok(Redirect::to("/admin/users"));
     }
+    let user_key = platform.key(id);
     let role = if form.role == "admin" { "admin" } else { "user" };
     let now = laravel::now();
 
     let exists = db::table("discord_users")
-        .filter(col("discord_user_id").eq(discord_id))
+        .filter(col("discord_user_id").eq(&user_key))
         .exists()
         .await?;
     if exists {
         db::table("discord_users")
-            .filter(col("discord_user_id").eq(discord_id))
+            .filter(col("discord_user_id").eq(&user_key))
             .update(values! {
                 full_name: form.full_name,
                 role: role,
@@ -1795,7 +1838,7 @@ pub async fn users_store(session: Session, request: Request) -> laravel::Result<
     } else {
         db::table("discord_users")
             .insert(values! {
-                discord_user_id: discord_id,
+                discord_user_id: user_key,
                 username: Option::<String>::None,
                 full_name: form.full_name,
                 role: role,
@@ -1896,35 +1939,67 @@ pub async fn logs_index(session: Session) -> laravel::Result<View> {
     ))
 }
 
-/// Send the browser to a fresh Discord link for the log's document. The file itself never
-/// passes through this server.
+/// Download the log's document again. For Discord the browser goes to a fresh link and the file
+/// never passes through this server; Telegram's file URLs contain the bot token, so those files are
+/// fetched here and passed on.
 pub async fn logs_download(
     Params(id): Params<i64>,
     session: Session,
     discord: Inject<DiscordClient>,
+    telegram: Inject<TelegramClient>,
 ) -> laravel::Result<Response> {
     let row: Option<LogFileRow> = db::table("generation_logs")
-        .select(["file_platform", "file_ref"])
+        .select(["filename", "file_platform", "file_ref"])
         .filter(col("id").eq(id))
         .first()
         .await?;
-    let sent = row
-        .filter(|r| r.file_platform.as_deref() == Some(FILE_PLATFORM))
-        .and_then(|r| SentFile::from_file_ref(r.file_ref.as_deref()?));
-    let Some(sent) = sent else {
-        session.flash("flash_error", FILE_NOT_RECORDED);
-        return Ok(Redirect::to("/admin/logs").into_response());
+    let failure = match row.and_then(|r| SentLogFile::of(&r)) {
+        Some(SentLogFile::Discord(sent)) => match discord.sent_file_url(&sent).await {
+            // The link is signed and short-lived; do not keep it, nor tell Discord this admin's
+            // address.
+            Ok(url) => {
+                return Ok(Redirect::to(url)
+                    .into_response()
+                    .with_header("cache-control", "no-store")
+                    .with_header("referrer-policy", "no-referrer"));
+            }
+            Err(err) => err.to_string(),
+        },
+        Some(SentLogFile::Telegram(..)) if !telegram.is_configured() => {
+            "Dokumen ini dikirim lewat Telegram, tapi TELEGRAM_BOT_TOKEN sedang kosong.".into()
+        }
+        Some(SentLogFile::Telegram(sent, filename)) => {
+            match telegram.download(&sent.file_id).await {
+                Ok(bytes) => {
+                    return Ok(Download::new(filename, bytes)
+                        .into_response()
+                        .with_header("cache-control", "no-store"));
+                }
+                Err(err) => format!("Dokumen tidak bisa diambil: {err}"),
+            }
+        }
+        None => FILE_NOT_RECORDED.into(),
     };
-    match discord.sent_file_url(&sent).await {
-        // The link is signed and short-lived; do not keep it, nor tell Discord this admin's address.
-        Ok(url) => Ok(Redirect::to(url)
-            .into_response()
-            .with_header("cache-control", "no-store")
-            .with_header("referrer-policy", "no-referrer")),
-        Err(err) => {
-            tracing::warn!(log_id = id, error = ?err, "Document download link not available");
-            session.flash("flash_error", err.to_string());
-            Ok(Redirect::to("/admin/logs").into_response())
+    tracing::warn!(log_id = id, error = %failure, "Document can't be downloaded again");
+    session.flash("flash_error", failure);
+    Ok(Redirect::to("/admin/logs").into_response())
+}
+
+/// Where a log's document was sent, with its name where the platform doesn't keep it.
+enum SentLogFile {
+    Discord(SentFile),
+    Telegram(SentDocument, String),
+}
+
+impl SentLogFile {
+    fn of(row: &LogFileRow) -> Option<Self> {
+        let file_ref = row.file_ref.as_deref()?;
+        match Platform::parse(row.file_platform.as_deref()?)? {
+            Platform::Discord => SentFile::from_file_ref(file_ref).map(Self::Discord),
+            Platform::Telegram => {
+                let name = row.filename.clone().unwrap_or_else(|| "dokumen".into());
+                SentDocument::from_file_ref(file_ref).map(|sent| Self::Telegram(sent, name))
+            }
         }
     }
 }

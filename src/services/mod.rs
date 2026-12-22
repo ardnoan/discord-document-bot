@@ -11,5 +11,7 @@ pub mod preview;
 pub mod render_limit;
 pub mod seeder;
 pub mod stored_file;
+pub mod telegram;
+pub mod telegram_bot;
 pub mod typst_gen;
 pub mod ui;

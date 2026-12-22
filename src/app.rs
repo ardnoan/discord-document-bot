@@ -7,7 +7,8 @@ use crate::config::services::{
 };
 use crate::routes;
 use crate::services::discord::DiscordClient;
-use crate::services::{discord_gateway, preview, seeder};
+use crate::services::telegram::TelegramClient;
+use crate::services::{discord_gateway, preview, seeder, telegram_bot};
 
 laravel::db::migrations!(fn migrations = "database/migrations");
 
@@ -38,6 +39,10 @@ pub fn configure() -> ApplicationBuilder {
                     settings.application_id.clone(),
                 ))
             });
+            app.singleton(async |app| {
+                let settings = app.config().section::<BotSettings>();
+                Ok(TelegramClient::new(&settings.telegram_token))
+            });
         })
         .booted(async |_| {
             // The admin preview child renders one document from stdin and exits: no database,
@@ -65,6 +70,10 @@ pub fn configure() -> ApplicationBuilder {
                 tracing::warn!(
                     "TRUSTED_PROXIES tidak valid (\"{entry}\"), tidak ada proxy yang dipercaya. Pisahkan dengan koma, contoh: 10.0.0.0/8,*"
                 );
+            }
+            if !settings.telegram_token.trim().is_empty() && is_serve_process() {
+                tracing::info!("TELEGRAM_BOT_TOKEN terisi — starting Telegram bot");
+                laravel::task::spawn(telegram_bot::serve_telegram(settings.clone()));
             }
             if settings.enable_gateway && !settings.token.trim().is_empty() && is_serve_process() {
                 tracing::info!("DISCORD_ENABLE_GATEWAY=true — starting background Gateway listener");

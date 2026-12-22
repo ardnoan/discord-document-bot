@@ -1,0 +1,524 @@
+//! Adaptor Telegram untuk alur inti di [`flow`]. Mengambil pesan dengan long polling, jadi tidak
+//! perlu alamat publik atau HTTPS.
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use laravel::Result;
+use serde_json::Value;
+
+use crate::config::services::BotSettings;
+use crate::domain::platform::Platform;
+use crate::domain::session_machine::STATUS_COLLECTING_FIELDS;
+use crate::services::background::{
+    MESSAGE_TURN, PANIC_RESTART_WAIT, UserQueue, restart_after_panic,
+};
+use crate::services::flow::{
+    self, CREATE_DOC_DONE, CREATE_DOC_PENDING, CreateDocClaim, IncomingPhoto, Person, Pressed,
+};
+use crate::services::telegram::{
+    CallbackQuery, MAX_DOWNLOAD_BYTES, MAX_POPUP_CHARS, Message, TelegramClient, TelegramError,
+    Update, to_plain,
+};
+use crate::services::ui::ButtonRows;
+
+const HELP: &str = "**Panduan DocBot (Telegram):**\n\
+    • `/start` — Pilih dokumen dan mulai draft baru\n\
+    • Kirim foto langsung di chat ini, boleh beberapa sekaligus. Kirim sebagai **File** supaya tulisan di foto tetap tajam\n\
+    • `/status` — Lihat isi draft\n\
+    • `/create_doc` — Buat dokumen (PDF/DOCX) dari draft\n\
+    • `/skip` — Lewati isian opsional\n\
+    • `/cancel` — Batalkan draft";
+
+const PRIVATE_ONLY: &str =
+    "Bot ini dipakai lewat chat pribadi. Buka chat dengan bot ini, lalu ketik /start.";
+
+/// Image files the document pipeline can read. iPhones send HEIC, which it can't.
+const READABLE_IMAGES: [&str; 6] = [
+    "image/jpeg",
+    "image/png",
+    "image/webp",
+    "image/gif",
+    "image/bmp",
+    "image/tiff",
+];
+
+/// Waiting times of the polling loop. Production uses the default; tests shorten them.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct PollOptions {
+    /// How long Telegram holds a request open when there is nothing new.
+    pub poll: Duration,
+    /// Wait after each failure in a row, the last one repeating.
+    pub backoff: [Duration; 5],
+    /// Wait after Telegram rejected the token.
+    pub rejected: Duration,
+    /// Wait when another program polls with this token.
+    pub conflict: Duration,
+}
+
+impl Default for PollOptions {
+    fn default() -> Self {
+        Self {
+            poll: Duration::from_secs(50),
+            backoff: [1, 2, 5, 20, 60].map(Duration::from_secs),
+            rejected: Duration::from_secs(5 * 60),
+            conflict: Duration::from_secs(30),
+        }
+    }
+}
+
+/// Runs the Telegram bot until the process ends.
+pub async fn serve_telegram(settings: BotSettings) {
+    let run = || {
+        let client = TelegramClient::new(&settings.telegram_token);
+        poll_forever(client, settings.clone(), PollOptions::default())
+    };
+    restart_after_panic("Bot Telegram", run, PANIC_RESTART_WAIT).await
+}
+
+/// For [`serve_telegram`] and tests.
+#[doc(hidden)]
+pub async fn poll_forever(client: TelegramClient, settings: BotSettings, options: PollOptions) {
+    let mut queue = UserQueue::default();
+    let mut offset = None;
+    let mut ready = false;
+    let mut failures = 0;
+    // The last lasting problem logged as ERROR, and when.
+    let mut logged: Option<(&str, Instant)> = None;
+    loop {
+        let polled = async {
+            if !ready {
+                let bot = client.prepare().await?;
+                tracing::info!(bot, "Telegram bot READY!");
+            }
+            client.updates(offset, options.poll).await
+        }
+        .await;
+        let updates = match polled {
+            Ok(updates) => updates,
+            Err(err) => {
+                let (advice, wait) = match &err {
+                    TelegramError::Unauthorized => (
+                        Some(
+                            "TELEGRAM_BOT_TOKEN salah atau sudah dicabut. Ambil token dari @BotFather, isi di Environment, lalu jalankan ulang bot.",
+                        ),
+                        options.rejected,
+                    ),
+                    TelegramError::Conflict => (
+                        Some(
+                            "Token Telegram ini sedang dipakai program lain. Jalankan bot Telegram di satu tempat saja.",
+                        ),
+                        options.conflict,
+                    ),
+                    _ => (
+                        None,
+                        options.backoff[failures.min(options.backoff.len() - 1)],
+                    ),
+                };
+                failures += 1;
+                let news = advice.filter(|advice| {
+                    logged.is_none_or(|(last, at)| {
+                        last != *advice || at.elapsed() >= Duration::from_secs(60 * 60)
+                    })
+                });
+                match news {
+                    Some(advice) => {
+                        logged = Some((advice, Instant::now()));
+                        tracing::error!("Bot Telegram tidak bisa berjalan: {advice}");
+                    }
+                    None => tracing::warn!(
+                        error = %err,
+                        retry_seconds = wait.as_secs(),
+                        "Bot Telegram terputus, mencoba lagi"
+                    ),
+                }
+                tokio::time::sleep(wait).await;
+                continue;
+            }
+        };
+        if failures > 0 {
+            tracing::info!(failures, "Bot Telegram tersambung lagi");
+        }
+        ready = true;
+        failures = 0;
+        // Unreadable updates are confirmed too, or they would come back forever.
+        let newest = updates.iter().filter_map(|u| u["update_id"].as_i64()).max();
+        offset = newest.map(|id| id + 1).or(offset);
+        for work in plan(updates) {
+            let (client, settings) = (client.clone(), settings.clone());
+            queue.push(work.user_key(), MESSAGE_TURN, async move {
+                if let Err(err) = handle(&client, &settings, work).await {
+                    tracing::error!(error = %err, "Failed handling a Telegram update");
+                }
+            });
+        }
+    }
+}
+
+/// One thing to handle for a user.
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum Work {
+    Message(Message),
+    /// Photos sent together, such as an album, which Telegram delivers one by one.
+    Photos {
+        first: Message,
+        photos: Vec<std::result::Result<IncomingPhoto, &'static str>>,
+    },
+    Pressed(CallbackQuery),
+}
+
+impl Work {
+    fn user_key(&self) -> String {
+        let id = match self {
+            Self::Message(message) | Self::Photos { first: message, .. } => {
+                message.from.as_ref().map(|user| user.id)
+            }
+            Self::Pressed(query) => Some(query.from.id),
+        };
+        Platform::Telegram.key(&id.unwrap_or(0).to_string())
+    }
+}
+
+/// Groups a batch of updates into work. Photos of one user that directly follow each other become
+/// one piece, so an album is saved and answered once.
+#[doc(hidden)]
+pub fn plan(updates: Vec<Value>) -> Vec<Work> {
+    let mut works: Vec<Work> = Vec::new();
+    // Each user's newest piece of work.
+    let mut newest: HashMap<i64, usize> = HashMap::new();
+    for update in updates {
+        let Ok(update) = serde_json::from_value::<Update>(update) else {
+            continue;
+        };
+        let work = if let Some(query) = update.callback_query {
+            Work::Pressed(query)
+        } else if let Some(message) = update.message {
+            match photo_in(&message) {
+                Some(photo) => Work::Photos {
+                    first: message,
+                    photos: vec![photo],
+                },
+                None => Work::Message(message),
+            }
+        } else {
+            continue;
+        };
+        let user = match &work {
+            Work::Pressed(query) => query.from.id,
+            Work::Message(message) | Work::Photos { first: message, .. } => match &message.from {
+                Some(user) if !user.is_bot => user.id,
+                _ => continue,
+            },
+        };
+        let previous = newest.get(&user).map(|at| &mut works[*at]);
+        match (previous, work) {
+            (
+                Some(Work::Photos { first, photos }),
+                Work::Photos {
+                    first: next,
+                    photos: more,
+                },
+            ) if first.chat.id == next.chat.id => {
+                photos.extend(more);
+            }
+            (_, work) => {
+                works.push(work);
+                newest.insert(user, works.len() - 1);
+            }
+        }
+    }
+    works
+}
+
+/// The photo in a message, or why it can't be used. `None` when the message has no photo or file.
+fn photo_in(message: &Message) -> Option<std::result::Result<IncomingPhoto, &'static str>> {
+    let photo = |file_id: &str| IncomingPhoto {
+        url: file_id.into(),
+        id: None,
+        caption: message
+            .caption
+            .clone()
+            .filter(|caption| !caption.trim().is_empty()),
+    };
+    if let Some(largest) = message.photo.iter().max_by_key(|p| p.width * p.height) {
+        return Some(Ok(photo(&largest.file_id)));
+    }
+    let document = message.document.as_ref()?;
+    let mime = document.mime_type.as_deref().unwrap_or("");
+    if !READABLE_IMAGES.contains(&mime) {
+        return Some(Err("bukan gambar JPG, PNG, WEBP, GIF, BMP, atau TIFF"));
+    }
+    if document.file_size.unwrap_or(0) > MAX_DOWNLOAD_BYTES as u64 {
+        return Some(Err("lebih besar dari 20 MB"));
+    }
+    Some(Ok(photo(&document.file_id)))
+}
+
+#[doc(hidden)]
+pub async fn handle(client: &TelegramClient, settings: &BotSettings, work: Work) -> Result<()> {
+    match work {
+        Work::Message(message) => handle_message(client, settings, message).await,
+        Work::Photos { first, photos } => handle_photos(client, settings, first, photos).await,
+        Work::Pressed(query) => handle_button(client, settings, query).await,
+    }
+}
+
+/// The sender when they may use the bot here; otherwise they get told why not.
+async fn admit(
+    client: &TelegramClient,
+    settings: &BotSettings,
+    message: &Message,
+) -> Result<Option<Person>> {
+    let Some(user) = &message.from else {
+        return Ok(None);
+    };
+    let person = user.person();
+    if flow::check_access(settings, &person).await?.is_some() {
+        return Ok(Some(person));
+    }
+    let text = format!(
+        "Maaf, akun Telegram Anda belum diizinkan memakai bot ini.\n\nID Telegram Anda: `{}`\nMinta admin menambahkannya di web admin, menu **Whitelist**, dengan platform **Telegram**.",
+        user.id
+    );
+    client
+        .send_message(message.chat.id, &text, &Vec::new())
+        .await?;
+    Ok(None)
+}
+
+async fn handle_message(
+    client: &TelegramClient,
+    settings: &BotSettings,
+    message: Message,
+) -> Result<()> {
+    let chat = message.chat.id;
+    let text = message.text.as_deref().unwrap_or("").trim();
+    // `/start@nama_bot` is how groups address one bot among several.
+    let command = text
+        .split_whitespace()
+        .next()
+        .filter(|word| word.starts_with('/'))
+        .map(|word| word.split('@').next().unwrap_or(word).to_ascii_lowercase());
+    if !message.chat.is_private() {
+        if command.as_deref() == Some("/start") {
+            client.send_message(chat, PRIVATE_ONLY, &Vec::new()).await?;
+        }
+        return Ok(());
+    }
+    if text.is_empty() {
+        return Ok(());
+    }
+    let Some(person) = admit(client, settings, &message).await? else {
+        return Ok(());
+    };
+    let key = &person.key;
+
+    let (content, rows) = match command.as_deref() {
+        Some("/start") => {
+            let (content, select) = flow::build_start_prompt(key).await?;
+            if let Some(select) = &select {
+                client.send_select(chat, &content, select).await?;
+                return Ok(());
+            }
+            (content, Vec::new())
+        }
+        Some("/help") => (HELP.into(), Vec::new()),
+        Some("/status") => flow::build_status_prompt(key).await?,
+        Some("/cancel") => flow::reply_parts(flow::cancel_active_session(key).await?),
+        Some("/skip") => flow::reply_parts(flow::skip_current_field(key, None).await?),
+        Some("/create_doc" | "/done") => match flow::claim_for_create_doc(key, None).await? {
+            Ok(claim) => {
+                let pending = client
+                    .send_message(chat, CREATE_DOC_PENDING, &Vec::new())
+                    .await;
+                let pending = match pending {
+                    Ok(id) => id,
+                    Err(err) => {
+                        flow::release_claim(&claim).await;
+                        return Err(err.into());
+                    }
+                };
+                return create_doc(client, chat, pending, &person, &claim).await;
+            }
+            Err(notice) => (notice, Vec::new()),
+        },
+        Some(_) => (
+            "Perintah tidak dikenal. Ketik `/help` untuk panduan.".into(),
+            Vec::new(),
+        ),
+        None => {
+            let session = flow::get_active_session(key).await?;
+            match session {
+                Some(session) if session.status == STATUS_COLLECTING_FIELDS => {
+                    flow::reply_parts(flow::submit_field_value(key, None, text).await?)
+                }
+                Some(_) => (
+                    "Kirim foto untuk draft ini, atau `/create_doc` kalau sudah lengkap. `/status` menampilkan isinya."
+                        .into(),
+                    Vec::new(),
+                ),
+                None => (
+                    "Belum ada draft. Ketik `/start` untuk memilih dokumen.".into(),
+                    Vec::new(),
+                ),
+            }
+        }
+    };
+    client.send_message(chat, &content, &rows).await?;
+    Ok(())
+}
+
+async fn handle_photos(
+    client: &TelegramClient,
+    settings: &BotSettings,
+    first: Message,
+    photos: Vec<std::result::Result<IncomingPhoto, &'static str>>,
+) -> Result<()> {
+    if !first.chat.is_private() {
+        return Ok(());
+    }
+    let Some(person) = admit(client, settings, &first).await? else {
+        return Ok(());
+    };
+    let chat = first.chat.id;
+    let refused: Vec<&str> = photos
+        .iter()
+        .filter_map(|p| p.as_ref().err().copied())
+        .collect();
+    let usable: Vec<IncomingPhoto> = photos
+        .iter()
+        .filter_map(|p| p.as_ref().ok().cloned())
+        .collect();
+
+    let mut notice = String::new();
+    if let Some(reason) = refused.first() {
+        notice = format!("{} file dilewati: {reason}.", refused.len());
+    }
+    if usable.is_empty() {
+        client.send_message(chat, &notice, &Vec::new()).await?;
+        return Ok(());
+    }
+    let (chat_id, message_id) = (chat.to_string(), first.message_id.to_string());
+    let (content, rows) =
+        flow::save_photos_for_user(&person.key, &usable, Some(&chat_id), Some(&message_id)).await?;
+    let content = if notice.is_empty() {
+        content
+    } else {
+        format!("{content}\n\n{notice}")
+    };
+    client.send_message(chat, &content, &rows).await?;
+    Ok(())
+}
+
+async fn handle_button(
+    client: &TelegramClient,
+    settings: &BotSettings,
+    query: CallbackQuery,
+) -> Result<()> {
+    let person = query.from.person();
+    // Buttons only ever go to private chats; one from elsewhere was forwarded.
+    let message = query.message.filter(|message| message.chat.is_private());
+    let (Some(message), Some(_)) = (message, flow::check_access(settings, &person).await?) else {
+        let _ = client
+            .answer_callback(
+                &query.id,
+                Some("Akun Anda belum diizinkan memakai bot ini."),
+            )
+            .await;
+        return Ok(());
+    };
+    let chat = message.chat.id;
+    let pressed = flow::press_button(&person.key, query.data.as_deref().unwrap_or("")).await;
+    // Whatever happens next, the button must stop spinning. Telegram refuses answers to presses
+    // that waited too long, for example while the bot was down; the press itself still counts.
+    let popup = match &pressed {
+        Ok(Pressed::Reply(Err(notice))) => Some(to_plain(notice)),
+        Err(_) => Some("Terjadi kesalahan. Coba lagi sebentar.".into()),
+        Ok(_) => None,
+    };
+    let short = popup
+        .as_deref()
+        .filter(|text| text.chars().count() <= MAX_POPUP_CHARS);
+    let answered = client.answer_callback(&query.id, short).await.is_ok();
+
+    match pressed? {
+        // The next step takes the place of the message, so a used button can't be pressed again.
+        Pressed::Reply(Ok((content, rows))) => {
+            replace(client, chat, message.message_id, &content, &rows).await?;
+        }
+        Pressed::Reply(Err(notice)) => {
+            if short.is_none() || !answered {
+                client.send_message(chat, &notice, &Vec::new()).await?;
+            }
+        }
+        Pressed::CreateDoc(claim) => {
+            let shown = replace(
+                client,
+                chat,
+                message.message_id,
+                CREATE_DOC_PENDING,
+                &Vec::new(),
+            )
+            .await;
+            let pending = match shown {
+                Ok(id) => id,
+                Err(err) => {
+                    flow::release_claim(&claim).await;
+                    return Err(err.into());
+                }
+            };
+            create_doc(client, chat, pending, &person, &claim).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Edits a message, or sends a new one when Telegram no longer lets the bot edit it. Returns the
+/// id of the message that now has the content.
+async fn replace(
+    client: &TelegramClient,
+    chat: i64,
+    message_id: i64,
+    content: &str,
+    rows: &ButtonRows,
+) -> std::result::Result<i64, TelegramError> {
+    match client.edit_message(chat, message_id, content, rows).await {
+        Ok(()) => Ok(message_id),
+        Err(TelegramError::Api { .. }) => client.send_message(chat, content, rows).await,
+        Err(err) => Err(err),
+    }
+}
+
+/// Generates the claimed draft and sends it; message `pending` tells how it went.
+async fn create_doc(
+    client: &TelegramClient,
+    chat: i64,
+    pending: i64,
+    person: &Person,
+    claim: &CreateDocClaim,
+) -> Result<()> {
+    let sent = flow::create_doc(client, person, claim, async |file| {
+        client.send_document(chat, file).await
+    })
+    .await;
+    let (content, rows) = match sent {
+        Ok(()) => (CREATE_DOC_DONE.to_string(), Vec::new()),
+        Err(failure) => {
+            tracing::error!(
+                error = %failure.message,
+                retryable = failure.retryable,
+                "Telegram create_doc failed"
+            );
+            flow::create_doc_failure_reply(
+                &failure.message,
+                true,
+                failure.retryable,
+                claim.session_id,
+            )
+        }
+    };
+    replace(client, chat, pending, &content, &rows).await?;
+    Ok(())
+}

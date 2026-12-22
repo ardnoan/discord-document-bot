@@ -12,10 +12,10 @@
   <section class="box">
     <h2>Arti warna</h2>
     <ul class="legend" style="margin-top: 0;">
-      <li><span class="sw dl"></span><span><strong>unduh</strong>: ambil foto dari CDN Discord</span></li>
+      <li><span class="sw dl"></span><span><strong>unduh</strong>: ambil foto dari Discord atau Telegram</span></li>
       <li><span class="sw proc"></span><span><strong>proses</strong>: decode, ubah ukuran, kompres JPEG</span></li>
       <li><span class="sw render"></span><span><strong>render</strong>: compile PDF Typst atau susun DOCX</span></li>
-      <li><span class="sw up"></span><span><strong>kirim</strong>: unggah dokumen jadi ke Discord</span></li>
+      <li><span class="sw up"></span><span><strong>kirim</strong>: unggah dokumen jadi ke pembuatnya</span></li>
     </ul>
   </section>
 
@@ -43,7 +43,7 @@
                 <td>
                   <span class="who">{{ log.creator_name or log.creator_username or "Tanpa nama" }}</span>
                   {% if log.creator_name and log.creator_username %}<span class="muted">@{{ log.creator_username }}</span>{% endif %}
-                  <span class="who-sub">{{ log.discord_user_id }}</span>
+                  <span class="who-sub">{{ log.platform }} {{ log.platform_id }}</span>
                 </td>
                 <td>
                   <code>{{ log.doc_type_slug }}</code>

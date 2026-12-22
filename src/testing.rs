@@ -27,6 +27,7 @@ pub fn configure() -> ApplicationBuilder {
             ("BOOTSTRAP_ADMIN_DISCORD_ID", "809545341077946398"),
             ("ADMIN_PASSWORD", "test-admin-pw"),
             ("TRUSTED_PROXIES", ""),
+            ("TELEGRAM_BOT_TOKEN", ""),
         ])
         .refresh_database()
 }

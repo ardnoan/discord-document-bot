@@ -222,10 +222,7 @@ pub async fn check_access(settings: &BotSettings, user: &Person) -> Result<Optio
 pub async fn get_active_session(user_key: &str) -> Result<Option<DocSessionRow>> {
     let statuses = [STATUS_COLLECTING_FIELDS, STATUS_COLLECTING_PHOTOS];
     let row = db::table("doc_sessions")
-        .filter(
-            col("discord_user_id").eq(user_key)
-                & col("status").is_in(statuses),
-        )
+        .filter(col("discord_user_id").eq(user_key) & col("status").is_in(statuses))
         .order_by(col("id").desc())
         .first()
         .await?;
@@ -526,10 +523,7 @@ pub fn is_current_field(session: &DocSessionRow, field_key: &str) -> bool {
 }
 
 /// `expected_key` is the field named on the skip button; `None` for buttons sent before it was.
-pub async fn skip_current_field(
-    user_key: &str,
-    expected_key: Option<&str>,
-) -> Result<StepReply> {
+pub async fn skip_current_field(user_key: &str, expected_key: Option<&str>) -> Result<StepReply> {
     let Some(session) = get_active_session(user_key).await? else {
         return Ok(Err("Belum ada draft aktif.".into()));
     };
@@ -768,7 +762,10 @@ pub async fn build_status_prompt(user_key: &str) -> Result<(String, ButtonRows)>
             .iter()
             .filter(|p| p.section_key.as_deref() == Some(s.key.as_str()))
             .count();
-        msg.push_str(&format!("• {}: {} foto (min {})\n", s.label, c, s.min_photos));
+        msg.push_str(&format!(
+            "• {}: {} foto (min {})\n",
+            s.label, c, s.min_photos
+        ));
     }
 
     Ok((
@@ -784,10 +781,7 @@ pub async fn build_status_prompt(user_key: &str) -> Result<(String, ButtonRows)>
 pub async fn cancel_active_session(user_key: &str) -> Result<StepReply> {
     let statuses = [STATUS_COLLECTING_FIELDS, STATUS_COLLECTING_PHOTOS];
     let updated = db::table("doc_sessions")
-        .filter(
-            col("discord_user_id").eq(user_key)
-                & col("status").is_in(statuses),
-        )
+        .filter(col("discord_user_id").eq(user_key) & col("status").is_in(statuses))
         .update(values! {
             status: STATUS_CANCELLED,
             updated_at: laravel::now(),
@@ -999,13 +993,19 @@ pub enum Pressed {
 pub async fn press_button(user_key: &str, custom_id: &str) -> Result<Pressed> {
     if catalog::parse_choice_id(custom_id).is_some() {
         let step = start_session_for_choice(user_key, custom_id).await?;
-        return Ok(Pressed::Reply(step.ok_or_else(|| CHOICE_UNAVAILABLE.into())));
+        return Ok(Pressed::Reply(
+            step.ok_or_else(|| CHOICE_UNAVAILABLE.into()),
+        ));
     }
     if let Some(slug) = custom_id.strip_prefix("start_doc:") {
-        return Ok(Pressed::Reply(start_session_for_slug(user_key, slug).await?));
+        return Ok(Pressed::Reply(
+            start_session_for_slug(user_key, slug).await?,
+        ));
     }
     if let Some(field_key) = custom_id.strip_prefix("skip_field:") {
-        return Ok(Pressed::Reply(skip_current_field(user_key, Some(field_key)).await?));
+        return Ok(Pressed::Reply(
+            skip_current_field(user_key, Some(field_key)).await?,
+        ));
     }
     if let Some(id) = custom_id.strip_prefix(CREATE_DOC_RETRY_PREFIX) {
         // An id that can't be parsed matches no draft, so it gets the same notice.
@@ -1189,7 +1189,9 @@ mod tests {
     /// Busy slots and a render that takes too long both end like any other failure: the draft is
     /// collecting again and the message offers "Coba lagi".
     #[laravel::test(app = crate::testing::create)]
-    async fn render_timeouts_release_the_draft_for_a_retry(_app: laravel::Application) -> Result<()> {
+    async fn render_timeouts_release_the_draft_for_a_retry(
+        _app: laravel::Application,
+    ) -> Result<()> {
         use crate::services::render_limit::{self, RenderTimeouts};
         use std::time::Duration;
         let _serial = render_limit::SLOT_TESTS.lock().await;
@@ -1235,16 +1237,23 @@ mod tests {
         for (busy, timeouts, expected) in [
             (
                 true,
-                RenderTimeouts { slot: Duration::from_millis(50), render: long },
+                RenderTimeouts {
+                    slot: Duration::from_millis(50),
+                    render: long,
+                },
                 render_limit::SLOT_TIMEOUT_MESSAGE,
             ),
             (
                 false,
-                RenderTimeouts { slot: long, render: Duration::from_millis(100) },
+                RenderTimeouts {
+                    slot: long,
+                    render: Duration::from_millis(100),
+                },
                 render_limit::RENDER_TIMEOUT_MESSAGE,
             ),
         ] {
-            let slots: Vec<_> = std::iter::from_fn(|| busy.then(render_limit::try_acquire)?).collect();
+            let slots: Vec<_> =
+                std::iter::from_fn(|| busy.then(render_limit::try_acquire)?).collect();
             // A real render can finish within milliseconds in release builds, so slow it down.
             let result = render_limit::RENDER_DELAY
                 .scope(
@@ -1266,7 +1275,10 @@ mod tests {
             assert_eq!(status.as_deref(), Some(STATUS_COLLECTING_PHOTOS));
             let (content, rows) =
                 create_doc_failure_reply(&failure.message, true, failure.retryable, session_id);
-            assert!(content.contains(expected) && content.contains("Coba lagi"), "{content}");
+            assert!(
+                content.contains(expected) && content.contains("Coba lagi"),
+                "{content}"
+            );
             assert_eq!(rows[0][0].custom_id, format!("create_doc:{session_id}"));
 
             db::table("doc_sessions")
@@ -1277,7 +1289,9 @@ mod tests {
         render_limit::wait_until_idle().await;
 
         // The same draft renders once there is time and a slot.
-        let (doc, _) = generate_claimed(&source, &user, &claim).await.map_err(|f| lerr(f.message))?;
+        let (doc, _) = generate_claimed(&source, &user, &claim)
+            .await
+            .map_err(|f| lerr(f.message))?;
         assert!(doc.bytes.starts_with(b"%PDF"));
         Ok(())
     }
