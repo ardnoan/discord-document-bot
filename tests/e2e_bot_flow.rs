@@ -5045,3 +5045,28 @@ async fn a_public_guided_draft_stays_in_one_message(_app: Application) -> larave
     assert_ephemeral_notice("old form", &out.response);
     Ok(())
 }
+
+#[laravel::test]
+async fn every_page_links_icons_that_load_without_login(app: Application) {
+    let login = app.get("/admin/login").await;
+    let dashboard = app.get("/admin").with_session(admin_session()).await;
+    for page in [login, dashboard] {
+        page.assert_ok();
+        let html = page.text();
+        let links: Vec<&str> = html
+            .split("href=\"/icons/")
+            .skip(1)
+            .map(|rest| rest.split('"').next().unwrap())
+            .collect();
+        assert_eq!(links.len(), 4, "{links:?}");
+        for link in links {
+            let icon = app.get(&format!("/icons/{link}")).await;
+            icon.assert_ok();
+            let kind = if link.ends_with("svg") { "image/svg+xml" } else { "image/png" };
+            icon.assert_header("content-type", kind);
+        }
+    }
+    let icon = app.get("/favicon.ico").await;
+    icon.assert_ok();
+    icon.assert_header("content-type", "image/png");
+}
