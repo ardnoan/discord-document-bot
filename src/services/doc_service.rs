@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::time::Instant;
 
 use chrono::Utc;
@@ -9,7 +10,6 @@ use serde::{Deserialize, Serialize};
 use crate::domain::clock::wib_timestamp;
 use crate::domain::schema::{DocSchema, FilenameVars, OutputFormat};
 use crate::services::catalog;
-use crate::services::discord::DiscordClient;
 use crate::services::docx_gen::render_docx;
 use crate::services::image_proc::process_image;
 use crate::services::render_limit;
@@ -71,6 +71,11 @@ pub struct SessionPhotoRow {
     pub message_id: Option<String>,
     pub caption: Option<String>,
     pub sort_order: i32,
+}
+
+/// Downloads the photos of a draft from the platform they were sent on.
+pub trait PhotoSource: Sync {
+    fn fetch(&self, photo: &SessionPhotoRow) -> impl Future<Output = Result<Vec<u8>>> + Send;
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -153,7 +158,7 @@ fn to_kb(bytes: usize) -> i64 {
 /// per-stage timings (`db_load_ms`, `download_ms`, `process_ms`, `render_ms`).
 /// Call [`record_upload_timing`] after sending the file to Discord to complete `upload_ms` & `total_ms`.
 pub async fn generate_document_for_session(
-    dc: &DiscordClient,
+    source: &impl PhotoSource,
     session: &DocSessionRow,
     doc_type: &DocTypeRow,
     schema: &DocSchema,
@@ -217,13 +222,8 @@ pub async fn generate_document_for_session(
     let mut rendered_photos: Vec<RenderPhotoItem> = Vec::with_capacity(photo_rows.len());
     for (idx, row) in photo_rows.iter().enumerate() {
         let t_dl = Instant::now();
-        let raw = dc
-            .download_attachment(
-                &row.attachment_url,
-                row.channel_id.as_deref(),
-                row.message_id.as_deref(),
-                row.attachment_id.as_deref(),
-            )
+        let raw = source
+            .fetch(row)
             .await
             .map_err(|e| lerr(format!("Gagal mengunduh foto #{}: {e}", idx + 1)))?;
         let dl_ms = t_dl.elapsed().as_millis() as i64;

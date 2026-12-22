@@ -3,7 +3,8 @@ use laravel::db::{self, Transaction, col, values};
 use crate::config::services::BotSettings;
 use crate::domain::schema::PortableDocConfig;
 use crate::domain::session_machine::STATUS_GENERATING;
-use crate::services::bot_handler::{label_from_filename, resume_status};
+use crate::services::catalog::label_from_filename;
+use crate::services::flow::resume_status;
 use crate::services::doc_service::DocSessionRow;
 use crate::services::docx_gen::build_starter_docx;
 

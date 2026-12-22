@@ -4,12 +4,13 @@ use reqwest::multipart::{Form, Part};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::domain::platform::Platform;
+use crate::services::doc_service::{PhotoSource, SessionPhotoRow};
+use crate::services::flow::Person;
 use crate::services::stored_file::StoredFile;
+use crate::services::ui::{ButtonDef, ButtonStyle, SelectDef};
 
 pub const DISCORD_API_BASE: &str = "https://discord.com/api/v10";
-
-/// `StoredFile::platform` of files sent by this module.
-pub const FILE_PLATFORM: &str = "discord";
 
 // Interaction types
 pub const INTERACTION_PING: u8 = 1;
@@ -26,12 +27,6 @@ pub const CALLBACK_MODAL: u8 = 9;
 
 // Message flags
 pub const FLAG_EPHEMERAL: u64 = 1 << 6;
-
-// Button styles
-pub const BTN_PRIMARY: u8 = 1;
-pub const BTN_SECONDARY: u8 = 2;
-pub const BTN_SUCCESS: u8 = 3;
-pub const BTN_DANGER: u8 = 4;
 
 // Component types
 pub const COMPONENT_ACTION_ROW: u8 = 1;
@@ -93,6 +88,16 @@ pub struct DiscordUser {
 }
 
 impl DiscordUser {
+    /// This user for the platform-neutral flow.
+    pub fn person(&self) -> Person {
+        Person {
+            key: Platform::Discord.key(&self.id),
+            username: self.username.clone(),
+            full_name: self.full_name(),
+            display_name: self.display_name(),
+        }
+    }
+
     pub fn display_name(&self) -> String {
         if let Some(g) = &self.global_name {
             if !g.trim().is_empty() {
@@ -187,7 +192,7 @@ impl SentFile {
 
     pub fn into_stored(self, filename: &str, size: usize) -> StoredFile {
         StoredFile {
-            platform: FILE_PLATFORM.into(),
+            platform: Platform::Discord.as_str().into(),
             file_ref: json!(self),
             filename: filename.into(),
             size: size as i64,
@@ -279,44 +284,12 @@ impl DiscordInteraction {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct ButtonDef {
-    pub label: String,
-    pub custom_id: String,
-    pub style: u8,
-}
-
-impl ButtonDef {
-    pub fn primary(label: impl Into<String>, custom_id: impl Into<String>) -> Self {
-        Self {
-            label: label.into(),
-            custom_id: custom_id.into(),
-            style: BTN_PRIMARY,
-        }
-    }
-
-    pub fn secondary(label: impl Into<String>, custom_id: impl Into<String>) -> Self {
-        Self {
-            label: label.into(),
-            custom_id: custom_id.into(),
-            style: BTN_SECONDARY,
-        }
-    }
-
-    pub fn success(label: impl Into<String>, custom_id: impl Into<String>) -> Self {
-        Self {
-            label: label.into(),
-            custom_id: custom_id.into(),
-            style: BTN_SUCCESS,
-        }
-    }
-
-    pub fn danger(label: impl Into<String>, custom_id: impl Into<String>) -> Self {
-        Self {
-            label: label.into(),
-            custom_id: custom_id.into(),
-            style: BTN_DANGER,
-        }
+fn button_style(style: ButtonStyle) -> u8 {
+    match style {
+        ButtonStyle::Primary => 1,
+        ButtonStyle::Secondary => 2,
+        ButtonStyle::Success => 3,
+        ButtonStyle::Danger => 4,
     }
 }
 
@@ -333,7 +306,7 @@ pub fn build_components(rows: &[Vec<ButtonDef>]) -> Value {
                 .map(|b| {
                     json!({
                         "type": 2,
-                        "style": b.style,
+                        "style": button_style(b.style),
                         "label": truncate_str(&b.label, 80),
                         "custom_id": truncate_str(&b.custom_id, 100),
                     })
@@ -374,14 +347,6 @@ pub fn update_message_response(content: &str, rows: &[Vec<ButtonDef>]) -> Value 
             "components": build_components(rows),
         },
     })
-}
-
-/// One string select menu: `options` are `(label, value)` pairs.
-#[derive(Debug, Clone)]
-pub struct SelectDef {
-    pub custom_id: String,
-    pub placeholder: String,
-    pub options: Vec<(String, String)>,
 }
 
 /// A string select in its own action row, within Discord's limits (25 options, 100-char
@@ -606,6 +571,18 @@ pub enum GatewayInfoError {
     /// Discord rejects the bot token.
     Unauthorized,
     Unavailable(String),
+}
+
+impl PhotoSource for DiscordClient {
+    async fn fetch(&self, photo: &SessionPhotoRow) -> Result<Vec<u8>> {
+        self.download_attachment(
+            &photo.attachment_url,
+            photo.channel_id.as_deref(),
+            photo.message_id.as_deref(),
+            photo.attachment_id.as_deref(),
+        )
+        .await
+    }
 }
 
 impl DiscordClient {

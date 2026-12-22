@@ -1,18 +1,15 @@
-use std::collections::HashMap;
-use std::future::Future;
 use std::ops::RangeInclusive;
-use std::panic::AssertUnwindSafe;
 use std::time::{Duration, Instant};
 
-use futures_util::{FutureExt, SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
-use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
 use crate::config::services::BotSettings;
+use crate::services::background::{MESSAGE_TURN, PANIC_RESTART_WAIT, UserQueue, restart_after_panic};
 use crate::services::bot_handler;
 use crate::services::discord::{
     DiscordClient, DiscordInteraction, DiscordMessage, GatewayInfoError, SessionStartLimit,
@@ -43,12 +40,6 @@ const MAX_SESSION_RECONNECTS: usize = 8;
 /// Pace of the attempts after a fatal cause in `serve`, and of the ERROR about it.
 const FATAL_RETRY: Duration = Duration::from_secs(5 * 60);
 const FATAL_LOG_INTERVAL: Duration = Duration::from_secs(60 * 60);
-
-/// Wait before the Gateway loop is started again after a panic.
-const PANIC_RESTART_WAIT: Duration = Duration::from_secs(60);
-
-/// How long one message may hold up the next ones of the same user.
-const MESSAGE_TURN: Duration = Duration::from_secs(60);
 
 const TOKEN_REJECTED: &str = "DISCORD_BOT_TOKEN salah atau sudah di-reset. Salin token baru dari tab Bot di Discord Developer Portal, lalu jalankan ulang bot.";
 
@@ -110,7 +101,7 @@ pub async fn run_gateway_loop(settings: BotSettings) -> laravel::Error {
 /// [`run_gateway_loop`] for the web server: never gives up, since nobody would start it again.
 pub async fn serve_gateway(settings: BotSettings) {
     let run = || run_with_policy(settings.clone(), OnFatal::RetryEvery(FATAL_RETRY));
-    let _ = restart_after_panic(run, PANIC_RESTART_WAIT).await;
+    let _ = restart_after_panic("Gateway Discord", run, PANIC_RESTART_WAIT).await;
 }
 
 async fn run_with_policy(settings: BotSettings, on_fatal: OnFatal) -> laravel::Error {
@@ -120,21 +111,6 @@ async fn run_with_policy(settings: BotSettings, on_fatal: OnFatal) -> laravel::E
         ..GatewayOptions::default()
     };
     run_gateway_loop_with(dc, settings, options).await
-}
-
-/// Runs `start` until it returns, again after `wait` each time it panics.
-async fn restart_after_panic<F: Future>(start: impl Fn() -> F, wait: Duration) -> F::Output {
-    loop {
-        // Every run starts from scratch, so nothing half-changed is seen again.
-        if let Ok(output) = AssertUnwindSafe(start()).catch_unwind().await {
-            return output;
-        }
-        tracing::error!(
-            wait_seconds = wait.as_secs(),
-            "Gateway Discord berhenti karena kesalahan internal (panic), dijalankan lagi sebentar lagi"
-        );
-        tokio::time::sleep(wait).await;
-    }
 }
 
 /// [`run_gateway_loop`] with another client and other waits. For tests only.
@@ -156,7 +132,7 @@ pub async fn run_gateway_loop_with(
         online_since: None,
         offline_since: None,
         fatal_logged: None,
-        messages: MessageQueue::default(),
+        messages: UserQueue::default(),
     };
     loop {
         let ended = gateway.run_connection().await;
@@ -280,7 +256,7 @@ struct Gateway {
     offline_since: Option<Instant>,
     /// The last fatal cause logged as ERROR, and when.
     fatal_logged: Option<(&'static str, Instant)>,
-    messages: MessageQueue,
+    messages: UserQueue,
 }
 
 impl Gateway {
@@ -696,43 +672,11 @@ async fn close(socket: &mut Socket, limit: Duration) {
     let _ = tokio::time::timeout(limit, socket.send(Message::Close(Some(frame)))).await;
 }
 
-/// Handles the messages of each user one after another. A replay delivers them all at once, and
-/// each builds on the one before: an answer goes to the next open field, a document takes the
-/// photos saved so far.
-#[derive(Default)]
-struct MessageQueue {
-    /// The newest turn of each user; it ends after all turns before it.
-    last_turns: HashMap<String, JoinHandle<()>>,
-}
-
-impl MessageQueue {
-    /// Runs `work` in the background after the earlier messages of `user`. Work that takes
-    /// longer than `turn` goes on, but no longer holds up the next message.
-    fn push(
-        &mut self,
-        user: String,
-        turn: Duration,
-        work: impl Future<Output = ()> + Send + 'static,
-    ) {
-        self.last_turns.retain(|_, turn| !turn.is_finished());
-        let previous = self.last_turns.remove(&user);
-        let this_turn = laravel::task::spawn(async move {
-            if let Some(previous) = previous {
-                let _ = previous.await;
-            }
-            // In a task of its own, so a panic ends neither this turn's order nor the next turn.
-            let work = laravel::task::spawn(work);
-            let _ = tokio::time::timeout(turn, work).await;
-        });
-        self.last_turns.insert(user, this_turn);
-    }
-}
-
 /// Starts handling one event in the background.
 fn handle_event(
     dc: &DiscordClient,
     settings: &BotSettings,
-    messages: &mut MessageQueue,
+    messages: &mut UserQueue,
     event: &str,
     data: &Value,
 ) {
@@ -795,8 +739,6 @@ fn handle_event(
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use tokio::sync::mpsc;
 
     use super::*;
 
@@ -878,65 +820,7 @@ mod tests {
             assert!(run == 3, "panic of run {run}, part of the test");
             run
         };
-        assert_eq!(restart_after_panic(run, Duration::from_millis(1)).await, 3);
-    }
-
-    /// Queues work for `user` that reports `name` when it is done.
-    fn push(
-        queue: &mut MessageQueue,
-        done: &mpsc::UnboundedSender<&'static str>,
-        user: &str,
-        name: &'static str,
-        work: impl Future<Output = ()> + Send + 'static,
-    ) {
-        let done = done.clone();
-        queue.push(user.into(), Duration::from_millis(300), async move {
-            work.await;
-            let _ = done.send(name);
-        });
-    }
-
-    #[laravel::test(app = crate::testing::create)]
-    async fn messages_of_one_user_take_turns() {
-        let mut queue = MessageQueue::default();
-        let (done, mut finished) = mpsc::unbounded_channel();
-        push(
-            &mut queue,
-            &done,
-            "a",
-            "a slow",
-            tokio::time::sleep(Duration::from_millis(100)),
-        );
-        push(&mut queue, &done, "a", "a panics", async {
-            panic!("part of the test")
-        });
-        push(&mut queue, &done, "a", "a after the panic", async {});
-        push(&mut queue, &done, "b", "b", async {});
-        // Another user doesn't wait; the panicking message never finishes.
-        for expected in ["b", "a slow", "a after the panic"] {
-            assert_eq!(finished.recv().await, Some(expected));
-        }
-
-        // Work that never ends holds up the others only for its turn, and they keep their order.
-        push(&mut queue, &done, "a", "a stuck", std::future::pending());
-        push(
-            &mut queue,
-            &done,
-            "a",
-            "a slow",
-            tokio::time::sleep(Duration::from_millis(50)),
-        );
-        push(&mut queue, &done, "a", "a last", async {});
-        for expected in ["a slow", "a last"] {
-            assert_eq!(finished.recv().await, Some(expected));
-        }
-
-        // Finished turns are forgotten.
-        for turn in queue.last_turns.values_mut() {
-            let _ = turn.await;
-        }
-        push(&mut queue, &done, "c", "c", async {});
-        assert_eq!(queue.last_turns.keys().collect::<Vec<_>>(), ["c"]);
+        assert_eq!(restart_after_panic("test", run, Duration::from_millis(1)).await, 3);
     }
 
     #[test]
