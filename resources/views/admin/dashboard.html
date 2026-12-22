@@ -5,7 +5,7 @@
   <div class="page-head">
     <div>
       <h1 class="page-title">Dashboard</h1>
-      <p class="page-sub">Ringkasan bot dokumen Discord: tipe dokumen, whitelist, dan dokumen yang sudah dibuat.</p>
+      <p class="page-sub">Ringkasan bot dokumen: tipe dokumen, whitelist, dan dokumen yang sudah dibuat.</p>
     </div>
     <div class="row">
       <a class="btn secondary" href="/admin/users">Kelola whitelist</a>
@@ -22,7 +22,7 @@
     <div class="box stat">
       <p class="stat-lbl">User whitelist</p>
       <p class="stat-val">{{ user_count }}</p>
-      <p class="stat-meta">akun Discord terdaftar</p>
+      <p class="stat-meta">akun terdaftar</p>
     </div>
     <div class="box stat">
       <p class="stat-lbl">Dokumen dibuat</p>
@@ -67,7 +67,7 @@
           <li><span class="sw dl"></span>Unduh foto: {{ avg_download_ms }} ms ({{ pct_avg_download }}%)</li>
           <li><span class="sw proc"></span>Proses gambar: {{ avg_process_ms }} ms ({{ pct_avg_process }}%)</li>
           <li><span class="sw render"></span>Render dokumen: {{ avg_render_ms }} ms ({{ pct_avg_render }}%)</li>
-          <li><span class="sw up"></span>Kirim ke Discord: {{ avg_upload_ms }} ms ({{ pct_avg_upload }}%)</li>
+          <li><span class="sw up"></span>Kirim dokumen: {{ avg_upload_ms }} ms ({{ pct_avg_upload }}%)</li>
         </ul>
       {% else %}
         <p class="muted">Belum ada data waktu. Bar ini muncul setelah dokumen pertama dibuat.</p>
@@ -111,7 +111,7 @@
     <div class="box-head">
       <div>
         <h2>Dokumen terbaru</h2>
-        <p class="muted">Nama pembuat diambil dari whitelist lewat Discord ID.</p>
+        <p class="muted">Nama pembuat diambil dari whitelist lewat ID akunnya.</p>
       </div>
       <a class="btn small line" href="/admin/logs">Lihat semua log</a>
     </div>
