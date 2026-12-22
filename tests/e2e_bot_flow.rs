@@ -13,6 +13,11 @@ use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use serde_json::{Value, json};
 
+#[path = "support/fake_discord.rs"]
+mod fake_discord;
+
+use fake_discord::FakeDiscord;
+
 fn sign_discord_body(ts: &str, body: &[u8]) -> String {
     let signing_key = SigningKey::from_bytes(&app::testing::TEST_DISCORD_SECRET_KEY);
     let mut msg = Vec::with_capacity(ts.len() + body.len());
@@ -1818,13 +1823,17 @@ async fn create_doc_button_replaces_message_and_defers(app: Application) -> lara
 
 /// `/upload` of one photo for the admin's active draft.
 async fn upload_one_photo(app: &Application) {
+    upload_photo(app, "https://cdn.example.invalid/1.png").await;
+}
+
+async fn upload_photo(app: &Application, url: &str) {
     let upload = admin_interaction(
         2,
         json!({
             "name": "upload",
             "options": [{ "name": "foto1", "type": 11, "value": "a1" }],
             "resolved": { "attachments": {
-                "a1": { "id": "a1", "filename": "1.png", "url": "https://cdn.example.invalid/1.png", "content_type": "image/png" }
+                "a1": { "id": "a1", "filename": "1.png", "url": url, "content_type": "image/png" }
             } }
         }),
     );
@@ -4266,4 +4275,178 @@ mod preview_limits {
             }
         }
     }
+}
+
+// ==================== Create Doc against a fake Discord server ====================
+
+const APP_ID: &str = "1583642823926882326";
+/// `@original` of the interactions built by `admin_interaction`.
+const ORIGINAL: &str = "/webhooks/1583642823926882326/tok_menu/messages/@original";
+/// Followups of the same interactions.
+const FOLLOWUP: &str = "/webhooks/1583642823926882326/tok_menu";
+const CREATE_DOC_DONE: &str = "Dokumen selesai ✓ — file dikirim di bawah.";
+
+fn fake_client(discord: &FakeDiscord) -> app::services::discord::DiscordClient {
+    app::services::discord::DiscordClient::with_api_base(
+        "test-bot-token".into(),
+        APP_ID.into(),
+        discord.base(),
+    )
+}
+
+/// A D2P draft with one photo served by `discord`, ready for Create Doc.
+async fn draft_with_photo(app: &Application, discord: &FakeDiscord) -> laravel::Result<i64> {
+    post_signed_interaction(app, &click("start_doc:d2p"))
+        .await
+        .assert_ok();
+    upload_photo(app, &discord.photo_url()).await;
+    Ok(latest_session().await?.id)
+}
+
+/// Send one interaction and run its Create Doc job to the end.
+async fn run_create_doc(discord: &FakeDiscord, payload: Value) -> laravel::Result<()> {
+    let out = handle_direct(payload).await?;
+    let job = out
+        .deferred
+        .unwrap_or_else(|| panic!("no job: {}", out.response));
+    bot_handler::run_deferred_job(&fake_client(discord), job).await;
+    Ok(())
+}
+
+fn methods_and_paths(requests: &[fake_discord::Recorded]) -> Vec<(&str, &str)> {
+    requests
+        .iter()
+        .map(|r| (r.method.as_str(), r.path.as_str()))
+        .collect()
+}
+
+/// The request posted the finished PDF publicly.
+fn assert_public_pdf(request: &fake_discord::Recorded) {
+    let payload = request.payload();
+    assert_eq!(payload["flags"].as_u64().unwrap_or(0) & 64, 0, "{payload}");
+    assert!(
+        payload["content"].as_str().unwrap().contains("selesai!"),
+        "{payload}"
+    );
+    let (filename, bytes) = request.file().expect("an uploaded file");
+    assert!(filename.ends_with(".pdf"), "{filename}");
+    assert!(bytes.starts_with(b"%PDF"));
+}
+
+#[laravel::test]
+async fn create_doc_button_delivers_public_file_end_to_end(
+    app: Application,
+) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let discord = FakeDiscord::start();
+    let draft = draft_with_photo(&app, &discord).await?;
+
+    run_create_doc(&discord, click("create_doc")).await?;
+
+    let requests = discord.api_requests();
+    assert_eq!(
+        methods_and_paths(&requests),
+        [("POST", FOLLOWUP), ("PATCH", ORIGINAL)]
+    );
+    assert_public_pdf(&requests[0]);
+    assert_eq!(requests[1].payload()["content"], CREATE_DOC_DONE);
+    assert_eq!(requests[1].payload()["components"], json!([]));
+    assert_eq!(session_status(draft).await?, "completed");
+    Ok(())
+}
+
+#[laravel::test]
+async fn create_doc_upload_failure_offers_retry_end_to_end(
+    app: Application,
+) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let discord = FakeDiscord::start();
+    let draft = draft_with_photo(&app, &discord).await?;
+    let before = session_status(draft).await?;
+
+    discord.reply_next("POST", FOLLOWUP, 500, r#"{"message":"rusak"}"#);
+    run_create_doc(&discord, click("create_doc")).await?;
+
+    assert_eq!(session_status(draft).await?, before);
+    let requests = discord.api_requests();
+    assert_eq!(
+        methods_and_paths(&requests),
+        [("POST", FOLLOWUP), ("PATCH", ORIGINAL)]
+    );
+    let failed = requests[1].payload();
+    assert!(
+        failed["content"]
+            .as_str()
+            .unwrap()
+            .contains("Gagal membuat dokumen"),
+        "{failed}"
+    );
+    let retry = failed["components"][0]["components"][0]["custom_id"]
+        .as_str()
+        .expect("retry button");
+    assert_eq!(retry, format!("create_doc:{draft}"));
+
+    // Pressing that button delivers the same draft.
+    discord.clear();
+    run_create_doc(&discord, click(retry)).await?;
+    let requests = discord.api_requests();
+    assert_eq!(
+        methods_and_paths(&requests),
+        [("POST", FOLLOWUP), ("PATCH", ORIGINAL)]
+    );
+    assert_public_pdf(&requests[0]);
+    assert_eq!(requests[1].payload()["content"], CREATE_DOC_DONE);
+    assert_eq!(session_status(draft).await?, "completed");
+    Ok(())
+}
+
+/// `!create_doc` typed by the admin in channel 555666777.
+async fn gateway_create_doc(discord: &FakeDiscord) -> laravel::Result<()> {
+    let settings = laravel::config()
+        .section::<app::config::services::BotSettings>()
+        .clone();
+    let message = serde_json::from_value(json!({
+        "id": "31",
+        "channel_id": "555666777",
+        "author": { "id": ADMIN_KEY, "username": "ardnoan" },
+        "content": "!create_doc"
+    }))
+    .unwrap();
+    bot_handler::handle_gateway_message(&fake_client(discord), &settings, message).await
+}
+
+#[laravel::test]
+async fn slash_and_gateway_create_doc_deliver_end_to_end(app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let discord = FakeDiscord::start();
+
+    // `/create_doc`: the public deferred reply itself gets the file.
+    let draft = draft_with_photo(&app, &discord).await?;
+    run_create_doc(
+        &discord,
+        admin_interaction(2, json!({ "name": "create_doc" })),
+    )
+    .await?;
+    let requests = discord.api_requests();
+    assert_eq!(methods_and_paths(&requests), [("PATCH", ORIGINAL)]);
+    assert_public_pdf(&requests[0]);
+    assert_eq!(session_status(draft).await?, "completed");
+
+    // `!create_doc`: a notice, then the file, both as channel messages from the bot.
+    const CHANNEL: &str = "/channels/555666777/messages";
+    discord.clear();
+    let draft = draft_with_photo(&app, &discord).await?;
+    gateway_create_doc(&discord).await?;
+    let requests = discord.api_requests();
+    assert_eq!(
+        methods_and_paths(&requests),
+        [("POST", CHANNEL), ("POST", CHANNEL)]
+    );
+    for request in &requests {
+        assert_eq!(request.authorization.as_deref(), Some("Bot test-bot-token"));
+    }
+    assert!(requests[0].file().is_none());
+    assert_public_pdf(&requests[1]);
+    assert_eq!(session_status(draft).await?, "completed");
+    Ok(())
 }

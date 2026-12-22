@@ -73,6 +73,7 @@ pub fn verify_discord_signature(
 #[derive(Debug, Clone)]
 pub struct DiscordClient {
     http: reqwest::Client,
+    api_base: String,
     token: String,
     application_id: String,
 }
@@ -487,12 +488,20 @@ pub fn slash_commands_definition() -> Value {
 
 impl DiscordClient {
     pub fn new(token: String, application_id: String) -> Self {
+        Self::with_api_base(token, application_id, DISCORD_API_BASE.into())
+    }
+
+    /// A client that talks to another server than Discord. For tests only: production uses
+    /// [`Self::new`], and no setting can change the address the bot token is sent to.
+    #[doc(hidden)]
+    pub fn with_api_base(token: String, application_id: String, api_base: String) -> Self {
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(60))
             .build()
             .expect("build reqwest client");
         Self {
             http,
+            api_base,
             token,
             application_id,
         }
@@ -500,6 +509,10 @@ impl DiscordClient {
 
     pub fn is_configured(&self) -> bool {
         !self.token.trim().is_empty()
+    }
+
+    fn api_url(&self, path: impl std::fmt::Display) -> String {
+        format!("{}{path}", self.api_base)
     }
 
     fn auth_header(&self) -> String {
@@ -513,9 +526,9 @@ impl DiscordClient {
         interaction_token: &str,
         payload: Value,
     ) -> Result<()> {
-        let url = format!(
-            "{DISCORD_API_BASE}/interactions/{interaction_id}/{interaction_token}/callback"
-        );
+        let url = self.api_url(format_args!(
+            "/interactions/{interaction_id}/{interaction_token}/callback"
+        ));
         let resp = self
             .http
             .post(&url)
@@ -541,9 +554,9 @@ impl DiscordClient {
         content: &str,
         rows: &[Vec<ButtonDef>],
     ) -> Result<Value> {
-        let url = format!(
-            "{DISCORD_API_BASE}/webhooks/{app_id}/{interaction_token}/messages/@original"
-        );
+        let url = self.api_url(format_args!(
+            "/webhooks/{app_id}/{interaction_token}/messages/@original"
+        ));
         let mut payload = json!({ "content": truncate_str(content, 1950) });
         payload["components"] = if rows.is_empty() {
             json!([])
@@ -577,9 +590,9 @@ impl DiscordClient {
         mime_type: &str,
         bytes: Vec<u8>,
     ) -> Result<()> {
-        let url = format!(
-            "{DISCORD_API_BASE}/webhooks/{app_id}/{interaction_token}/messages/@original"
-        );
+        let url = self.api_url(format_args!(
+            "/webhooks/{app_id}/{interaction_token}/messages/@original"
+        ));
         let payload = json!({
             "content": truncate_str(content, 1950),
             "components": [],
@@ -620,7 +633,7 @@ impl DiscordClient {
         mime_type: &str,
         bytes: Vec<u8>,
     ) -> Result<()> {
-        let url = format!("{DISCORD_API_BASE}/webhooks/{app_id}/{interaction_token}");
+        let url = self.api_url(format_args!("/webhooks/{app_id}/{interaction_token}"));
         let file_part = Part::bytes(bytes)
             .file_name(filename.to_string())
             .mime_str(mime_type)
@@ -676,7 +689,7 @@ impl DiscordClient {
     }
 
     async fn post_channel_message(&self, channel_id: &str, payload: &Value) -> Result<Value> {
-        let url = format!("{DISCORD_API_BASE}/channels/{channel_id}/messages");
+        let url = self.api_url(format_args!("/channels/{channel_id}/messages"));
         let resp = self
             .http
             .post(&url)
@@ -704,7 +717,7 @@ impl DiscordClient {
         mime_type: &str,
         bytes: Vec<u8>,
     ) -> Result<()> {
-        let url = format!("{DISCORD_API_BASE}/channels/{channel_id}/messages");
+        let url = self.api_url(format_args!("/channels/{channel_id}/messages"));
         let payload = followup_file_payload(content);
         let file_part = Part::bytes(bytes)
             .file_name(filename.to_string())
@@ -784,7 +797,7 @@ impl DiscordClient {
         message_id: &str,
         attachment_id: &str,
     ) -> Result<String> {
-        let url = format!("{DISCORD_API_BASE}/channels/{channel_id}/messages/{message_id}");
+        let url = self.api_url(format_args!("/channels/{channel_id}/messages/{message_id}"));
         let resp = self
             .http
             .get(&url)
@@ -804,7 +817,7 @@ impl DiscordClient {
 
     /// Fetch the Gateway WebSocket URL from Discord (`GET /gateway/bot`).
     pub async fn get_gateway_url(&self) -> Result<String> {
-        let url = format!("{DISCORD_API_BASE}/gateway/bot");
+        let url = self.api_url("/gateway/bot");
         let resp = self
             .http
             .get(&url)
@@ -827,14 +840,14 @@ impl DiscordClient {
             return Err(dc_err("DISCORD_APPLICATION_ID belum diset di .env"));
         }
         let url = match guild_id.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(gid) => format!(
-                "{DISCORD_API_BASE}/applications/{}/guilds/{gid}/commands",
+            Some(gid) => self.api_url(format_args!(
+                "/applications/{}/guilds/{gid}/commands",
                 self.application_id.trim()
-            ),
-            None => format!(
-                "{DISCORD_API_BASE}/applications/{}/commands",
+            )),
+            None => self.api_url(format_args!(
+                "/applications/{}/commands",
                 self.application_id.trim()
-            ),
+            )),
         };
         let cmds = slash_commands_definition();
         let resp = self
