@@ -25,6 +25,12 @@ pub fn initial_step(input_mode: InputMode, schema: &DocSchema) -> (&'static str,
     }
 }
 
+/// Whether the draft can go on without an answer: `field_key` and every field after it are optional.
+pub fn rest_is_optional(schema: &DocSchema, field_key: &str) -> bool {
+    let mut rest = schema.fields.iter().skip_while(|f| f.key != field_key).peekable();
+    rest.peek().is_some() && rest.all(|f| !f.required)
+}
+
 /// The collecting status a draft on step `current_step_key` belongs in: fields while that step
 /// is one of the schema's fields, photos otherwise (also when the schema can't be read).
 pub fn collecting_status_for_step(

@@ -279,7 +279,12 @@ pub async fn current_drafts(user_key: &str) -> Result<(Option<DocSessionRow>, bo
 
 /// `/start` text plus a select menu of every active (version, template) choice; no menu when
 /// there is nothing to choose.
-pub async fn build_start_prompt(user_key: &str) -> Result<(String, Option<SelectDef>)> {
+///
+/// With a single choice and no open draft there is nothing to choose, so the draft starts right
+/// away and its first step (text and buttons) is returned instead of a menu.
+pub async fn build_start_prompt(
+    user_key: &str,
+) -> Result<(String, Option<SelectDef>, ButtonRows)> {
     let (choices, draft) = tokio::try_join!(catalog::list_choices(), get_active_session(user_key))?;
     if choices.is_empty() {
         let text = match Platform::of(user_key) {
@@ -288,7 +293,12 @@ pub async fn build_start_prompt(user_key: &str) -> Result<(String, Option<Select
             }
             Platform::Telegram => pick("There is no active document type yet. Contact an admin.", "Belum ada tipe dokumen aktif. Hubungi admin."),
         };
-        return Ok((text.into(), None));
+        return Ok((text.into(), None, Vec::new()));
+    }
+    if let ([only], None) = (choices.as_slice(), &draft) {
+        if let Some((content, rows)) = start_session_for_choice(user_key, &only.id).await? {
+            return Ok((content, None, rows));
+        }
     }
 
     let select = SelectDef {
@@ -305,7 +315,7 @@ pub async fn build_start_prompt(user_key: &str) -> Result<(String, Option<Select
             pick("\n\n*(You still have an active draft — see `/status` or `/create_doc`. Choosing a new type replaces the old draft.)*", "\n\n*(Anda masih memiliki draft aktif — cek `/status` atau `/create_doc`. Memilih tipe baru akan mengganti draft lama.)*"),
         );
     }
-    Ok((text, Some(select)))
+    Ok((text, Some(select), Vec::new()))
 }
 
 /// Old `start_doc:<slug>` button: start a draft on that version without pinning a template, so
@@ -420,6 +430,9 @@ pub fn render_step_prompt(
                     if !ph.trim().is_empty() {
                         msg.push_str(&format!("\n{ph}"));
                     }
+                }
+                if session_machine::rest_is_optional(schema, key) {
+                    msg.push_str(pick("\nYou can also send the photos right away.", "\nBoleh juga langsung kirim fotonya."));
                 }
                 let mut row1 = Vec::new();
                 match platform {
@@ -552,15 +565,34 @@ pub async fn submit_field_value(
     let fields_json = serde_json::to_string(&fields).map_err(lerr)?;
 
     let (next_status, next_step) = session_machine::advance_after_field(&schema, &current_key);
-    db::table("doc_sessions")
-        .filter(col("id").eq(session.id))
-        .update(values! {
-            fields_data: fields_json,
-            status: next_status,
-            current_step_key: next_step.clone(),
-            updated_at: laravel::now(),
-        })
-        .await?;
+    let save = async {
+        db::table("doc_sessions")
+            .filter(col("id").eq(session.id))
+            .update(values! {
+                fields_data: fields_json,
+                status: next_status,
+                current_step_key: next_step.clone(),
+                updated_at: laravel::now(),
+            })
+            .await
+    };
+    let count = async {
+        db::table("session_photos")
+            .filter(col("session_id").eq(session.id))
+            .count()
+            .await
+    };
+    let (_, photos) = tokio::try_join!(save, count)?;
+    // The photos came first and this was the last question: only Create Doc is left.
+    if photos > 0 && next_status == STATUS_COLLECTING_PHOTOS && next_step.is_none() {
+        return Ok(Ok((
+            tr!("Saved. The draft has **{photos}** photo(s). Send more or click **Create Doc**.", "Tersimpan. Draft berisi **{photos}** foto. Kirim lagi atau klik **Create Doc**."),
+            vec![vec![
+                ButtonDef::success("Create Doc", "create_doc"),
+                ButtonDef::danger(pick("Cancel", "Batalkan"), "cancel_doc"),
+            ]],
+        )));
+    }
 
     let title = session_title(&doc_type, session.template_id).await?;
     Ok(Ok(render_step_prompt(
@@ -800,6 +832,19 @@ pub async fn save_photos(
         )
     } else {
         pick("Send more or click **Create Doc**.", "Kirim lagi atau klik **Create Doc**.").into()
+    };
+    // Still waiting for an optional field: it can be typed now as well.
+    let open_field = session
+        .current_step_key
+        .as_deref()
+        .filter(|key| {
+            session.status == STATUS_COLLECTING_FIELDS
+                && session_machine::rest_is_optional(&schema, key)
+        })
+        .and_then(|key| schema.find_field(key));
+    let next = match open_field {
+        Some(field) => tr!("{next}\nOptional, type it in the chat: **{}**.", "{next}\nOpsional, ketik di chat: **{}**.", field.label),
+        None => next,
     };
     Ok((
         tr!("{saved} photo(s) saved{sec_label} (draft total: **{total_now}**). {next}", "{saved} foto tersimpan{sec_label} (total draft: **{total_now}** foto). {next}"),

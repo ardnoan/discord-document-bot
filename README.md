@@ -136,6 +136,15 @@ Bawaannya bahasa Inggris. Atur `DEFAULT_LANGUAGE=id` di Environment kalau bawaan
 - **Bot:** setiap user memilih sendiri lewat `/language` (di chat Discord bisa juga `!language`). Pilihan disimpan bersama data whitelist-nya.
 - Isi dokumen, label isian, dan nama placeholder tidak diterjemahkan; semuanya mengikuti template.
 
+## Nama File Dokumen
+
+Atur di `/admin` → buka tipe dokumen → panel **Nama file**. Contoh hasilnya langsung berubah saat pola diketik; klik placeholder untuk menyisipkannya.
+
+- **Capture D2P (v3)** memakai `Capture D2P {tanggal} {aplikasi}`. Alurnya `/start`, kirim foto, **Create Doc**. Nama aplikasi, module, dan direktori boleh diketik (sebelum atau sesudah foto) atau dilewati: `Capture D2P 22-12-2026 Billing Payment src-payment.pdf` atau `Capture D2P 22-12-2026.pdf`.
+- D2P v1 dan v2 memakai `Capture D2P {tanggal}`.
+- Spasi dipertahankan kalau polanya memakai spasi. Karakter selain huruf, angka, `-`, dan `_` diganti `-`.
+- Kalau hanya ada satu dokumen aktif, `/start` langsung memulainya tanpa menu.
+
 ## Custom Template Tanpa Coding
 
 - **Word (`.docx`):** Download `d2p_starter.docx` dari `/admin`, edit di Microsoft Word / Google Docs dengan placeholder `{{doc_name}}`, `{{generated_at}}`, `{{generated_by}}`, `{{project_name}}`, serta loop `{{#photos}} ... {{index}} {{caption}} [1 gambar dummy] {{/photos}}` atau `{{#section:pre_check}} ... {{/section:pre_check}}`. Upload kembali lewat `/admin` atau `/admin_upload_template`.

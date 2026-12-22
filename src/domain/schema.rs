@@ -353,34 +353,64 @@ impl DocSchema {
                 .to_string()
         });
 
-        // Nama utama dan nama cadangan lewat sanitasi yang sama: slug bisa belum tervalidasi
-        // (misalnya dari adaptor platform lain).
-        let re_dash = Regex::new(r"-+").expect("valid regex");
-        let clean = |raw: &str| -> String {
-            let sanitized: String = raw
-                .chars()
-                .map(|c| {
-                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                        c
-                    } else {
-                        '-'
-                    }
-                })
-                .collect();
-            let collapsed = re_dash.replace_all(&sanitized, "-");
-            let trimmed = collapsed.trim_matches('-');
-            // Semua karakter ASCII di sini, jadi potong per byte aman.
-            trimmed[..trimmed.len().min(80)]
-                .trim_end_matches(['-', '_'])
-                .to_string()
-        };
-        let base = clean(&out);
+        // Pola yang ditulis dengan spasi menghasilkan nama dengan spasi ("Capture D2P 22-12-2026");
+        // pola lama tanpa spasi tetap memakai "-". Nama utama dan cadangan lewat sanitasi yang sama:
+        // slug bisa belum tervalidasi (misalnya dari adaptor platform lain).
+        let base = clean_filename(&out, tpl.trim().contains(' '));
         let final_base = if base.is_empty() {
-            clean(&format!("{}-{date_str}", vars.slug))
+            clean_filename(&format!("{}-{date_str}", vars.slug), false)
         } else {
             base
         };
         format!("{final_base}.{ext}")
+    }
+}
+
+/// Longest file name without its extension.
+pub const MAX_FILENAME_CHARS: usize = 120;
+
+/// `raw` with only letters, digits, `-`, `_` and (with `spaces`) single spaces. Separators left
+/// around an empty placeholder disappear. `filename_js.html` does the same for the live example.
+fn clean_filename(raw: &str, spaces: bool) -> String {
+    let safe: String = raw
+        .chars()
+        .map(|c| match c {
+            c if c.is_ascii_alphanumeric() || c == '-' || c == '_' => c,
+            c if spaces && c.is_whitespace() => ' ',
+            _ => '-',
+        })
+        .collect();
+    let dashes = Regex::new(r"-+").expect("valid regex");
+    let safe = dashes.replace_all(&safe, "-");
+    let mut words: Vec<&str> = Vec::new();
+    for word in safe.split(' ') {
+        // A lone "-" separates parts; one next to nothing, or to another "-", has lost its part.
+        let word = if word == "-" { word } else { word.trim_matches('-') };
+        let lost = word == "-" && words.last().is_none_or(|last| *last == "-");
+        if !word.is_empty() && !lost {
+            words.push(word);
+        }
+    }
+    if words.last() == Some(&"-") {
+        words.pop();
+    }
+    let joined = words.join(" ");
+    // Semua karakter ASCII di sini, jadi potong per byte aman.
+    joined[..joined.len().min(MAX_FILENAME_CHARS)]
+        .trim_end_matches(['-', '_', ' '])
+        .to_string()
+}
+
+impl FieldDef {
+    /// An answer to show in examples: the placeholder without "Contoh:", else the label.
+    pub fn sample(&self) -> String {
+        let hint = self.placeholder.as_deref().unwrap_or_default().trim();
+        let example = ["Contoh:", "contoh:", "Example:", "example:"]
+            .iter()
+            .find_map(|start| hint.strip_prefix(start))
+            .unwrap_or(hint)
+            .trim();
+        if example.is_empty() { self.label.clone() } else { example.to_string() }
     }
 }
 
@@ -476,9 +506,9 @@ photo_sections:
             ..Default::default()
         };
         let mut fields = BTreeMap::new();
-        fields.insert("project_name".into(), format!("{}_-x", "a".repeat(78)));
+        fields.insert("project_name".into(), format!("{}_-x", "a".repeat(118)));
         let name = long.render_filename(&sample_vars("d2p", &ts), &fields, "pdf");
-        assert_eq!(name, format!("{}.pdf", "a".repeat(78)));
+        assert_eq!(name, format!("{}.pdf", "a".repeat(118)));
 
         fields.insert("project_name".into(), "___".into());
         let name = long.render_filename(&sample_vars("d2p", &ts), &fields, "pdf");
@@ -655,6 +685,41 @@ photo_sections:
                 .unknown_filename_placeholders("{slug}-{generated_by}-{author}-{discord_id}-{date}")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_pattern_with_spaces_gives_a_name_with_spaces() {
+        let ts = sample_ts();
+        let name = |pattern: &str, aplikasi: &str| {
+            let schema = DocSchema { filename_template: Some(pattern.into()), ..Default::default() };
+            let fields = BTreeMap::from([("aplikasi".to_string(), aplikasi.to_string())]);
+            schema.render_filename(&sample_vars("d2p-v3", &ts), &fields, "pdf")
+        };
+        let pattern = "Capture D2P {tanggal} {aplikasi}";
+        assert_eq!(
+            name(pattern, "Billing Payment src/payment"),
+            "Capture D2P 21-12-2026 Billing Payment src-payment.pdf"
+        );
+        assert_eq!(name(pattern, ""), "Capture D2P 21-12-2026.pdf");
+        assert_eq!(name(pattern, "../..\\a:b*\n\"c\""), "Capture D2P 21-12-2026 a-b c.pdf");
+        assert_eq!(name("D2P - {aplikasi} - {tanggal}", ""), "D2P - 21-12-2026.pdf");
+        // Without a space in the pattern, nothing changes for older patterns.
+        assert_eq!(name("D2P_{aplikasi}_{tanggal}", "Billing API"), "D2P_Billing-API_21-12-2026.pdf");
+        assert!(name(pattern, &"x".repeat(300)).len() <= MAX_FILENAME_CHARS + 4);
+    }
+
+    #[test]
+    fn a_field_sample_leaves_out_the_word_example() {
+        let field = |hint: Option<&str>| FieldDef {
+            key: "a".into(),
+            label: "Aplikasi".into(),
+            required: false,
+            placeholder: hint.map(Into::into),
+        };
+        assert_eq!(field(Some("Contoh: Billing API")).sample(), "Billing API");
+        assert_eq!(field(Some("Billing")).sample(), "Billing");
+        assert_eq!(field(Some("Contoh:")).sample(), "Aplikasi");
+        assert_eq!(field(None).sample(), "Aplikasi");
     }
 
     #[test]

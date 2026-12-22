@@ -74,7 +74,7 @@ async fn default_minimal_free_d2p_flow(app: Application) -> laravel::Result<()> 
     let spawned_count = laravel::task::spawn(async { db::table("doc_types").count().await })
         .await
         .expect("spawn join")?;
-    assert_eq!(spawned_count, 2); // D2P v1 + v2
+    assert_eq!(spawned_count, 3); // D2P v1, v2 and v3
 
     // Unauthorized user rejected with their ID
     let unauth = json!({
@@ -259,7 +259,7 @@ async fn web_admin_pages_and_inline_typst_editor_work(app: Application) -> larav
             ("schema_text", ""),
         ])
         .await
-        .assert_redirect_to("/admin/doc-types/3"); // ids 1 and 2 = D2P v1 and v2
+        .assert_redirect_to("/admin/doc-types/4"); // ids 1 to 3 = D2P v1 to v3
 
     // Update whitelist creator name and ensure bot interaction preserves it
     app.post("/admin/users/1/name")
@@ -561,7 +561,7 @@ async fn fresh_install_seeds_d2p_v1_and_v2(_app: Application) -> laravel::Result
     seeder::ensure_seeded().await?;
     assert_eq!(db::table("doc_types").count().await?, types_before);
     assert_eq!(db::table("doc_templates").count().await?, templates_before);
-    assert_eq!(types_before, 2);
+    assert_eq!(types_before, 3);
 
     Ok(())
 }
@@ -764,6 +764,52 @@ async fn migration_creates_v2_on_existing_install(_app: Application) -> laravel:
     assert!(!created);
     assert_eq!(db::table("doc_types").count().await?, types_before);
     assert_eq!(db::table("doc_templates").count().await?, templates_before);
+    Ok(())
+}
+
+#[laravel::test]
+async fn migration_adds_capture_d2p_and_keeps_chosen_names(_app: Application) -> laravel::Result<()> {
+    let run = || {
+        db::transaction(async |tx| {
+            let renamed = seeder::rename_default_d2p_files(tx).await?;
+            Ok((renamed, seeder::create_capture_d2p_if_missing(tx).await?))
+        })
+    };
+    clear_doc_types().await?;
+    assert_eq!(run().await?, (0, false), "a fresh install is left to the seeder");
+
+    let v1_id = insert_existing_v1_install().await?;
+    let now = laravel::now();
+    for (slug, family, version, schema_json) in [
+        ("d2p-v2", "d2p", 2, r#"{"filename_template":"{slug}-{tanggal}-{jam}"}"#),
+        // An admin's own version 3, with a name they chose.
+        ("d2p-v3", "d2p", 3, r#"{"filename_template":"D2P_{pembuat}"}"#),
+        ("rusak", "d2p", 4, "bukan json"),
+        ("uat", "uat", 1, "{}"),
+        ("d2p-v5", "lain", 1, "{}"),
+    ] {
+        db::table("doc_types")
+            .insert(values! {
+                slug: slug, name: slug, description: "", output_format: "pdf", input_mode: "free",
+                schema_json: schema_json, is_active: true, family: family, version: version,
+                created_at: now.clone(), updated_at: now.clone(),
+            })
+            .await?;
+    }
+    assert_eq!(run().await?, (2, true));
+
+    let pattern = async |id: i64| -> laravel::Result<Option<String>> {
+        Ok(stored_schema(id).await?.filename_template)
+    };
+    let id = async |slug: &str| doc_type_id_by_slug(slug).await;
+    assert_eq!(pattern(v1_id).await?.as_deref(), Some("Capture D2P {tanggal}"));
+    assert_eq!(pattern(id("d2p-v2").await?).await?.as_deref(), Some("Capture D2P {tanggal}"));
+    assert_eq!(pattern(id("d2p-v3").await?).await?.as_deref(), Some("D2P_{pembuat}"));
+    assert_eq!(pattern(id("uat").await?).await?, None, "other documents keep their name");
+    // Version 5's slug belongs to someone else, so it is the next free one.
+    let capture = stored_schema(id("d2p-v6").await?).await?;
+    assert_eq!(capture.filename_template.as_deref(), Some("Capture D2P {tanggal} {aplikasi}"));
+    assert_eq!(active_labels(id("d2p-v6").await?, "typst").await?, vec!["Ringkas"]);
     Ok(())
 }
 
@@ -1042,6 +1088,9 @@ async fn catalog_lists_active_version_template_pairs(_app: Application) -> larav
     let v1_tpl = active_template_id(v1_id, "typst").await?;
     let v2_tpl = active_template_id(v2_id, "typst").await?;
 
+    let v3_id = doc_type_id_by_slug("d2p-v3").await?;
+    let v3_tpl = active_template_id(v3_id, "typst").await?;
+
     // v1 is PDF, so its active DOCX starter is not offered.
     let choices = catalog::list_choices().await?;
     let pairs: Vec<(&str, &str)> = choices
@@ -1059,6 +1108,10 @@ async fn catalog_lists_active_version_template_pairs(_app: Application) -> larav
                 catalog::choice_id(v2_id, v2_tpl).as_str(),
                 "D2P (Document to Production) v2 · Nama + tanggal"
             ),
+            (
+                catalog::choice_id(v3_id, v3_tpl).as_str(),
+                "Capture D2P v3 · Ringkas"
+            ),
         ]
     );
 
@@ -1066,7 +1119,7 @@ async fn catalog_lists_active_version_template_pairs(_app: Application) -> larav
         .filter(col("id").eq(v2_id))
         .update(values! { is_active: false })
         .await?;
-    assert_eq!(catalog::list_choices().await?.len(), 1);
+    assert_eq!(catalog::list_choices().await?.len(), 2); // v1 and v3
 
     // A DOCX version whose only active template is Typst is not offered.
     let now = laravel::now();
@@ -1091,7 +1144,7 @@ async fn catalog_lists_active_version_template_pairs(_app: Application) -> larav
     let src = b"#import sys: inputs\n".to_vec();
     bot_handler::save_new_template(docx_id, "laporan.typ", "typst", "Typst saja", src.clone())
         .await?;
-    assert_eq!(catalog::list_choices().await?.len(), 1);
+    assert_eq!(catalog::list_choices().await?.len(), 2); // v1 and v3
 
     // 26 active pairs: only the first 25 (ordered by family, version, label) are offered.
     for n in 1..=25 {
@@ -1206,7 +1259,7 @@ async fn session_keeps_chosen_template(_app: Application) -> laravel::Result<()>
     let doc = generate_latest_session().await?;
     assert_eq!(doc.template_id, v2_tpl);
     assert!(doc.bytes.starts_with(b"%PDF"));
-    assert!(doc.filename.starts_with("d2p-v2-"), "{}", doc.filename);
+    assert!(doc.filename.starts_with("Capture D2P "), "{}", doc.filename);
     Ok(())
 }
 
@@ -1299,7 +1352,6 @@ fn content_of(resp: &TestResponse) -> String {
 #[laravel::test]
 async fn start_shows_select_with_v1_and_v2(app: Application) -> laravel::Result<()> {
     seeder::ensure_seeded().await?;
-    let v1_id = doc_type_id_by_slug("d2p").await?;
     let v2_id = doc_type_id_by_slug("d2p-v2").await?;
     let v2_tpl = active_template_id(v2_id, "typst").await?;
 
@@ -1315,7 +1367,7 @@ async fn start_shows_select_with_v1_and_v2(app: Application) -> laravel::Result<
     assert_eq!(select["type"], 3);
     assert_eq!(select["custom_id"], "pilih_dokumen");
     let options = select["options"].as_array().expect("options");
-    assert_eq!(options.len(), 2, "{select}");
+    assert_eq!(options.len(), 3, "{select}");
     for opt in options {
         assert!(
             opt["value"].as_str().unwrap().starts_with("pilih:"),
@@ -1333,7 +1385,7 @@ async fn start_shows_select_with_v1_and_v2(app: Application) -> laravel::Result<
 
     // No active version → the old text, no components.
     db::table("doc_types")
-        .filter(col("id").is_in([v1_id, v2_id]))
+        .filter(col("family").eq("d2p"))
         .update(values! { is_active: false })
         .await?;
     let resp =
@@ -2279,13 +2331,13 @@ async fn new_version_clones_inactive_with_templates(app: Application) -> laravel
         .post(&format!("/admin/doc-types/{v2_id}/new-version"))
         .with_session(admin_session())
         .await;
-    let v3 = version_row("d2p", 3).await?.expect("d2p v3");
-    resp.assert_redirect_to(&format!("/admin/doc-types/{}", v3.id));
-    assert_eq!(v3.slug, "d2p-v3");
-    assert!(!v3.is_active, "a new version starts inactive");
-    assert_eq!(active_labels(v3.id, "typst").await?, vec!["Nama + tanggal"]);
+    let newest_copy = version_row("d2p", 4).await?.expect("d2p v4");
+    resp.assert_redirect_to(&format!("/admin/doc-types/{}", newest_copy.id));
+    assert_eq!(newest_copy.slug, "d2p-v4");
+    assert!(!newest_copy.is_active, "a new version starts inactive");
+    assert_eq!(active_labels(newest_copy.id, "typst").await?, vec!["Nama + tanggal"]);
     let v3_bytes: Option<Vec<u8>> = db::table("doc_templates")
-        .filter(col("doc_type_id").eq(v3.id))
+        .filter(col("doc_type_id").eq(newest_copy.id))
         .value("content_bytes")
         .await?;
     assert_eq!(v3_bytes, v2_bytes);
@@ -2297,9 +2349,9 @@ async fn new_version_clones_inactive_with_templates(app: Application) -> laravel
         .with_session(admin_session())
         .await
         .assert_redirect();
-    let v4 = version_row("d2p", 4).await?.expect("d2p v4");
-    assert_eq!(v4.slug, "d2p-v4");
-    assert!(!v4.is_active);
+    let newer = version_row("d2p", 5).await?.expect("d2p v5");
+    assert_eq!(newer.slug, "d2p-v5");
+    assert!(!newer.is_active);
     Ok(())
 }
 
@@ -2307,11 +2359,11 @@ async fn new_version_clones_inactive_with_templates(app: Application) -> laravel
 async fn new_version_clash_flashes_error(app: Application) -> laravel::Result<()> {
     seeder::ensure_seeded().await?;
     let v1_id = doc_type_id_by_slug("d2p").await?;
-    // Another family already owns slug `d2p-v3`.
+    // Another family already owns slug `d2p-v4`.
     let now = laravel::now();
     db::table("doc_types")
         .insert(values! {
-            slug: "d2p-v3",
+            slug: "d2p-v4",
             name: "Lain",
             description: "",
             output_format: "pdf",
@@ -2544,6 +2596,16 @@ async fn filename_pattern_saved_and_previewed(app: Application) -> laravel::Resu
         .to_string();
     assert!(example.starts_with("d2p-Nama-Pembuat-"), "{example}");
     assert!(example.ends_with(".pdf"), "{example}");
+    // The script that shows the name while typing works with the same values.
+    let live: Value = page
+        .view_data("filename_live")
+        .and_then(Value::as_str)
+        .map(|json| serde_json::from_str(json).expect("JSON"))
+        .expect("filename_live");
+    for name in app::domain::schema::RESERVED_FIELD_KEYS {
+        assert!(live["samples"][name].is_string(), "{name} missing: {live}");
+    }
+    assert_eq!(live["ext"], "pdf");
     page.assert_see(&example)
         .assert_see("{tanggal}")
         .assert_see("{versi}");
@@ -2611,7 +2673,8 @@ async fn doc_types_index_groups_versions(app: Application) -> laravel::Result<()
     assert_eq!(families.as_array().map(Vec::len), Some(1), "{families}");
     assert_eq!(families[0]["family"], "d2p");
     let versions = families[0]["versions"].as_array().expect("versions");
-    assert_eq!(versions.len(), 2);
+    assert_eq!(versions.len(), 3);
+    assert_eq!(versions[2]["version"], 3);
     assert_eq!(versions[0]["version"], 1);
     assert_eq!(versions[1]["version"], 2);
     assert_eq!(versions[1]["active_templates"], 1);
@@ -3699,7 +3762,7 @@ async fn preview_returns_pdf_from_stored_schema(app: Application) -> laravel::Re
     assert!(disposition.starts_with("inline"), "{disposition}");
     assert!(resp.bytes().starts_with(b"%PDF"), "not a PDF");
     let name = resp.header("x-doc-filename").unwrap_or_default().to_string();
-    assert!(name.starts_with("d2p-") && name.ends_with(".pdf"), "{name}");
+    assert!(name.starts_with("Capture D2P ") && name.ends_with(".pdf"), "{name}");
 
     // Default photo count works too, and nothing was written anywhere.
     post_preview(&app, &url, preview_form(tpl, &[])).await.assert_status(200);
@@ -5071,4 +5134,60 @@ async fn every_page_links_icons_that_load_without_login(app: Application) {
     let icon = app.get("/favicon.ico").await;
     icon.assert_ok();
     icon.assert_header("content-type", "image/png");
+}
+
+#[laravel::test]
+async fn capture_d2p_takes_ten_discord_photos_and_a_typed_name(
+    _app: Application,
+) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    db::table("doc_types")
+        .filter(col("slug").ne("d2p-v3"))
+        .update(values! { is_active: false })
+        .await?;
+    let discord = FakeDiscord::start();
+    let client = fake_client(&discord);
+    let settings = laravel::config()
+        .section::<app::config::services::BotSettings>()
+        .clone();
+    let say = async |content: &str, photos: usize| {
+        let attachments: Vec<Value> = (1..=photos)
+            .map(|i| json!({
+                "id": i.to_string(), "filename": format!("capture-{i}.jpg"),
+                "content_type": "image/jpeg", "size": 9, "url": discord.photo_url(),
+            }))
+            .collect();
+        let message = serde_json::from_value(json!({
+            "id": "31",
+            "channel_id": "555666777",
+            "author": { "id": ADMIN_KEY, "username": "ardnoan" },
+            "content": content,
+            "attachments": attachments,
+        }))
+        .unwrap();
+        bot_handler::handle_gateway_message(&client, &settings, message).await
+    };
+
+    // One active document: no menu, straight to the first step with its buttons.
+    say("!start", 0).await?;
+    let first = discord.api_requests()[0].payload();
+    assert!(content_text(&first).contains("Capture D2P v3"), "{first}");
+    assert!(!button_ids(&first).is_empty(), "{first}");
+    say("", 10).await?;
+    say("Billing Payment src/payment", 0).await?;
+    let draft = latest_session().await?.id;
+    discord.clear();
+    run_create_doc(&discord, click_in_channel("create_doc")).await?;
+    let requests = discord.api_requests();
+    let (name, bytes) = requests.iter().find_map(|r| r.file()).expect("the document");
+    assert!(name.starts_with("Capture D2P ") && name.ends_with(" Billing Payment src-payment.pdf"), "{name}");
+    assert!(bytes.starts_with(b"%PDF"));
+    assert_eq!(session_status(draft).await?, "completed");
+    let photos = db::table("session_photos").filter(col("session_id").eq(draft)).count().await?;
+    assert_eq!(photos, 10);
+    Ok(())
+}
+
+fn content_text(payload: &Value) -> &str {
+    payload["content"].as_str().unwrap_or_default()
 }

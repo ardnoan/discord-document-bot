@@ -819,3 +819,97 @@ async fn a_missing_photo_is_named_and_the_draft_can_be_retried(
     assert!(caption.contains("9 foto"), "{caption}");
     Ok(())
 }
+
+/// The name in the file sent by the last Create Doc, after pressing `create`.
+async fn sent_name(telegram: &FakeTelegram, create: &str) -> laravel::Result<(String, Vec<u8>)> {
+    let calls = send(telegram, vec![press(create)]).await?;
+    let sent = calls
+        .iter()
+        .find(|call| call.method == "sendDocument")
+        .unwrap_or_else(|| panic!("{:?}", methods(&calls)));
+    Ok((sent.params["file_name"].as_str().unwrap().into(), sent.file.clone()))
+}
+
+fn album(count: usize) -> Vec<Value> {
+    (1..=count).map(|i| photo(&format!("CAPTURE-{i}"))).collect()
+}
+
+fn today() -> String {
+    app::domain::clock::wib_timestamp(chrono::Utc::now()).date_file
+}
+
+#[laravel::test]
+async fn capture_d2p_is_start_ten_photos_done(_app: Application) -> laravel::Result<()> {
+    let telegram = ready().await?;
+    let capture = choice(&telegram, "Capture D2P").await?;
+    let calls = send(&telegram, vec![press(&capture)]).await?;
+    let ask = calls.last().unwrap().text().to_string();
+    assert!(ask.contains("Aplikasi / module / direktori"), "{ask}");
+    assert!(ask.contains("langsung kirim fotonya"), "{ask}");
+
+    // No answer: the photos can come right away.
+    let calls = send(&telegram, album(10)).await?;
+    assert_eq!(methods(&calls), ["sendMessage"], "one answer for the whole album");
+    let saved = calls[0].text().to_string();
+    assert!(saved.contains("10 foto tersimpan"), "{saved}");
+    assert!(saved.contains("Opsional, ketik di chat"), "{saved}");
+    let create = calls[0].buttons()[0].to_string();
+    let (name, pdf) = sent_name(&telegram, &create).await?;
+    assert_eq!(name, format!("Capture D2P {}.pdf", today()));
+    assert!(pdf.starts_with(b"%PDF"));
+    let photos: Option<i64> = db::table("generation_logs")
+        .order_by(col("id").desc())
+        .value("photo_count")
+        .await?;
+    assert_eq!(photos, Some(10));
+    Ok(())
+}
+
+#[laravel::test]
+async fn capture_d2p_takes_the_name_before_or_after_the_photos(
+    _app: Application,
+) -> laravel::Result<()> {
+    let telegram = ready().await?;
+    let expected = format!("Capture D2P {} Billing Payment src-payment.pdf", today());
+    let typed = "Billing Payment src/payment";
+
+    let capture = choice(&telegram, "Capture D2P").await?;
+    send(&telegram, vec![press(&capture)]).await?;
+    let calls = send(&telegram, vec![text(typed)]).await?;
+    assert!(calls[0].text().contains("Kirim foto"), "{}", calls[0].text());
+    let calls = send(&telegram, album(1)).await?;
+    assert!(!calls[0].text().contains("Opsional"), "{}", calls[0].text());
+    let create = calls[0].buttons()[0].to_string();
+    assert_eq!(sent_name(&telegram, &create).await?.0, expected);
+
+    let capture = choice(&telegram, "Capture D2P").await?;
+    send(&telegram, vec![press(&capture)]).await?;
+    send(&telegram, album(3)).await?;
+    let calls = send(&telegram, vec![text(typed)]).await?;
+    let saved = calls.iter().find(|c| c.method == "sendMessage").unwrap();
+    assert!(saved.text().contains("Draft berisi <b>3</b> foto"), "{}", saved.text());
+    let create = saved.buttons()[0].to_string();
+    assert_eq!(sent_name(&telegram, &create).await?.0, expected);
+    Ok(())
+}
+
+#[laravel::test]
+async fn start_with_one_document_skips_the_menu(_app: Application) -> laravel::Result<()> {
+    let telegram = ready().await?;
+    db::table("doc_types")
+        .filter(col("slug").ne("d2p-v3"))
+        .update(values! { is_active: false })
+        .await?;
+    let calls = send(&telegram, vec![text("/start")]).await?;
+    assert_eq!(methods(&calls), ["sendMessage"]);
+    assert!(calls[0].text().contains("Capture D2P v3"), "{}", calls[0].text());
+    let calls = send(&telegram, album(2)).await?;
+    assert!(calls[0].text().contains("2 foto tersimpan"), "{}", calls[0].text());
+
+    // An open draft is not thrown away without asking.
+    let calls = send(&telegram, vec![text("/start")]).await?;
+    assert!(calls[0].text().contains("masih memiliki draft aktif"), "{}", calls[0].text());
+    assert_eq!(photo_rows().await?.len(), 2);
+    assert_eq!(draft_status().await?, "collecting_fields");
+    Ok(())
+}

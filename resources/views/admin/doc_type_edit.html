@@ -194,17 +194,21 @@
 
   <section class="box" id="filename" aria-labelledby="filename-h">
     <h2 id="filename-h">{{ tr("File name pattern", "Pola nama file") }}</h2>
-    <p class="hint">{{ tr("The name of the document file the bot sends. Characters other than letters, digits, <code>-</code>, and <code>_</code> become <code>-</code>.", "Nama file dokumen yang dikirim bot. Karakter selain huruf, angka, <code>-</code>, dan <code>_</code> diganti <code>-</code>.") | safe }} {{ tr("Leave empty to go back to the default", "Kosongkan untuk kembali ke bawaan") }} <code>{{ "{slug}-{tanggal}-{jam}" }}</code>.</p>
-    <form method="POST" action="/admin/doc-types/{{ doc.id }}/filename">
+    <p class="hint">{{ tr("The name of the document file the bot sends. Letters, digits, spaces, <code>-</code>, and <code>_</code> can be used; other characters become <code>-</code>.", "Nama file dokumen yang dikirim bot. Boleh huruf, angka, spasi, <code>-</code>, dan <code>_</code>; karakter lain diganti <code>-</code>.") | safe }} {{ tr("Leave empty to go back to the default", "Kosongkan untuk kembali ke bawaan") }} <code>{{ "{slug}-{tanggal}-{jam}" }}</code>.</p>
+    <form method="POST" action="/admin/doc-types/{{ doc.id }}/filename" data-filename="{{ filename_live }}">
       {{ csrf_field() }}
       <label for="filename_template">{{ tr("Pattern", "Pola") }}</label>
-      <input id="filename_template" name="filename_template" type="text" class="mono" value="{{ filename_pattern }}" maxlength="200">
-      <p class="example">{{ tr("Example result now (WIB):", "Contoh hasil sekarang (WIB):") }} <span class="code-chip">{{ filename_example }}</span></p>
+      <input id="filename_template" name="filename_template" type="text" class="mono" value="{{ filename_pattern }}" maxlength="200" autocomplete="off" spellcheck="false" aria-describedby="filename-preview filename-error">
+      <p class="err-text" id="filename-error" role="alert" hidden></p>
+      <div id="filename-preview" aria-live="polite">
+        <p class="example">{{ tr("File name preview (WIB):", "Preview nama file (WIB):") }} <span class="code-chip" id="filename-example">{{ filename_example }}</span></p>
+        <p class="example" hidden>{{ tr("If the optional fields are skipped:", "Kalau isian opsional dilewati:") }} <span class="code-chip" id="filename-skipped"></span></p>
+      </div>
       <details class="placeholders">
         <summary>{{ tr("Placeholders you can use", "Placeholder yang bisa dipakai") }} ({{ filename_placeholders | length }})</summary>
         <ul class="ph-list">
           {% for p in filename_placeholders %}
-            <li><span class="code-chip">{{ p.name }}</span> {{ p.description }}</li>
+            <li><button type="button" class="code-chip insert" data-insert="{{ p.name }}">{{ p.name }}</button> {{ p.description }}</li>
           {% endfor %}
         </ul>
       </details>
@@ -312,6 +316,7 @@
 {% block scripts %}
 {% include "admin.partials.fields_editor_js" %}
 {% include "admin.partials.preview_js" %}
+{% include "admin.partials.filename_js" %}
 <script>
   // Upload: label diisi dengan label template aktif terbaru berformat sama dengan file yang dipilih,
   // atau dikosongkan kalau format itu belum punya template aktif.

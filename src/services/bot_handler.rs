@@ -246,10 +246,10 @@ async fn handle_slash_command(
 
     match cmd {
         "start" => {
-            let (content, select) = build_start_prompt(&user.id).await?;
+            let (content, select, rows) = build_start_prompt(&user.id).await?;
             let response = match &select {
                 Some(select) => discord::msg_response_select(&content, select, true),
-                None => discord::msg_response(&content, &[], true),
+                None => discord::msg_response(&content, &rows, true),
             };
             Ok(InteractionOutcome {
                 response,
@@ -622,7 +622,7 @@ pub async fn handle_gateway_message(
         let cmd = trimmed.split_whitespace().next().unwrap_or("");
         match cmd {
             "!start" => {
-                let (content, select) = build_start_prompt(&msg.author.id).await?;
+                let (content, select, rows) = build_start_prompt(&msg.author.id).await?;
                 match &select {
                     Some(select) => {
                         let own = SelectDef {
@@ -635,10 +635,11 @@ pub async fn handle_gateway_message(
                         let sent = Some((msg.channel_id.as_str(), &sent));
                         retire_prompt(dc, &msg.author.id, sent).await;
                     }
-                    None => {
+                    None if rows.is_empty() => {
                         dc.send_channel_message(&msg.channel_id, &content, &[])
                             .await?;
                     }
+                    None => send_prompt(dc, &msg, &content, rows).await?,
                 }
                 return Ok(());
             }

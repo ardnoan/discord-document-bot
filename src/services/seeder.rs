@@ -1,7 +1,9 @@
 use laravel::db::{self, Transaction, col, values};
 
 use crate::config::services::BotSettings;
-use crate::domain::schema::PortableDocConfig;
+use crate::domain::schema::{
+    DEFAULT_FILENAME_TEMPLATE, DocSchema, FieldDef, ImageRules, PortableDocConfig,
+};
 use crate::domain::session_machine::STATUS_GENERATING;
 use crate::services::catalog::label_from_filename;
 use crate::services::flow::resume_status;
@@ -12,15 +14,24 @@ pub const STARTER_D2P_SCHEMA_YAML: &str = include_str!("../../resources/template
 pub const STARTER_D2P_TYPST: &str = include_str!("../../resources/templates/d2p_starter.typ");
 pub const STARTER_D2P_V2_TYPST: &str = include_str!("../../resources/templates/d2p_v2.typ");
 
+pub const STARTER_CAPTURE_D2P_TYPST: &str = include_str!("../../resources/templates/d2p_v3.typ");
+
 /// Label of the latest active Typst template of slug `d2p` (D2P v1).
 pub const D2P_V1_TYPST_LABEL: &str = "Foto saja (3 per halaman)";
 /// Label of the D2P v2 starter template.
 pub const D2P_V2_TYPST_LABEL: &str = "Nama + tanggal";
+/// Label of the "Capture D2P" starter template.
+pub const CAPTURE_D2P_TYPST_LABEL: &str = "Ringkas";
+/// File name of the D2P versions without fields.
+pub const D2P_FILENAME: &str = "Capture D2P {tanggal}";
+/// File name of "Capture D2P"; the last part disappears when the user skips it.
+pub const CAPTURE_D2P_FILENAME: &str = "Capture D2P {tanggal} {aplikasi}";
 
 /// Idempotent startup seeding:
 /// 1. Ensures `BOOTSTRAP_ADMIN_DISCORD_ID` (if non-empty) exists in `discord_users` with role `admin`.
 /// 2. If `doc_types` is empty, seeds D2P v1 (`d2p`, both starter templates `.typ` PDF and
-///    `.docx` Word) and D2P v2 (`d2p-v2`, Typst template "Nama + tanggal").
+///    `.docx` Word), D2P v2 (`d2p-v2`, Typst template "Nama + tanggal") and "Capture D2P"
+///    (`d2p-v3`, one optional field that ends up in the file name).
 /// 3. Fills template labels that are still NULL; labels already set are never changed.
 /// 4. Puts drafts left `generating` by a job that died with the previous process back to
 ///    collecting, so Create Doc works on them again.
@@ -155,10 +166,12 @@ async fn seed_fresh_install(tx: &mut Transaction<'_>) -> laravel::Result<()> {
 
     // v1 now exists, so this creates v2 exactly as the migration does on an existing install.
     create_d2p_v2_if_missing(tx).await?;
+    rename_default_d2p_files(tx).await?;
+    create_capture_d2p_if_missing(tx).await?;
 
     tracing::info!(
         doc_type_id,
-        "Seeded default D2P v1 + v2 document types and starter templates"
+        "Seeded default D2P v1, v2 and v3 document types and starter templates"
     );
     Ok(())
 }
@@ -230,6 +243,129 @@ pub async fn create_d2p_v2_if_missing(tx: &mut Transaction<'_>) -> laravel::Resu
     .await?;
 
     tracing::info!(doc_type_id, "Created D2P v2 with its starter template");
+    Ok(true)
+}
+
+/// Give the D2P versions that still use the default file name pattern [`D2P_FILENAME`]. A pattern
+/// an admin chose is never changed. Called once by migration `2026_12_22_000003` and by the
+/// fresh-install seed.
+pub async fn rename_default_d2p_files(tx: &mut Transaction<'_>) -> laravel::Result<u64> {
+    #[derive(db::FromRow)]
+    struct SchemaRow {
+        id: i64,
+        schema_json: String,
+    }
+    let rows: Vec<SchemaRow> = laravel::db::query!(
+        tx,
+        "SELECT id, schema_json FROM doc_types WHERE family = 'd2p'"
+    )
+    .select_as()
+    .await?;
+    let mut renamed = 0;
+    for row in rows {
+        // A schema that can't be read stays as it is, for the admin to repair.
+        let Ok(mut schema) = DocSchema::from_json(&row.schema_json) else {
+            continue;
+        };
+        let pattern = schema.filename_template.as_deref();
+        if pattern.is_some_and(|p| p != DEFAULT_FILENAME_TEMPLATE) {
+            continue;
+        }
+        schema.filename_template = Some(D2P_FILENAME.into());
+        let schema_json = schema
+            .to_json_pretty()
+            .map_err(|e| laravel::Error::msg(format!("D2P schema JSON error: {e}")))?;
+        let id = row.id;
+        renamed += laravel::db::query!(
+            tx,
+            "UPDATE doc_types SET schema_json = {schema_json} WHERE id = {id}"
+        )
+        .update()
+        .await?;
+    }
+    Ok(renamed)
+}
+
+/// Create "Capture D2P": the shortest flow (start, photos, done), with one optional field for the
+/// application, module and directory that ends up in the file name. It becomes the next version of
+/// family `d2p`: 3, or higher when an admin already made more versions. Returns whether it did.
+///
+/// Skipped on an empty `doc_types` table (a fresh install, where the seeder creates v1 first).
+/// Called once by migration `2026_12_22_000003` and by the fresh-install seed. Treat what it
+/// writes, and `resources/templates/d2p_v3.typ`, as frozen like [`create_d2p_v2_if_missing`].
+pub async fn create_capture_d2p_if_missing(tx: &mut Transaction<'_>) -> laravel::Result<bool> {
+    #[derive(db::FromRow)]
+    struct VersionRow {
+        slug: String,
+        family: Option<String>,
+        version: i32,
+    }
+    let rows: Vec<VersionRow> =
+        laravel::db::query!(tx, "SELECT slug, family, version FROM doc_types")
+            .select_as()
+            .await?;
+    if rows.is_empty() {
+        return Ok(false);
+    }
+    let newest = rows
+        .iter()
+        .filter(|r| r.family.as_deref() == Some("d2p"))
+        .map(|r| r.version)
+        .max()
+        .unwrap_or(0);
+    let mut version = newest.max(2) + 1;
+    while rows.iter().any(|r| r.slug == format!("d2p-v{version}")) {
+        version += 1;
+    }
+    let slug = format!("d2p-v{version}");
+
+    let schema = DocSchema {
+        fields: vec![FieldDef {
+            key: "aplikasi".into(),
+            label: "Aplikasi / module / direktori".into(),
+            required: false,
+            placeholder: Some("Contoh: Billing Payment src/payment".into()),
+        }],
+        photo_sections: Vec::new(),
+        image_rules: ImageRules {
+            max_width_px: 1600,
+            jpeg_quality: 85,
+            max_photos_per_doc: 30,
+        },
+        filename_template: Some(CAPTURE_D2P_FILENAME.into()),
+    };
+    let schema_json = schema
+        .to_json_pretty()
+        .map_err(|e| laravel::Error::msg(format!("Capture D2P schema JSON error: {e}")))?;
+    let description = "Kirim foto lalu Create Doc. Nama aplikasi boleh diketik atau dilewati.";
+    let active = true;
+    let created_at = laravel::now();
+    let updated_at = created_at.clone();
+
+    let doc_type_id = laravel::db::query!(
+        tx,
+        "INSERT INTO doc_types (slug, name, description, output_format, input_mode, schema_json, \
+         is_active, family, version, created_at, updated_at) \
+         VALUES ({slug}, 'Capture D2P', {description}, 'pdf', 'guided', \
+         {schema_json}, {active}, 'd2p', {version}, {created_at}, {updated_at}) RETURNING id"
+    )
+    .insert_returning_id()
+    .await?
+    .ok_or_else(|| laravel::Error::msg("Insert Capture D2P tidak mengembalikan id"))?;
+
+    let content = STARTER_CAPTURE_D2P_TYPST.as_bytes().to_vec();
+    let label = CAPTURE_D2P_TYPST_LABEL;
+    laravel::db::query!(
+        tx,
+        "INSERT INTO doc_templates (doc_type_id, version, filename, format, content_bytes, \
+         is_active, label, created_at, updated_at) \
+         VALUES ({doc_type_id}, 1, 'd2p_v3.typ', 'typst', {content}, {active}, {label}, \
+         {created_at}, {updated_at})"
+    )
+    .insert()
+    .await?;
+
+    tracing::info!(doc_type_id, version, "Created Capture D2P with its starter template");
     Ok(true)
 }
 

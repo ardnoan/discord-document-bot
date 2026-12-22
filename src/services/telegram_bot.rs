@@ -431,13 +431,13 @@ async fn handle_message(
 
     let (content, rows) = match command.as_deref() {
         Some("/start") => {
-            let (content, select) = flow::build_start_prompt(key).await?;
+            let (content, select, rows) = flow::build_start_prompt(key).await?;
             if let Some(select) = &select {
                 let menu = client.send_select(chat, &content, select).await?;
                 retire_buttons(client, chat, menu, true).await;
                 return Ok(());
             }
-            (content, Vec::new())
+            (content, rows)
         }
         Some("/language") => {
             // Not `send_step`: the draft's step keeps its buttons.

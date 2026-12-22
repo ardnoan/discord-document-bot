@@ -16,8 +16,8 @@ use crate::domain::lang::{Text, pick, tr};
 use crate::domain::clock::wib_timestamp;
 use crate::domain::platform::Platform;
 use crate::domain::schema::{
-    DEFAULT_FILENAME_TEMPLATE, DocSchema, FilenameVars, InputMode, OutputFormat, PortableDocConfig,
-    SchemaError, validate_key,
+    DEFAULT_FILENAME_TEMPLATE, DocSchema, FilenameVars, InputMode, MAX_FILENAME_CHARS,
+    OutputFormat, PortableDocConfig, SchemaError, validate_key,
 };
 use crate::services::bot_handler::save_new_template;
 use crate::services::catalog::label_from_filename;
@@ -1028,14 +1028,19 @@ pub async fn doc_types_edit(
         .map(|(label, _)| label)
         .unwrap_or_else(|| STARTER_LABEL.to_string());
     let ts = wib_timestamp(chrono::Utc::now());
-    let sample_fields: BTreeMap<String, String> = schema
+    let mut sample_fields: BTreeMap<String, String> = schema
         .fields
         .iter()
-        .map(|f| {
-            let sample = f.placeholder.clone().unwrap_or_else(|| f.label.clone());
-            (f.key.clone(), sample)
-        })
+        .map(|f| (f.key.clone(), f.sample()))
         .collect();
+    // The legacy placeholders, filled like a real document does.
+    for (key, value) in [
+        ("generated_by", "Nama Pembuat"),
+        ("author", "Nama Pembuat"),
+        ("discord_id", "123456789"),
+    ] {
+        sample_fields.entry(key.into()).or_insert_with(|| value.into());
+    }
     let vars = FilenameVars {
         slug: &doc.slug,
         versi: doc.version,
@@ -1045,6 +1050,7 @@ pub async fn doc_types_edit(
         username: "username",
     };
     let filename_example = schema.render_filename(&vars, &sample_fields, output_format.extension());
+    let filename_live = filename_live_data(&schema, &vars, &sample_fields, output_format.extension());
 
     let flash_ok: Option<String> = session.get("flash_ok");
     let flash_error: Option<String> = session.get("flash_error");
@@ -1067,6 +1073,7 @@ pub async fn doc_types_edit(
             filename_pattern,
             filename_placeholders,
             filename_example,
+            filename_live,
             preview_templates,
             preview_template_id,
             preview_photos => DEFAULT_PREVIEW_PHOTOS,
@@ -1076,6 +1083,45 @@ pub async fn doc_types_edit(
             flash_error,
         },
     ))
+}
+
+/// What `filename_js.html` needs to show the file name while the pattern is typed, as JSON.
+fn filename_live_data(
+    schema: &DocSchema,
+    vars: &FilenameVars,
+    fields: &BTreeMap<String, String>,
+    ext: &str,
+) -> String {
+    let date = format!("{}-{}", vars.ts.date_file, vars.ts.time_file);
+    let mut samples = fields.clone();
+    for (key, value) in [
+        ("slug", vars.slug),
+        ("versi", &vars.versi.to_string()),
+        ("template", vars.template),
+        ("tanggal", &vars.ts.date_file),
+        ("jam", &vars.ts.time_file),
+        ("pembuat", vars.pembuat),
+        ("username", vars.username),
+        ("date", &date),
+        ("date_only", &vars.ts.date_file),
+    ] {
+        samples.insert(key.into(), value.into());
+    }
+    let optional: Vec<&str> = schema
+        .fields
+        .iter()
+        .filter(|f| !f.required)
+        .map(|f| f.key.as_str())
+        .collect();
+    serde_json::json!({
+        "samples": samples,
+        "optional": optional,
+        "default": DEFAULT_FILENAME_TEMPLATE,
+        "fallback": format!("{}-{date}", vars.slug),
+        "max": MAX_FILENAME_CHARS,
+        "ext": ext,
+    })
+    .to_string()
 }
 
 /// Built-in filename placeholders, this schema's field keys, then the legacy ones.

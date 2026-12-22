@@ -1,0 +1,59 @@
+<script>
+  // Contoh nama file berubah saat pola diketik. Aturannya sama dengan `clean_filename` dan
+  // `render_filename` di src/domain/schema.rs; server tetap yang menentukan saat dokumen dibuat.
+  (function () {
+    var form = document.querySelector('form[data-filename]');
+    if (!form) return;
+    var data = JSON.parse(form.dataset.filename);
+    var input = document.getElementById('filename_template');
+    var example = document.getElementById('filename-example');
+    var skipped = document.getElementById('filename-skipped');
+    var error = document.getElementById('filename-error');
+
+    function clean(raw, spaces) {
+      var safe = Array.from(raw).map(function (c) {
+        if (/[A-Za-z0-9_-]/.test(c)) return c;
+        return spaces && /\s/.test(c) ? ' ' : '-';
+      }).join('');
+      var words = [];
+      safe.replace(/-+/g, '-').split(' ').forEach(function (word) {
+        if (word !== '-') word = word.replace(/^-|-$/g, '');
+        if (word && !(word === '-' && (!words.length || words[words.length - 1] === '-'))) words.push(word);
+      });
+      if (words[words.length - 1] === '-') words.pop();
+      return words.join(' ').slice(0, data.max).replace(/[-_ ]+$/, '');
+    }
+    function name(pattern, values) {
+      var filled = pattern.replace(/\{([A-Za-z0-9_-]+)\}/g, function (_, key) {
+        return Object.prototype.hasOwnProperty.call(values, key) ? values[key] : '';
+      });
+      return (clean(filled, pattern.indexOf(' ') !== -1) || clean(data.fallback, false)) + '.' + data.ext;
+    }
+    function show() {
+      var pattern = input.value.trim() || data.default;
+      var unknown = (pattern.match(/\{[A-Za-z0-9_-]+\}/g) || []).filter(function (p, i, all) {
+        return !(p.slice(1, -1) in data.samples) && all.indexOf(p) === i;
+      });
+      error.hidden = !unknown.length;
+      error.textContent = unknown.length ? {{ tr("Unknown placeholder:", "Placeholder tidak dikenal:") | js }} + ' ' + unknown.join(', ') : '';
+      var full = name(pattern, data.samples);
+      var without = {};
+      Object.keys(data.samples).forEach(function (key) {
+        without[key] = data.optional.indexOf(key) === -1 ? data.samples[key] : '';
+      });
+      var short = name(pattern, without);
+      example.textContent = full;
+      skipped.parentElement.hidden = short === full;
+      skipped.textContent = short;
+    }
+    input.addEventListener('input', show);
+    form.querySelectorAll('[data-insert]').forEach(function (button) {
+      button.addEventListener('click', function () {
+        input.setRangeText(button.dataset.insert, input.selectionStart, input.selectionEnd, 'end');
+        input.focus();
+        show();
+      });
+    });
+    show();
+  })();
+</script>
