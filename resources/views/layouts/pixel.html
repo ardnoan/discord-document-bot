@@ -30,6 +30,9 @@
       --f-pixel: "Press Start 2P", ui-monospace, monospace;
       --f-body: "VT323", ui-monospace, monospace;
       --f-code: ui-monospace, "Cascadia Mono", Consolas, "Liberation Mono", monospace;
+      /* Isi memenuhi layar; baru berhenti melebar (dan ke tengah) di monitor ultrawide. */
+      --lebar: 2200px;
+      --tepi: clamp(24px, 2.5vw, 48px);
       color-scheme: dark;
     }
     *, *::before, *::after { box-sizing: border-box; }
@@ -59,7 +62,7 @@
     /* ---- Header & menu ---- */
     .top { box-shadow: 0 4px 0 0 var(--hitam); }
     .top-in {
-      max-width: 1148px; padding: 14px 24px;
+      max-width: var(--lebar); margin: 0 auto; padding: 14px var(--tepi);
       display: flex; align-items: center; gap: 10px 28px; flex-wrap: wrap;
     }
     .brand { display: flex; align-items: center; gap: 12px; text-decoration: none; }
@@ -76,14 +79,14 @@
     .menu form { margin: 0; padding-left: 22px; box-shadow: inset 2px 0 0 0 var(--abu-tua); }
     .menu button:hover { color: var(--pink); }
 
-    .main { max-width: 1148px; padding: 30px 24px 56px; }
+    .main { max-width: var(--lebar); margin: 0 auto; padding: 30px var(--tepi) 56px; }
 
     .page-head {
       display: flex; align-items: flex-end; justify-content: space-between;
       gap: 14px 24px; flex-wrap: wrap; margin-bottom: 26px;
     }
     .page-title { margin: 0; font: 38px/1.1 var(--f-body); color: var(--krem); }
-    .page-sub { margin: 6px 0 0; color: var(--abu); max-width: 68ch; }
+    .page-sub { margin: 6px 0 0; color: var(--abu); max-width: 90ch; }
     .page-title, .page-sub, .dialog p, .hint, .list p, .box-head p, .ver-title, .facts dd, .empty {
       overflow-wrap: anywhere;
     }
@@ -121,7 +124,7 @@
     .dialog.ok { --frame: var(--hijau); }
     .dialog.err { --frame: var(--merah); }
     .dialog.warn { --frame: var(--kuning); }
-    .dialog p { margin: 0 0 6px; max-width: 75ch; }
+    .dialog p { margin: 0 0 6px; max-width: 90ch; }
     .dialog > :last-child { margin-bottom: 0; }
     .dialog > :last-child::after {
       content: " ▼"; content: " ▼" / "";
@@ -197,11 +200,11 @@
     }
     .list > li:first-child { border-top: 0; padding-top: 2px; }
     .list > li:last-child { padding-bottom: 0; }
-    .list p { margin: 4px 0 0; color: var(--abu); max-width: 70ch; }
+    .list p { margin: 4px 0 0; color: var(--abu); max-width: 90ch; }
 
     /* ---- Tabel ---- */
     .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
-    /* Petunjuk geser hanya di layar sempit, tempat kolom kanan terpotong. */
+    /* Petunjuk geser hanya di layar sempit dan tablet, tempat kolom kanan terpotong. */
     .table-hint { display: none; margin: 0 0 8px; color: var(--abu); font-size: 18px; }
     table { width: 100%; border-collapse: collapse; }
     th, td { text-align: left; vertical-align: top; padding: 10px 12px; }
@@ -211,7 +214,7 @@
     th:first-child, td:first-child { padding-left: 0; }
     th:last-child, td:last-child { padding-right: 0; }
     td.num, th.num { text-align: right; white-space: nowrap; }
-    .who { }
+    .who { overflow-wrap: anywhere; }
     .who-sub { display: block; color: var(--abu); font-size: 15px; font-family: var(--f-code); }
     .t-actions { display: flex; gap: 8px; justify-content: flex-end; }
     .mini { width: 100%; margin-top: 8px; font-size: 18px; }
@@ -245,7 +248,7 @@
     .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 18px; }
     .form-grid.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
     .form-actions { margin-top: 18px; display: flex; flex-wrap: wrap; gap: 10px; }
-    .hint { color: var(--abu); max-width: 70ch; }
+    .hint { color: var(--abu); max-width: 90ch; }
 
     /* ---- Utilitas ---- */
     .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
@@ -326,7 +329,18 @@
     }
     #preview-panel[aria-busy="true"] .preview-frame { opacity: .5; }
 
+    /* ---- Layar lebar: tombol versi cukup satu baris ---- */
+    @media (min-width: 1280px) {
+      .ver-actions { max-width: none; }
+    }
+    /* ---- Laptop kecil & tablet: tombol aksi boleh turun baris supaya tabel tidak terpotong ---- */
+    @media (min-width: 761px) and (max-width: 1279px) {
+      .t-actions { flex-wrap: wrap; }
+    }
     /* ---- Layar sempit ---- */
+    @media (max-width: 1000px) {
+      .table-hint { display: block; }
+    }
     @media (max-width: 960px) {
       .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 22px; }
     }
@@ -347,7 +361,6 @@
       .btn { white-space: normal; max-width: 100%; }
       .erow-fields.fields, .erow-fields.photo_sections { grid-template-columns: minmax(0, 1fr); }
       .erow-check label.check { padding: 12px 0 0; }
-      .table-hint { display: block; }
     }
     @media (prefers-reduced-motion: reduce) {
       *, *::before, *::after { animation: none !important; transition: none !important; }
