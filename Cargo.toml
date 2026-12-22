@@ -25,9 +25,10 @@ typst = "0.15"
 typst-pdf = "0.15"
 typst-layout = "0.15"
 typst-as-lib = { version = "0.18.0", features = ["typst-kit-fonts", "typst-kit-embed-fonts"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util", "net"] }
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
 futures-util = "0.3"
+fastrand = "2"
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 ed25519-dalek = "3.0.0"
 hex = "0.4.3"

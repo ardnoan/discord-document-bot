@@ -69,7 +69,8 @@ pub fn configure() -> ApplicationBuilder {
             if settings.enable_gateway && !settings.token.trim().is_empty() && is_serve_process() {
                 tracing::info!("DISCORD_ENABLE_GATEWAY=true — starting background Gateway listener");
                 laravel::task::spawn(async move {
-                    discord_gateway::run_gateway_loop(settings).await;
+                    // Stops only for a cause it has already logged. The web admin keeps running.
+                    let _ = discord_gateway::run_gateway_loop(settings).await;
                 });
             }
 

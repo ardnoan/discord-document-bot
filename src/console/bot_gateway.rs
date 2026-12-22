@@ -17,6 +17,6 @@ pub async fn gateway(
     }
     seeder::ensure_seeded().await?;
     console.success("Menghubungkan ke Discord Gateway... Tekan Ctrl+C untuk berhenti.");
-    discord_gateway::run_gateway_loop((*settings).clone()).await;
-    Ok(())
+    // Only returns when the Gateway stopped for good, so the command fails.
+    Err(discord_gateway::run_gateway_loop((*settings).clone()).await)
 }

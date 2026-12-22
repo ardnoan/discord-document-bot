@@ -586,6 +586,28 @@ pub fn slash_commands_definition() -> Value {
     ])
 }
 
+/// Answer of `GET /gateway/bot`.
+#[derive(Debug)]
+pub struct GatewayInfo {
+    pub url: String,
+    pub session_start_limit: Option<SessionStartLimit>,
+}
+
+/// How many Gateway sessions the bot may still start.
+#[derive(Debug)]
+pub struct SessionStartLimit {
+    pub remaining: u64,
+    /// Milliseconds until the limit resets.
+    pub reset_after: u64,
+}
+
+#[derive(Debug)]
+pub enum GatewayInfoError {
+    /// Discord rejects the bot token.
+    Unauthorized,
+    Unavailable(String),
+}
+
 impl DiscordClient {
     pub fn new(token: String, application_id: String) -> Self {
         Self::with_api_base(token, application_id, DISCORD_API_BASE.into())
@@ -937,23 +959,37 @@ impl DiscordClient {
             .ok_or(FileUrlError::Deleted)
     }
 
-    /// Fetch the Gateway WebSocket URL from Discord (`GET /gateway/bot`).
-    pub async fn get_gateway_url(&self) -> Result<String> {
-        let url = self.api_url("/gateway/bot");
+    /// Fetch the Gateway WebSocket URL and the session limit (`GET /gateway/bot`).
+    pub async fn get_gateway_info(
+        &self,
+        timeout: std::time::Duration,
+    ) -> std::result::Result<GatewayInfo, GatewayInfoError> {
+        let unavailable = |err: reqwest::Error| GatewayInfoError::Unavailable(err.to_string());
         let resp = self
             .http
-            .get(&url)
+            .get(self.api_url("/gateway/bot"))
             .header("Authorization", self.auth_header())
+            .timeout(timeout)
             .send()
             .await
-            .map_err(dc_err)?
-            .error_for_status()
-            .map_err(dc_err)?;
-        let body: Value = resp.json().await.map_err(dc_err)?;
-        let base = body["url"]
-            .as_str()
-            .ok_or_else(|| dc_err("Discord tidak mengembalikan gateway url"))?;
-        Ok(format!("{base}/?v=10&encoding=json"))
+            .map_err(unavailable)?;
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(GatewayInfoError::Unauthorized);
+        }
+        let resp = resp.error_for_status().map_err(unavailable)?;
+        let body: Value = resp.json().await.map_err(unavailable)?;
+        let url = body["url"].as_str().ok_or_else(|| {
+            GatewayInfoError::Unavailable("Discord tidak mengembalikan gateway url".into())
+        })?;
+        // Without a readable limit the bot still connects, as there is nothing to wait for.
+        let limit = &body["session_start_limit"];
+        Ok(GatewayInfo {
+            url: url.into(),
+            session_start_limit: limit["remaining"].as_u64().map(|remaining| SessionStartLimit {
+                remaining,
+                reset_after: limit["reset_after"].as_u64().unwrap_or(0),
+            }),
+        })
     }
 
     /// Bulk-register slash commands (guild-specific if `guild_id` is non-empty, otherwise global).
