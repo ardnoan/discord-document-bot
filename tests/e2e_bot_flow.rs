@@ -4028,7 +4028,11 @@ async fn preview_refuses_while_busy_draining_or_out_of_slots(app: Application) -
 
     // Every shared render slot taken (bot generations).
     use app::services::render_limit;
-    let slots: Vec<_> = std::iter::from_fn(render_limit::try_acquire).collect();
+    // A parallel test may hold one for a moment, and give it back before the request: wait for all.
+    let mut slots = Vec::new();
+    for _ in 0..render_limit::RENDER_SLOTS {
+        slots.push(render_limit::acquire().await);
+    }
     let resp = post().await;
     drop(slots);
     resp.assert_status(429);
@@ -4523,6 +4527,29 @@ async fn slash_and_gateway_create_doc_deliver_end_to_end(app: Application) -> la
 }
 
 /// Discord accepted the file, but its answer doesn't say where: the document is still done.
+/// Discord has the file once it answers 200. A body that never arrives must not keep the user
+/// waiting on "Sedang menyusun dokumen" until the 60-second client timeout.
+#[laravel::test]
+async fn stalled_upload_answer_does_not_hold_up_create_doc(app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let discord = FakeDiscord::start();
+    let draft = draft_with_photo(&app, &discord).await?;
+    discord.clear();
+    discord.stall_body_next("POST", FOLLOWUP);
+
+    let started = std::time::Instant::now();
+    run_create_doc(&discord, click("create_doc")).await?;
+    let took = started.elapsed();
+
+    assert!(took < std::time::Duration::from_secs(20), "{took:?}");
+    assert_eq!(session_status(draft).await?, "completed");
+    assert_eq!(latest_log_file().await?, NO_FILE);
+    assert_eq!(latest_log_status().await?, ("success".to_string(), None));
+    let requests = discord.api_requests();
+    assert_eq!(requests[1].payload()["content"], CREATE_DOC_DONE);
+    Ok(())
+}
+
 #[laravel::test]
 async fn unreadable_upload_answer_still_completes_create_doc(
     app: Application,
@@ -4642,6 +4669,8 @@ async fn sent_document_downloads_from_a_fresh_discord_link(
     let resp = download(&app, log_id.unwrap()).await;
     assert_eq!(resp.status(), 302);
     resp.assert_redirect_to(message["attachments"][0]["url"].as_str().unwrap());
+    resp.assert_header("cache-control", "no-store");
+    resp.assert_header("referrer-policy", "no-referrer");
 
     // Only the message was asked for, as the bot; the file itself is left to the browser.
     let requests = discord.api_requests();

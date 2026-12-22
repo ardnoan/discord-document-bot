@@ -1902,7 +1902,7 @@ pub async fn logs_download(
     Params(id): Params<i64>,
     session: Session,
     discord: Inject<DiscordClient>,
-) -> laravel::Result<Redirect> {
+) -> laravel::Result<Response> {
     let row: Option<LogFileRow> = db::table("generation_logs")
         .select(["file_platform", "file_ref"])
         .filter(col("id").eq(id))
@@ -1913,14 +1913,18 @@ pub async fn logs_download(
         .and_then(|r| SentFile::from_file_ref(r.file_ref.as_deref()?));
     let Some(sent) = sent else {
         session.flash("flash_error", FILE_NOT_RECORDED);
-        return Ok(Redirect::to("/admin/logs"));
+        return Ok(Redirect::to("/admin/logs").into_response());
     };
     match discord.sent_file_url(&sent).await {
-        Ok(url) => Ok(Redirect::to(url)),
+        // The link is signed and short-lived; do not keep it, nor tell Discord this admin's address.
+        Ok(url) => Ok(Redirect::to(url)
+            .into_response()
+            .with_header("cache-control", "no-store")
+            .with_header("referrer-policy", "no-referrer")),
         Err(err) => {
             tracing::warn!(log_id = id, error = ?err, "Document download link not available");
             session.flash("flash_error", err.to_string());
-            Ok(Redirect::to("/admin/logs"))
+            Ok(Redirect::to("/admin/logs").into_response())
         }
     }
 }

@@ -228,12 +228,17 @@ fn discord_cdn_url(url: &str) -> Option<String> {
     trusted.then(|| url.into())
 }
 
+/// How long to wait for the rest of the answer once Discord has accepted a file.
+const SENT_ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+/// How long an admin waits for a download link.
+const FILE_URL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// The location in Discord's answer to a successful upload. `None` is only logged: the file has
-/// already reached the user, so an unreadable answer is not a failure.
+/// already reached the user, so an unreadable or slow answer is not a failure.
 async fn read_sent_file(resp: reqwest::Response) -> Option<SentFile> {
-    let sent = match resp.text().await {
-        Ok(body) => SentFile::from_message(&body),
-        Err(_) => None,
+    let sent = match tokio::time::timeout(SENT_ANSWER_TIMEOUT, resp.text()).await {
+        Ok(Ok(body)) => SentFile::from_message(&body),
+        Ok(Err(_)) | Err(_) => None,
     };
     if sent.is_none() {
         tracing::warn!("Discord accepted a file but its answer has no readable file location");
@@ -908,6 +913,7 @@ impl DiscordClient {
         let resp = self
             .http
             .get(&url)
+            .timeout(FILE_URL_TIMEOUT)
             .header("Authorization", self.auth_header())
             .send()
             .await

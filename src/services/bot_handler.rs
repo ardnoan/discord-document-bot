@@ -774,6 +774,9 @@ pub async fn handle_gateway_message(
                             .await;
                         let upload_ms = t_send.elapsed().as_millis() as i64;
                         let sent = sent_location(&send_res, &doc.filename, size);
+                        if send_res.is_ok() {
+                            complete_claim(&claim).await;
+                        }
                         record_upload_timing(
                             doc.log_id,
                             doc.metrics,
@@ -783,10 +786,7 @@ pub async fn handle_gateway_message(
                         )
                         .await;
                         match send_res {
-                            Ok(_) => {
-                                complete_claim(&claim).await;
-                                return Ok(());
-                            }
+                            Ok(_) => return Ok(()),
                             Err(err) => release_claim_failure(&claim, err.to_string()).await,
                         }
                     }
@@ -1768,11 +1768,14 @@ async fn exec_create_doc_deferred(
     };
     let upload_ms = t_send.elapsed().as_millis() as i64;
     let sent = sent_location(&send_res, &doc.filename, size);
+    // The draft first: a restart in between must not offer an already delivered document again.
+    if send_res.is_ok() {
+        complete_claim(claim).await;
+    }
     record_upload_timing(doc.log_id, doc.metrics, upload_ms, &doc.filename, sent).await;
     if let Err(err) = send_res {
         return Err(release_claim_failure(claim, err.to_string()).await);
     }
-    complete_claim(claim).await;
     if from_button {
         edit_original_or_warn(dc, app_id, token, CREATE_DOC_DONE, &[]).await;
     }

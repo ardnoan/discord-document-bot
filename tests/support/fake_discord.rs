@@ -73,6 +73,8 @@ struct Override {
     path: String,
     /// `None` closes the connection without answering.
     answer: Option<(u16, String)>,
+    /// Send the headers, then keep the connection open without the body.
+    stall_body: bool,
 }
 
 #[derive(Default)]
@@ -129,11 +131,19 @@ impl FakeDiscord {
         self.override_next(method, path, None);
     }
 
+    /// Accept the next `method path` with 200, but never send the promised body.
+    pub fn stall_body_next(&self, method: &str, path: &str) {
+        self.override_next(method, path, Some((200, "{}".into())));
+        let mut overrides = self.state.overrides.lock().unwrap();
+        overrides.last_mut().expect("just added").stall_body = true;
+    }
+
     fn override_next(&self, method: &str, path: &str, answer: Option<(u16, String)>) {
         self.state.overrides.lock().unwrap().push(Override {
             method: method.into(),
             path: format!("/api{path}"),
             answer,
+            stall_body: false,
         });
     }
 
@@ -207,6 +217,7 @@ fn answer(stream: TcpStream, state: &State) -> std::io::Result<()> {
             .position(|o| o.method == request.method && o.path == request.path)
             .map(|i| overrides.remove(i))
     };
+    let stall_body = overridden.as_ref().is_some_and(|o| o.stall_body);
     let (status, kind, bytes) = match overridden {
         Some(Override { answer: None, .. }) => {
             state.requests.lock().unwrap().push(request);
@@ -226,6 +237,11 @@ fn answer(stream: TcpStream, state: &State) -> std::io::Result<()> {
         "HTTP/1.1 {status} Fake\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
         bytes.len()
     )?;
+    if stall_body {
+        stream.flush()?;
+        std::thread::sleep(Duration::from_secs(30));
+        return Ok(());
+    }
     stream.write_all(&bytes)?;
     stream.flush()
 }
