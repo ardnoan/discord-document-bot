@@ -33,6 +33,9 @@ pub const CHOICE_UNAVAILABLE: &str = "Pilihan ini sudah tidak aktif. Jalankan /s
 pub const CREATE_DOC_PENDING: &str = "Sedang menyusun dokumen…";
 /// What the Create Doc message says once the file was posted publicly below it.
 pub const CREATE_DOC_DONE: &str = "Dokumen selesai ✓ — file dikirim di bawah.";
+/// Answer to a button of a draft that is not the user's current one.
+pub const OLD_BUTTON: &str =
+    "Tombol ini bukan untuk draft Anda yang sekarang. Ketik /status untuk melihatnya.";
 /// Answer to Create Doc while a job for the same draft still runs.
 pub const CREATE_DOC_BUSY: &str = "Dokumen sedang disusun.";
 /// Answer to a "Coba lagi" button whose draft was cancelled, completed or replaced.
@@ -1015,9 +1018,62 @@ pub enum Pressed {
     CreateDoc(CreateDocClaim),
 }
 
-/// Handles a button by its `custom_id`. Buttons that need something from the platform, such as
-/// Discord's forms, are handled by the adapter before this.
+/// Adds the current draft's id to the buttons that act on "the" draft (`cancel_doc#42`), at most
+/// `max_len` bytes each. For messages that stay in a chat: a button of an earlier draft must not
+/// touch the current one, nor may someone else's button.
+pub async fn tie_to_draft(
+    user_key: &str,
+    mut rows: ButtonRows,
+    max_len: usize,
+) -> Result<ButtonRows> {
+    if rows.is_empty() {
+        return Ok(rows);
+    }
+    let Some(session) = get_active_session(user_key).await? else {
+        return Ok(rows);
+    };
+    for button in rows.iter_mut().flatten() {
+        let id = button.custom_id.as_str();
+        let skips = id.starts_with("skip_field");
+        let plain = ["create_doc", "cancel_doc", "next_section", "prev_section"].contains(&id);
+        if !skips && !plain && !id.starts_with("open_field:") {
+            continue;
+        }
+        let mut tied = format!("{id}#{}", session.id);
+        if skips && tied.len() > max_len {
+            tied = format!("skip_field#{}", session.id);
+        }
+        if tied.len() <= max_len {
+            button.custom_id = tied;
+        }
+    }
+    Ok(rows)
+}
+
+/// The action and draft of an id made by [`tie_to_draft`]; `None` for other ids.
+pub fn tied_draft(custom_id: &str) -> Option<(&str, i64)> {
+    let (action, draft) = custom_id.rsplit_once('#')?;
+    Some((action, draft.parse().ok()?))
+}
+
+/// Handles a button by its `custom_id`, tied to a draft or not. Buttons that need something from
+/// the platform, such as Discord's forms, are handled by the adapter before this.
 pub async fn press_button(user_key: &str, custom_id: &str) -> Result<Pressed> {
+    let Some((action, draft)) = tied_draft(custom_id) else {
+        return press_plain_button(user_key, custom_id).await;
+    };
+    if action == "create_doc" {
+        // Knows by itself what to say about a draft that is busy or gone.
+        return press_create_doc(user_key, Some(draft)).await;
+    }
+    let current = get_active_session(user_key).await?;
+    if current.is_none_or(|session| session.id != draft) {
+        return Ok(Pressed::Reply(Err(OLD_BUTTON.into())));
+    }
+    press_plain_button(user_key, action).await
+}
+
+async fn press_plain_button(user_key: &str, custom_id: &str) -> Result<Pressed> {
     if catalog::parse_choice_id(custom_id).is_some() {
         let step = start_session_for_choice(user_key, custom_id).await?;
         return Ok(Pressed::Reply(

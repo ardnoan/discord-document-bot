@@ -4834,3 +4834,214 @@ async fn log_tables_offer_download_only_with_a_location(app: Application) -> lar
     }
     Ok(())
 }
+
+const CHANNEL_MESSAGES: &str = "/channels/555666777/messages";
+
+/// A click on the bot's message in channel 555666777.
+fn click_in_channel(custom_id: &str) -> Value {
+    let mut payload = public_click(custom_id);
+    payload["channel_id"] = json!("555666777");
+    payload
+}
+
+#[laravel::test]
+async fn create_doc_waits_out_a_short_rate_limit(app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let discord = FakeDiscord::start();
+    let draft = draft_with_photo(&app, &discord).await?;
+
+    discord.reply_next("POST", FOLLOWUP, 429, r#"{"retry_after":0.02}"#);
+    discord.reply_next("PATCH", ORIGINAL, 429, "error code: 1015\n");
+    run_create_doc(&discord, click_in_channel("create_doc")).await?;
+
+    let requests = discord.api_requests();
+    assert_eq!(
+        methods_and_paths(&requests),
+        [("POST", FOLLOWUP), ("POST", FOLLOWUP), ("PATCH", ORIGINAL), ("PATCH", ORIGINAL)]
+    );
+    // The repeated upload is complete.
+    assert_public_pdf(&requests[1]);
+    assert_eq!(requests[3].payload()["content"], CREATE_DOC_DONE);
+    assert_eq!(session_status(draft).await?, "completed");
+    let agent = requests[0].user_agent.as_deref().unwrap_or_default();
+    assert!(agent.starts_with("DiscordBot (http"), "{agent}");
+    Ok(())
+}
+
+#[laravel::test]
+async fn create_doc_goes_to_the_channel_when_interactions_are_blocked(
+    app: Application,
+) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let discord = FakeDiscord::start();
+    let blocked = r#"{"retry_after":3600}"#;
+
+    let draft = draft_with_photo(&app, &discord).await?;
+    discord.reply_next("POST", FOLLOWUP, 429, blocked);
+    run_create_doc(&discord, click_in_channel("create_doc")).await?;
+    let requests = discord.api_requests();
+    assert_eq!(
+        methods_and_paths(&requests),
+        [("POST", FOLLOWUP), ("POST", CHANNEL_MESSAGES), ("PATCH", ORIGINAL)]
+    );
+    assert_public_pdf(&requests[1]);
+    assert_eq!(requests[1].authorization.as_deref(), Some("Bot test-bot-token"));
+    assert_location_saved(&requests[1]).await?;
+    assert_eq!(session_status(draft).await?, "completed");
+
+    // Nothing gets the file through: the user is told, and can try again.
+    let draft = draft_with_photo(&app, &discord).await?;
+    discord.clear();
+    discord.reply_next("POST", FOLLOWUP, 429, blocked);
+    discord.reply_next("POST", CHANNEL_MESSAGES, 429, blocked);
+    discord.reply_next("PATCH", ORIGINAL, 429, blocked);
+    run_create_doc(&discord, click_in_channel("create_doc")).await?;
+    let requests = discord.api_requests();
+    assert_eq!(requests.len(), 4, "{:?}", methods_and_paths(&requests));
+    assert_eq!(requests[3].path, CHANNEL_MESSAGES);
+    let told = requests[3].payload();
+    assert!(told["content"].as_str().unwrap().contains("membatasi"), "{told}");
+    let retry = told["components"][0]["components"][0]["custom_id"].as_str().unwrap();
+    assert_eq!(retry, format!("create_doc:{draft}"));
+
+    // The retry button in the channel disappears when it is used.
+    let out = handle_direct(click_in_channel(retry)).await?;
+    assert_eq!(out.response["type"], 7, "{}", out.response);
+    assert_eq!(out.response["data"]["components"], json!([]));
+    Ok(())
+}
+
+/// A message by `user` with one photo, handled as the Gateway would.
+async fn drop_photo(
+    client: &app::services::discord::DiscordClient,
+    discord: &FakeDiscord,
+    user: &str,
+) -> laravel::Result<()> {
+    let settings = laravel::config()
+        .section::<app::config::services::BotSettings>()
+        .clone();
+    let message = serde_json::from_value(json!({
+        "id": "31",
+        "channel_id": "555666777",
+        "author": { "id": user, "username": "orang" },
+        "content": "",
+        "attachments": [{
+            "id": "1", "filename": "a.jpg", "content_type": "image/jpeg", "size": 9,
+            "url": discord.photo_url(),
+        }]
+    }))
+    .unwrap();
+    bot_handler::handle_gateway_message(client, &settings, message).await
+}
+
+fn button_ids(payload: &Value) -> Vec<String> {
+    payload["components"][0]["components"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|button| button["custom_id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[laravel::test]
+async fn channel_buttons_disappear_once_used(_app: Application) -> laravel::Result<()> {
+    const OTHER: &str = "700700700700";
+    seeder::ensure_seeded().await?;
+    let now = laravel::now();
+    db::table("discord_users")
+        .insert(values! {
+            discord_user_id: OTHER,
+            role: "user",
+            is_allowed: true,
+            created_at: now.clone(),
+            updated_at: now,
+        })
+        .await?;
+    let discord = FakeDiscord::start();
+    let client = fake_client(&discord);
+    let by_other = |custom_id: &str| {
+        let mut payload = click_in_channel(custom_id);
+        payload["user"]["id"] = json!(OTHER);
+        payload
+    };
+    handle_direct(click("start_doc:d2p")).await?;
+    handle_direct(by_other("start_doc:d2p")).await?;
+    let draft: Option<i64> = db::table("doc_sessions")
+        .filter(col("discord_user_id").eq(ADMIN_KEY))
+        .value("id")
+        .await?;
+    let draft = draft.unwrap();
+
+    drop_photo(&client, &discord, ADMIN_KEY).await?;
+    drop_photo(&client, &discord, OTHER).await?;
+    drop_photo(&client, &discord, ADMIN_KEY).await?;
+    // Only the newest message of each user keeps its buttons.
+    let requests = discord.api_requests();
+    let first = requests[0].answer()["id"].as_str().unwrap().to_string();
+    let first = format!("{CHANNEL_MESSAGES}/{first}");
+    assert_eq!(
+        methods_and_paths(&requests),
+        [
+            ("POST", CHANNEL_MESSAGES),
+            ("POST", CHANNEL_MESSAGES),
+            ("POST", CHANNEL_MESSAGES),
+            ("PATCH", first.as_str()),
+        ]
+    );
+    assert_eq!(requests[3].payload(), json!({ "components": [] }));
+    let ids = button_ids(&requests[2].payload());
+    assert_eq!(ids, [format!("create_doc#{draft}"), format!("cancel_doc#{draft}")]);
+
+    // Someone else's click changes neither the message nor any draft.
+    for id in &ids {
+        let out = handle_direct(by_other(id)).await?;
+        assert_ephemeral_notice(id, &out.response);
+        assert!(out.deferred.is_none(), "{id}");
+    }
+
+    let out = handle_direct(click_in_channel(&ids[0])).await?;
+    assert_eq!(out.response["type"], 7, "{}", out.response);
+    assert_eq!(out.response["data"]["components"], json!([]));
+    assert!(content_of_body(&out.response).contains("Sedang menyusun"));
+    bot_handler::run_deferred_job(&client, out.deferred.unwrap()).await;
+    assert_eq!(session_status(draft).await?, "completed");
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_public_guided_draft_stays_in_one_message(_app: Application) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let choice = guided_uat_choice("uat-satu").await?;
+    let pick = |menu: String| {
+        let mut payload = select_choice(&choice);
+        payload["data"]["custom_id"] = json!(menu);
+        payload["message"] = json!({ "id": "800", "flags": 0 });
+        payload
+    };
+    let menu = select_choice(&choice)["data"]["custom_id"].as_str().unwrap().to_string();
+    // Picking from someone else's menu leaves it there.
+    let out = handle_direct(pick(format!("{menu}#123"))).await?;
+    assert_ephemeral_notice("menu of another user", &out.response);
+
+    let out = handle_direct(pick(format!("{menu}#{ADMIN_KEY}"))).await?;
+    assert_eq!(out.response["type"], 7, "{}", out.response);
+    let open = button_ids(&out.response["data"])[0].clone();
+    assert!(open.starts_with("open_field:project_name#"), "{open}");
+
+    let modal = handle_direct(click_in_channel(&open)).await?;
+    let modal_id = modal.response["data"]["custom_id"].as_str().unwrap().to_string();
+    let mut submit = modal_submit("project_name", "IBSS", true);
+    submit["data"]["custom_id"] = json!(modal_id);
+    submit["message"] = json!({ "id": "800", "flags": 0 });
+    let out = handle_direct(submit.clone()).await?;
+    assert_eq!(out.response["type"], 7, "{}", out.response);
+    assert!(content_of_body(&out.response).contains("Catatan"), "{}", out.response);
+    let ids = button_ids(&out.response["data"]);
+    assert!(ids.iter().any(|id| id.starts_with("skip_field:notes#")), "{ids:?}");
+
+    // A form left open from before a new draft must not fill the new one.
+    handle_direct(pick(format!("{menu}#{ADMIN_KEY}"))).await?;
+    let out = handle_direct(submit).await?;
+    assert_ephemeral_notice("old form", &out.response);
+    Ok(())
+}

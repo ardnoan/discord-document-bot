@@ -14,8 +14,7 @@ use crate::services::background::{
     MESSAGE_TURN, PANIC_RESTART_WAIT, UserQueue, restart_after_panic,
 };
 use crate::services::flow::{
-    self, CREATE_DOC_DONE, CREATE_DOC_PENDING, CREATE_DOC_RETRY_PREFIX, CreateDocClaim,
-    IncomingPhoto, Person, Pressed,
+    self, CREATE_DOC_DONE, CREATE_DOC_PENDING, CreateDocClaim, IncomingPhoto, Person, Pressed,
 };
 use crate::services::telegram::{
     CallbackQuery, MAX_CALLBACK_BYTES, MAX_DOWNLOAD_BYTES, MAX_POPUP_CHARS, Message,
@@ -47,9 +46,6 @@ const TROUBLE: &str =
     "Ada gangguan, pesan terakhir mungkin belum tersimpan. Cek `/status` sebelum mengirimnya lagi.";
 
 const GENERATING: &str = "Dokumen Anda sedang disusun. Tunggu sampai selesai, ya.";
-
-const OLD_BUTTON: &str =
-    "Tombol ini milik draft lama. Ketik /status untuk melihat draft yang sekarang.";
 
 /// Image files the document pipeline can read. iPhones send HEIC, which it can't.
 const READABLE_IMAGES: [&str; 6] = [
@@ -321,49 +317,6 @@ pub async fn handle(client: &TelegramClient, settings: &BotSettings, work: Work)
     done
 }
 
-/// Adds the current draft's id to the buttons that act on "the" draft (`cancel_doc#42`). Messages
-/// stay in a Telegram chat, and a button from an earlier draft must not touch the current one.
-async fn tie_to_draft(user_key: &str, mut rows: ButtonRows) -> Result<ButtonRows> {
-    if rows.is_empty() {
-        return Ok(rows);
-    }
-    let Some(session) = flow::get_active_session(user_key).await? else {
-        return Ok(rows);
-    };
-    for button in rows.iter_mut().flatten() {
-        let id = button.custom_id.as_str();
-        let skips = id.starts_with("skip_field");
-        if !skips && !["create_doc", "cancel_doc", "next_section", "prev_section"].contains(&id) {
-            continue;
-        }
-        let mut tied = format!("{id}#{}", session.id);
-        if skips && tied.len() > MAX_CALLBACK_BYTES {
-            tied = format!("skip_field#{}", session.id);
-        }
-        button.custom_id = tied;
-    }
-    Ok(rows)
-}
-
-/// [`flow::press_button`] for a button that may be tied to a draft.
-async fn press(user_key: &str, data: &str) -> Result<Pressed> {
-    let tied = data
-        .rsplit_once('#')
-        .and_then(|(action, id)| Some((action, id.parse::<i64>().ok()?)));
-    let Some((action, draft)) = tied else {
-        return flow::press_button(user_key, data).await;
-    };
-    if action == "create_doc" {
-        // Knows by itself what to say about a draft that is busy or gone.
-        return flow::press_button(user_key, &format!("{CREATE_DOC_RETRY_PREFIX}{draft}")).await;
-    }
-    let current = flow::get_active_session(user_key).await?;
-    if current.is_none_or(|session| session.id != draft) {
-        return Ok(Pressed::Reply(Err(OLD_BUTTON.into())));
-    }
-    flow::press_button(user_key, action).await
-}
-
 /// The sender when they may use the bot here; otherwise they get told why not.
 async fn admit(
     client: &TelegramClient,
@@ -475,7 +428,7 @@ async fn handle_message(
             }
         }
     };
-    let rows = tie_to_draft(key, rows).await?;
+    let rows = flow::tie_to_draft(key, rows, MAX_CALLBACK_BYTES).await?;
     client.send_message(chat, &content, &rows).await?;
     Ok(())
 }
@@ -523,7 +476,7 @@ async fn handle_photos(
     } else {
         format!("{content}\n\n{notice}")
     };
-    let rows = tie_to_draft(&person.key, rows).await?;
+    let rows = flow::tie_to_draft(&person.key, rows, MAX_CALLBACK_BYTES).await?;
     client.send_message(chat, &content, &rows).await?;
     Ok(())
 }
@@ -546,7 +499,7 @@ async fn handle_button(
         return Ok(());
     };
     let chat = message.chat.id;
-    let pressed = press(&person.key, query.data.as_deref().unwrap_or("")).await;
+    let pressed = flow::press_button(&person.key, query.data.as_deref().unwrap_or("")).await;
     // Whatever happens next, the button must stop spinning. Telegram refuses answers to presses
     // that waited too long, for example while the bot was down; the press itself still counts.
     let popup = match &pressed {
@@ -562,7 +515,7 @@ async fn handle_button(
     match pressed? {
         // The next step takes the place of the message, so a used button can't be pressed again.
         Pressed::Reply(Ok((content, rows))) => {
-            let rows = tie_to_draft(&person.key, rows).await?;
+            let rows = flow::tie_to_draft(&person.key, rows, MAX_CALLBACK_BYTES).await?;
             replace(client, chat, message.message_id, &content, &rows).await?;
         }
         Pressed::Reply(Err(notice)) => {

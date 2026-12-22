@@ -18,6 +18,7 @@ pub struct Recorded {
     pub method: String,
     pub path: String,
     pub authorization: Option<String>,
+    pub user_agent: Option<String>,
     content_type: String,
     body: Vec<u8>,
     answer: Vec<u8>,
@@ -183,7 +184,8 @@ fn answer(stream: TcpStream, state: &State) -> std::io::Result<()> {
     let method = words.next().unwrap_or_default().to_string();
     let path = words.next().unwrap_or_default().to_string();
 
-    let (mut authorization, mut content_type, mut length) = (None, String::new(), 0usize);
+    let (mut authorization, mut user_agent) = (None, None);
+    let (mut content_type, mut length) = (String::new(), 0usize);
     loop {
         let mut header = String::new();
         reader.read_line(&mut header)?;
@@ -193,6 +195,7 @@ fn answer(stream: TcpStream, state: &State) -> std::io::Result<()> {
         let value = value.trim();
         match name.to_ascii_lowercase().as_str() {
             "authorization" => authorization = Some(value.to_string()),
+            "user-agent" => user_agent = Some(value.to_string()),
             "content-type" => content_type = value.to_string(),
             "content-length" => length = value.parse().unwrap_or(0),
             _ => {}
@@ -205,6 +208,7 @@ fn answer(stream: TcpStream, state: &State) -> std::io::Result<()> {
         method,
         path,
         authorization,
+        user_agent,
         content_type,
         body,
         answer: Vec::new(),

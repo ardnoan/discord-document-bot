@@ -1,6 +1,12 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use laravel::{Error as LError, Result};
+use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
 use reqwest::multipart::{Form, Part};
+use reqwest::{RequestBuilder, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -11,6 +17,51 @@ use crate::services::stored_file::StoredFile;
 use crate::services::ui::{ButtonDef, ButtonStyle, SelectDef};
 
 pub const DISCORD_API_BASE: &str = "https://discord.com/api/v10";
+
+/// Discord requires this form, `DiscordBot (<library url>, <version>)`, and may block others.
+const USER_AGENT: &str = "DiscordBot (https://docs.rs/reqwest, 0.13)";
+
+// How long a request may keep trying while Discord answers 429. Free hosting shares its address
+// with other bots, so Discord can refuse this one for what they did.
+/// Discord waits 3 seconds for the answer to an interaction.
+const CALLBACK_PATIENCE: Duration = Duration::from_secs(2);
+const MESSAGE_PATIENCE: Duration = Duration::from_secs(45);
+/// A document first goes out as the answer to its interaction, then as an ordinary message.
+const FOLLOWUP_PATIENCE: Duration = Duration::from_secs(15);
+const CHANNEL_FILE_PATIENCE: Duration = Duration::from_secs(90);
+
+/// Why Discord did not take a request.
+#[derive(Debug, thiserror::Error)]
+enum SendError {
+    #[error("Discord sedang membatasi kiriman dari server bot (429). Coba lagi beberapa menit lagi")]
+    RateLimited,
+    #[error("{0}")]
+    Failed(String),
+}
+
+/// A finished document to upload.
+pub struct FileMessage<'a> {
+    pub content: &'a str,
+    pub filename: &'a str,
+    pub mime_type: &'a str,
+    pub bytes: bytes::Bytes,
+}
+
+impl FileMessage<'_> {
+    fn form(&self, payload: &Value) -> Form {
+        let mut headers = HeaderMap::new();
+        if let Ok(mime) = HeaderValue::from_str(self.mime_type) {
+            headers.insert(CONTENT_TYPE, mime);
+        }
+        // Shared, not copied, when the upload has to be sent again.
+        let part = Part::stream_with_length(self.bytes.clone(), self.bytes.len() as u64)
+            .file_name(self.filename.to_string())
+            .headers(headers);
+        Form::new()
+            .text("payload_json", payload.to_string())
+            .part("files[0]", part)
+    }
+}
 
 // Interaction types
 pub const INTERACTION_PING: u8 = 1;
@@ -76,6 +127,8 @@ pub struct DiscordClient {
     api_base: String,
     token: String,
     application_id: String,
+    /// See [`Self::swap_newest_prompt`].
+    prompts: Arc<Mutex<HashMap<String, (String, String)>>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -595,6 +648,7 @@ impl DiscordClient {
     #[doc(hidden)]
     pub fn with_api_base(token: String, application_id: String, api_base: String) -> Self {
         let http = reqwest::Client::builder()
+            .user_agent(USER_AGENT)
             .timeout(std::time::Duration::from_secs(60))
             .build()
             .expect("build reqwest client");
@@ -603,6 +657,22 @@ impl DiscordClient {
             api_base,
             token,
             application_id,
+            prompts: Arc::default(),
+        }
+    }
+
+    /// Remembers the channel and id of the newest public message with buttons for a user (`None`:
+    /// there is none now), and returns the one before. Lost at a restart; old buttons then just
+    /// stay and explain themselves.
+    pub fn swap_newest_prompt(
+        &self,
+        user_id: &str,
+        newest: Option<(String, String)>,
+    ) -> Option<(String, String)> {
+        let mut prompts = self.prompts.lock().unwrap_or_else(|p| p.into_inner());
+        match newest {
+            Some(newest) => prompts.insert(user_id.to_string(), newest),
+            None => prompts.remove(user_id),
         }
     }
 
@@ -618,6 +688,60 @@ impl DiscordClient {
         format!("Bot {}", self.token.trim())
     }
 
+    /// Sends the request `build` makes, again and again while Discord answers 429, for at most
+    /// `patience`. Discord did nothing with a request it answered that way, so repeating is safe.
+    async fn send(
+        &self,
+        what: &str,
+        patience: Duration,
+        build: impl Fn() -> RequestBuilder,
+    ) -> std::result::Result<Response, SendError> {
+        let started = Instant::now();
+        let mut backoff = Duration::from_secs(1);
+        loop {
+            let resp = build().send().await.map_err(|err| {
+                // The URL can hold an interaction token.
+                SendError::Failed(format!("Discord {what} failed: {}", err.without_url()))
+            })?;
+            let status = resp.status();
+            if status.is_success() {
+                return Ok(resp);
+            }
+            let header = |name: &str| {
+                let value = resp.headers().get(name)?.to_str().ok()?;
+                Some(value.to_string())
+            };
+            let after = header("retry-after");
+            let scope = header("x-ratelimit-scope");
+            let body = resp.text().await.unwrap_or_default();
+            if status != StatusCode::TOO_MANY_REQUESTS {
+                return Err(SendError::Failed(format!(
+                    "Discord {what} error ({status}): {body}"
+                )));
+            }
+            let asked = serde_json::from_str::<Value>(&body)
+                .ok()
+                .and_then(|body| body["retry_after"].as_f64())
+                .or_else(|| after.as_deref()?.trim().parse().ok())
+                .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok());
+            let wait = asked.unwrap_or(backoff);
+            backoff = (backoff * 2).min(Duration::from_secs(20));
+            let again = started.elapsed() + wait <= patience;
+            tracing::warn!(
+                request = what,
+                wait_ms = wait.as_millis() as i64,
+                again,
+                scope = scope.as_deref().unwrap_or("-"),
+                body = %truncate_str(body.trim(), 200),
+                "Discord rate limited a request (429)"
+            );
+            if !again {
+                return Err(SendError::RateLimited);
+            }
+            tokio::time::sleep(wait).await;
+        }
+    }
+
     /// Respond directly to a Gateway `INTERACTION_CREATE` event via REST callback.
     pub async fn create_interaction_callback(
         &self,
@@ -628,134 +752,132 @@ impl DiscordClient {
         let url = self.api_url(format_args!(
             "/interactions/{interaction_id}/{interaction_token}/callback"
         ));
-        let resp = self
-            .http
-            .post(&url)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| dc_err(format!("Discord interaction callback failed: {e}")))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(dc_err(format!(
-                "Discord callback error ({status}): {body}"
-            )));
-        }
+        self.send("callback", CALLBACK_PATIENCE, || {
+            self.http.post(&url).json(&payload)
+        })
+        .await?;
         Ok(())
     }
 
-    /// Edit the original deferred interaction reply (text + optional buttons).
+    fn original_url(&self, app_id: &str, interaction_token: &str) -> String {
+        self.api_url(format_args!(
+            "/webhooks/{app_id}/{interaction_token}/messages/@original"
+        ))
+    }
+
+    /// Edit the original deferred interaction reply (text + optional buttons), trying for at most
+    /// `patience` while Discord limits the bot.
     pub async fn edit_interaction_response(
         &self,
         app_id: &str,
         interaction_token: &str,
         content: &str,
         rows: &[Vec<ButtonDef>],
-    ) -> Result<Value> {
-        let url = self.api_url(format_args!(
-            "/webhooks/{app_id}/{interaction_token}/messages/@original"
-        ));
-        let mut payload = json!({ "content": truncate_str(content, 1950) });
-        payload["components"] = if rows.is_empty() {
-            json!([])
-        } else {
-            build_components(rows)
-        };
-        let resp = self
-            .http
-            .patch(&url)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| dc_err(format!("Discord edit response failed: {e}")))?;
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            return Err(dc_err(format!(
-                "Discord edit response error ({status}): {text}"
-            )));
-        }
-        Ok(serde_json::from_str(&text).unwrap_or(Value::Null))
+        patience: Duration,
+    ) -> Result<()> {
+        let url = self.original_url(app_id, interaction_token);
+        let payload = json!({
+            "content": truncate_str(content, 1950),
+            "components": build_components(rows),
+        });
+        self.send("edit response", patience, || {
+            self.http.patch(&url).json(&payload)
+        })
+        .await?;
+        Ok(())
     }
 
     /// Edit the original deferred interaction reply and attach a generated file (.pdf / .docx).
+    /// While Discord limits the bot, the file goes to `channel_id` instead.
     pub async fn edit_interaction_with_file(
         &self,
         app_id: &str,
         interaction_token: &str,
-        content: &str,
-        filename: &str,
-        mime_type: &str,
-        bytes: Vec<u8>,
+        channel_id: Option<&str>,
+        file: &FileMessage<'_>,
     ) -> Result<Option<SentFile>> {
-        let url = self.api_url(format_args!(
-            "/webhooks/{app_id}/{interaction_token}/messages/@original"
-        ));
+        let url = self.original_url(app_id, interaction_token);
         let payload = json!({
-            "content": truncate_str(content, 1950),
+            "content": truncate_str(file.content, 1950),
             "components": [],
             "allowed_mentions": no_mentions(),
         });
-        let file_part = Part::bytes(bytes)
-            .file_name(filename.to_string())
-            .mime_str(mime_type)
-            .map_err(dc_err)?;
-        let form = Form::new()
-            .text("payload_json", payload.to_string())
-            .part("files[0]", file_part);
-
-        let resp = self
-            .http
-            .patch(&url)
-            .multipart(form)
-            .send()
-            .await
-            .map_err(|e| dc_err(format!("Discord upload doc failed: {e}")))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(dc_err(format!(
-                "Discord upload doc error ({status}): {body}"
-            )));
-        }
-        Ok(read_sent_file(resp).await)
+        let sent = self
+            .send("upload doc", FOLLOWUP_PATIENCE, || {
+                self.http.patch(&url).multipart(file.form(&payload))
+            })
+            .await;
+        self.or_to_channel(sent, channel_id, file).await
     }
 
     /// Post a new, public followup message for the interaction with a generated file attached.
+    /// While Discord limits the bot, the file goes to `channel_id` instead.
     pub async fn send_followup_with_file(
         &self,
         app_id: &str,
         interaction_token: &str,
-        content: &str,
-        filename: &str,
-        mime_type: &str,
-        bytes: Vec<u8>,
+        channel_id: Option<&str>,
+        file: &FileMessage<'_>,
     ) -> Result<Option<SentFile>> {
         let url = self.api_url(format_args!("/webhooks/{app_id}/{interaction_token}"));
-        let file_part = Part::bytes(bytes)
-            .file_name(filename.to_string())
-            .mime_str(mime_type)
-            .map_err(dc_err)?;
-        let form = Form::new()
-            .text("payload_json", followup_file_payload(content).to_string())
-            .part("files[0]", file_part);
+        let payload = followup_file_payload(file.content);
+        let sent = self
+            .send("followup doc", FOLLOWUP_PATIENCE, || {
+                self.http.post(&url).multipart(file.form(&payload))
+            })
+            .await;
+        self.or_to_channel(sent, channel_id, file).await
+    }
 
-        let resp = self
-            .http
-            .post(&url)
-            .multipart(form)
-            .send()
-            .await
-            .map_err(|e| dc_err(format!("Discord followup doc failed: {e}")))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(dc_err(format!(
-                "Discord followup doc error ({status}): {body}"
-            )));
-        }
+    /// Interaction answers carry no bot token, so Discord counts them for the server's address,
+    /// which other bots share. A channel message counts for this bot alone.
+    async fn or_to_channel(
+        &self,
+        sent: std::result::Result<Response, SendError>,
+        channel_id: Option<&str>,
+        file: &FileMessage<'_>,
+    ) -> Result<Option<SentFile>> {
+        let resp = match (sent, channel_id) {
+            (Err(SendError::RateLimited), Some(channel_id)) => self
+                .post_channel_file(channel_id, file)
+                .await
+                // The bot may not be a member there; what stopped it first is the real reason.
+                .map_err(|err| {
+                    tracing::warn!(error = %err, "Sending the document to the channel failed too");
+                    SendError::RateLimited
+                })?,
+            (sent, _) => sent?,
+        };
         Ok(read_sent_file(resp).await)
+    }
+
+    async fn post_channel_file(
+        &self,
+        channel_id: &str,
+        file: &FileMessage<'_>,
+    ) -> std::result::Result<Response, SendError> {
+        let url = self.api_url(format_args!("/channels/{channel_id}/messages"));
+        let payload = followup_file_payload(file.content);
+        self.send("send file", CHANNEL_FILE_PATIENCE, || {
+            self.http
+                .post(&url)
+                .header("Authorization", self.auth_header())
+                .multipart(file.form(&payload))
+        })
+        .await
+    }
+
+    /// Takes the buttons off one of the bot's own channel messages. Cosmetic, so tried once.
+    pub async fn remove_buttons(&self, channel_id: &str, message_id: &str) -> Result<()> {
+        let url = self.api_url(format_args!("/channels/{channel_id}/messages/{message_id}"));
+        self.send("remove buttons", Duration::ZERO, || {
+            self.http
+                .patch(&url)
+                .header("Authorization", self.auth_header())
+                .json(&json!({ "components": [] }))
+        })
+        .await?;
+        Ok(())
     }
 
     /// Send a regular message in a Discord channel/DM (used by Gateway mode).
@@ -778,32 +900,25 @@ impl DiscordClient {
         channel_id: &str,
         content: &str,
         select: &SelectDef,
-    ) -> Result<()> {
+    ) -> Result<Value> {
         let payload = json!({
             "content": truncate_str(content, 1950),
             "components": build_select_components(select),
         });
-        self.post_channel_message(channel_id, &payload).await?;
-        Ok(())
+        self.post_channel_message(channel_id, &payload).await
     }
 
     async fn post_channel_message(&self, channel_id: &str, payload: &Value) -> Result<Value> {
         let url = self.api_url(format_args!("/channels/{channel_id}/messages"));
         let resp = self
-            .http
-            .post(&url)
-            .header("Authorization", self.auth_header())
-            .json(payload)
-            .send()
-            .await
-            .map_err(|e| dc_err(format!("Discord send message failed: {e}")))?;
-        let status = resp.status();
+            .send("send message", MESSAGE_PATIENCE, || {
+                self.http
+                    .post(&url)
+                    .header("Authorization", self.auth_header())
+                    .json(payload)
+            })
+            .await?;
         let text = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            return Err(dc_err(format!(
-                "Discord send message error ({status}): {text}"
-            )));
-        }
         Ok(serde_json::from_str(&text).unwrap_or(Value::Null))
     }
 
@@ -811,35 +926,9 @@ impl DiscordClient {
     pub async fn send_channel_file(
         &self,
         channel_id: &str,
-        content: &str,
-        filename: &str,
-        mime_type: &str,
-        bytes: Vec<u8>,
+        file: &FileMessage<'_>,
     ) -> Result<Option<SentFile>> {
-        let url = self.api_url(format_args!("/channels/{channel_id}/messages"));
-        let payload = followup_file_payload(content);
-        let file_part = Part::bytes(bytes)
-            .file_name(filename.to_string())
-            .mime_str(mime_type)
-            .map_err(dc_err)?;
-        let form = Form::new()
-            .text("payload_json", payload.to_string())
-            .part("files[0]", file_part);
-        let resp = self
-            .http
-            .post(&url)
-            .header("Authorization", self.auth_header())
-            .multipart(form)
-            .send()
-            .await
-            .map_err(|e| dc_err(format!("Discord send file failed: {e}")))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(dc_err(format!(
-                "Discord send file error ({status}): {body}"
-            )));
-        }
+        let resp = self.post_channel_file(channel_id, file).await?;
         Ok(read_sent_file(resp).await)
     }
 
