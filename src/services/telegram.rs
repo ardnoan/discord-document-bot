@@ -6,6 +6,7 @@
 use std::time::Duration;
 
 use laravel::Result;
+use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
 use reqwest::multipart::{Form, Part};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -30,7 +31,7 @@ const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
 /// Telegram's limits are 4096 and 1024 characters after formatting.
 const MAX_TEXT_CHARS: usize = 3500;
 const MAX_CAPTION_CHARS: usize = 900;
-const MAX_CALLBACK_BYTES: usize = 64;
+pub const MAX_CALLBACK_BYTES: usize = 64;
 /// Longest text in a popup.
 pub const MAX_POPUP_CHARS: usize = 200;
 
@@ -116,6 +117,7 @@ pub struct PhotoSize {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Document {
     pub file_id: String,
+    pub file_name: Option<String>,
     pub mime_type: Option<String>,
     pub file_size: Option<u64>,
 }
@@ -127,6 +129,8 @@ pub struct Message {
     pub chat: Chat,
     pub text: Option<String>,
     pub caption: Option<String>,
+    /// Shared by the messages of one album.
+    pub media_group_id: Option<String>,
     /// The same photo in several sizes.
     #[serde(default)]
     pub photo: Vec<PhotoSize>,
@@ -341,19 +345,19 @@ impl TelegramClient {
         chat_id: i64,
         file: OutgoingFile,
     ) -> Result<Option<StoredFile>> {
-        let mime = file
-            .mime_type
-            .parse::<reqwest::header::HeaderValue>()
-            .map(|_| file.mime_type.as_str())
-            .unwrap_or("application/octet-stream");
         let caption = to_html(&shorten(&file.caption, MAX_CAPTION_CHARS));
+        // Shared, not copied, when the upload has to be sent again.
+        let bytes = bytes::Bytes::from(file.bytes);
+        let size = bytes.len();
+        let mut headers = HeaderMap::new();
+        if let Ok(mime) = HeaderValue::from_str(&file.mime_type) {
+            headers.insert(CONTENT_TYPE, mime);
+        }
         let message = self
             .send("sendDocument", UPLOAD_TIMEOUT, |request| {
-                let part = Part::bytes(file.bytes.clone()).file_name(file.filename.clone());
-                let part = match part.mime_str(mime) {
-                    Ok(part) => part,
-                    Err(_) => Part::bytes(file.bytes.clone()).file_name(file.filename.clone()),
-                };
+                let part = Part::stream_with_length(bytes.clone(), size as u64)
+                    .file_name(file.filename.clone())
+                    .headers(headers.clone());
                 request.multipart(
                     Form::new()
                         .text("chat_id", chat_id.to_string())
@@ -375,7 +379,7 @@ impl TelegramClient {
                 "file_id": file_id,
             }),
             filename: file.filename.clone(),
-            size: file.bytes.len() as i64,
+            size: size as i64,
         }))
     }
 

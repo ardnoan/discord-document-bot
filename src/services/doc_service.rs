@@ -73,6 +73,9 @@ pub struct SessionPhotoRow {
     pub sort_order: i32,
 }
 
+/// See its use in [`generate_document_for_session`].
+static PHOTO_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
 /// Downloads the photos of a draft from the platform they were sent on.
 pub trait PhotoSource: Sync {
     fn fetch(&self, photo: &SessionPhotoRow) -> impl Future<Output = Result<Vec<u8>>> + Send;
@@ -232,11 +235,19 @@ pub async fn generate_document_for_session(
         metrics.raw_total_kb += raw_kb;
 
         let t_proc = Instant::now();
-        let processed = process_image(
-            &raw,
+        let (max_width, quality) = (
             schema.image_rules.max_width_px,
             schema.image_rules.jpeg_quality,
-        )
+        );
+        // Decoding is the hungriest step, so all jobs together do one photo at a time. The permit
+        // goes along: the photo keeps its memory even if this job is dropped meanwhile.
+        let permit = PHOTO_SLOT.acquire().await.map_err(lerr)?;
+        let processed = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            process_image(&raw, max_width, quality)
+        })
+        .await
+        .map_err(lerr)?
         .map_err(|e| lerr(format!("Gagal memproses foto #{}: {e}", idx + 1)))?;
         let proc_ms = t_proc.elapsed().as_millis() as i64;
         let out_kb = to_kb(processed.jpeg_bytes.len());

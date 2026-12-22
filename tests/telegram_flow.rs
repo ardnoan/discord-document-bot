@@ -170,7 +170,11 @@ async fn a_document_is_made_from_start_to_finish(_app: Application) -> laravel::
         "{}",
         calls[0].text()
     );
-    assert_eq!(calls[0].buttons(), ["create_doc", "cancel_doc"]);
+    let [create, cancel] = calls[0].buttons()[..] else {
+        panic!("{:?}", calls[0].buttons());
+    };
+    assert!(create.starts_with("create_doc#") && cancel.starts_with("cancel_doc#"));
+    let create = create.to_string();
     assert_eq!(
         photo_rows().await?,
         [
@@ -182,7 +186,7 @@ async fn a_document_is_made_from_start_to_finish(_app: Application) -> laravel::
         ]
     );
 
-    let calls = send(&telegram, vec![press("create_doc")]).await?;
+    let calls = send(&telegram, vec![press(&create)]).await?;
     assert_eq!(
         methods(&calls),
         [
@@ -207,7 +211,7 @@ async fn a_document_is_made_from_start_to_finish(_app: Application) -> laravel::
     assert_eq!(draft_status().await?, "completed");
 
     // Pressing it again does nothing but tell why.
-    let calls = send(&telegram, vec![press("create_doc")]).await?;
+    let calls = send(&telegram, vec![press(&create)]).await?;
     assert_eq!(methods(&calls), ["answerCallbackQuery"]);
     assert_eq!(calls[0].params["show_alert"], true);
     Ok(())
@@ -260,13 +264,16 @@ async fn fields_are_answered_by_typing(_app: Application) -> laravel::Result<()>
     assert!(calls[0].text().contains("Catatan"), "{}", calls[0].text());
     // The long field key doesn't fit in a Telegram button.
     assert!(
-        calls[0].buttons().contains(&"skip_field"),
+        calls[0]
+            .buttons()
+            .iter()
+            .any(|b| b.starts_with("skip_field#")),
         "{:?}",
         calls[0].buttons()
     );
     let calls = send(&telegram, vec![press("skip_field")]).await?;
     assert!(calls[1].text().contains("Lokasi"), "{}", calls[1].text());
-    assert!(calls[1].buttons().contains(&"skip_field:lokasi"));
+    assert!(calls[1].buttons()[0].starts_with("skip_field:lokasi#"));
     let calls = send(&telegram, vec![text("/skip")]).await?;
     assert!(calls[0].text().contains("Bukti"), "{}", calls[0].text());
 
@@ -597,5 +604,126 @@ async fn admin_downloads_a_telegram_document_through_the_server(
     let resp = app.get(&path).await;
     assert_eq!(resp.status(), 302);
     resp.assert_redirect_to("/admin/login");
+    Ok(())
+}
+
+async fn draft_id() -> laravel::Result<i64> {
+    let id: Option<i64> = db::table("doc_sessions")
+        .order_by(col("id").desc())
+        .value("id")
+        .await?;
+    Ok(id.unwrap())
+}
+
+#[laravel::test]
+async fn buttons_of_an_earlier_draft_leave_the_current_one_alone(
+    _app: Application,
+) -> laravel::Result<()> {
+    let telegram = ready().await?;
+    let d2p = choice(&telegram, "Foto saja").await?;
+    send(&telegram, vec![press(&d2p)]).await?;
+    let old = draft_id().await?;
+    send(&telegram, vec![press(&d2p)]).await?;
+    send(&telegram, vec![photo("FOTO-1")]).await?;
+
+    for action in ["cancel_doc", "next_section", "create_doc", "skip_field"] {
+        let calls = send(&telegram, vec![press(&format!("{action}#{old}"))]).await?;
+        assert_eq!(methods(&calls), ["answerCallbackQuery"], "{action}");
+        assert_eq!(calls[0].params["show_alert"], true, "{action}");
+        assert_eq!(draft_status().await?, "collecting_photos", "{action}");
+    }
+    let current = draft_id().await?;
+    send(&telegram, vec![press(&format!("cancel_doc#{current}"))]).await?;
+    assert_eq!(draft_status().await?, "cancelled");
+    Ok(())
+}
+
+#[laravel::test]
+async fn nothing_is_dropped_without_a_word(_app: Application) -> laravel::Result<()> {
+    let telegram = ready().await?;
+    let d2p = choice(&telegram, "Foto saja").await?;
+    send(&telegram, vec![press(&d2p)]).await?;
+
+    // An album's caption is on one photo only; an unnamed type is judged by the file name.
+    let album = |id: &str, photos: [(&str, Option<&str>); 3]| {
+        photos
+            .map(|(file_id, caption)| {
+                let mut item = photo(file_id);
+                item["message"]["media_group_id"] = json!(id);
+                item["message"]["caption"] = json!(caption);
+                item
+            })
+            .to_vec()
+    };
+    let one = album("1", [("A", None), ("B", Some("Ruang server")), ("C", None)]);
+    send(&telegram, one).await?;
+    let own = album("2", [("E", Some("Pintu")), ("F", None), ("G", Some("Rak"))]);
+    send(&telegram, own).await?;
+    let file = json!({ "document": { "file_id": "D", "file_name": "IMG_1.JPG" } });
+    send(&telegram, vec![message(BUDI, file)]).await?;
+    let caption = |text: &str| Some(text.to_string());
+    assert_eq!(
+        photo_rows().await?,
+        [
+            ("A".to_string(), caption("Ruang server")),
+            ("B".to_string(), caption("Ruang server")),
+            ("C".to_string(), caption("Ruang server")),
+            ("E".to_string(), caption("Pintu")),
+            ("F".to_string(), None),
+            ("G".to_string(), caption("Rak")),
+            ("D".to_string(), None),
+        ]
+    );
+
+    // Above the limit of 30.
+    let many = (0..28).map(|i| photo(&format!("X{i}"))).collect();
+    let calls = send(&telegram, many).await?;
+    let reply = calls[0].text();
+    assert!(reply.contains("23 foto tersimpan"), "{reply}");
+    assert!(reply.contains("5 foto lain"), "{reply}");
+
+    let calls = send(&telegram, vec![message(BUDI, json!({ "sticker": {} }))]).await?;
+    assert!(
+        calls[0].text().contains("hanya menerima foto"),
+        "{}",
+        calls[0].text()
+    );
+
+    // While the document is being made there is a draft, just not an open one.
+    let now = laravel::now();
+    db::table("doc_sessions")
+        .filter(col("id").eq(draft_id().await?))
+        .update(values! { status: "generating", updated_at: now })
+        .await?;
+    for update in [text("halo"), text("/cancel"), photo("Y")] {
+        let calls = send(&telegram, vec![update]).await?;
+        assert!(
+            calls[0].text().contains("sedang disusun"),
+            "{}",
+            calls[0].text()
+        );
+    }
+    assert_eq!(draft_status().await?, "generating");
+
+    // A failure on our side: the message is gone for Telegram, so the user is told.
+    db::table("doc_sessions").delete().await?;
+    send(&telegram, vec![press(&d2p)]).await?;
+    db::table("doc_types")
+        .update(values! { schema_json: "rusak" })
+        .await?;
+    let client = client(&telegram);
+    for work in plan(vec![photo("Z")]) {
+        assert!(
+            telegram_bot::handle(&client, &settings(), work)
+                .await
+                .is_err()
+        );
+    }
+    let calls = telegram.take();
+    assert!(
+        calls[0].text().contains("Ada gangguan"),
+        "{}",
+        calls[0].text()
+    );
     Ok(())
 }

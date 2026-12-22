@@ -14,11 +14,12 @@ use crate::services::background::{
     MESSAGE_TURN, PANIC_RESTART_WAIT, UserQueue, restart_after_panic,
 };
 use crate::services::flow::{
-    self, CREATE_DOC_DONE, CREATE_DOC_PENDING, CreateDocClaim, IncomingPhoto, Person, Pressed,
+    self, CREATE_DOC_DONE, CREATE_DOC_PENDING, CREATE_DOC_RETRY_PREFIX, CreateDocClaim,
+    IncomingPhoto, Person, Pressed,
 };
 use crate::services::telegram::{
-    CallbackQuery, MAX_DOWNLOAD_BYTES, MAX_POPUP_CHARS, Message, TelegramClient, TelegramError,
-    Update, to_plain,
+    CallbackQuery, MAX_CALLBACK_BYTES, MAX_DOWNLOAD_BYTES, MAX_POPUP_CHARS, Message,
+    TelegramClient, TelegramError, Update, to_plain,
 };
 use crate::services::ui::ButtonRows;
 
@@ -30,8 +31,25 @@ const HELP: &str = "**Panduan DocBot (Telegram):**\n\
     • `/skip` — Lewati isian opsional\n\
     • `/cancel` — Batalkan draft";
 
+/// Waits between attempts to show how Create Doc went.
+const RESULT_RETRIES: [Duration; 3] = [
+    Duration::from_secs(2),
+    Duration::from_secs(10),
+    Duration::from_secs(45),
+];
+
+const READABLE_EXTENSIONS: [&str; 8] = ["jpg", "jpeg", "png", "webp", "gif", "bmp", "tif", "tiff"];
+
 const PRIVATE_ONLY: &str =
     "Bot ini dipakai lewat chat pribadi. Buka chat dengan bot ini, lalu ketik /start.";
+
+const TROUBLE: &str =
+    "Ada gangguan, pesan terakhir mungkin belum tersimpan. Cek `/status` sebelum mengirimnya lagi.";
+
+const GENERATING: &str = "Dokumen Anda sedang disusun. Tunggu sampai selesai, ya.";
+
+const OLD_BUTTON: &str =
+    "Tombol ini milik draft lama. Ketik /status untuk melihat draft yang sekarang.";
 
 /// Image files the document pipeline can read. iPhones send HEIC, which it can't.
 const READABLE_IMAGES: [&str; 6] = [
@@ -188,14 +206,28 @@ pub fn plan(updates: Vec<Value>) -> Vec<Work> {
     let mut works: Vec<Work> = Vec::new();
     // Each user's newest piece of work.
     let mut newest: HashMap<i64, usize> = HashMap::new();
+    let updates: Vec<Update> = updates
+        .into_iter()
+        .filter_map(|update| serde_json::from_value(update).ok())
+        .collect();
+    // One caption for a whole album arrives on one of its photos, but belongs to all of them.
+    // Several captions belong to their own photos (`None`).
+    let mut albums: HashMap<String, Option<String>> = HashMap::new();
+    for message in updates.iter().filter_map(|update| update.message.as_ref()) {
+        if let (Some(album), Some(caption)) = (&message.media_group_id, caption_of(message)) {
+            albums
+                .entry(album.clone())
+                .and_modify(|shared| *shared = None)
+                .or_insert(Some(caption));
+        }
+    }
     for update in updates {
-        let Ok(update) = serde_json::from_value::<Update>(update) else {
-            continue;
-        };
         let work = if let Some(query) = update.callback_query {
             Work::Pressed(query)
         } else if let Some(message) = update.message {
-            match photo_in(&message) {
+            let album = message.media_group_id.as_ref();
+            let album_caption = album.and_then(|id| albums.get(id)?.as_ref());
+            match photo_in(&message, album_caption) {
                 Some(photo) => Work::Photos {
                     first: message,
                     photos: vec![photo],
@@ -232,22 +264,35 @@ pub fn plan(updates: Vec<Value>) -> Vec<Work> {
     works
 }
 
+fn caption_of(message: &Message) -> Option<String> {
+    let caption = message.caption.clone()?;
+    (!caption.trim().is_empty()).then_some(caption)
+}
+
 /// The photo in a message, or why it can't be used. `None` when the message has no photo or file.
-fn photo_in(message: &Message) -> Option<std::result::Result<IncomingPhoto, &'static str>> {
+fn photo_in(
+    message: &Message,
+    album_caption: Option<&String>,
+) -> Option<std::result::Result<IncomingPhoto, &'static str>> {
     let photo = |file_id: &str| IncomingPhoto {
         url: file_id.into(),
         id: None,
-        caption: message
-            .caption
-            .clone()
-            .filter(|caption| !caption.trim().is_empty()),
+        caption: caption_of(message).or_else(|| album_caption.cloned()),
     };
     if let Some(largest) = message.photo.iter().max_by_key(|p| p.width * p.height) {
         return Some(Ok(photo(&largest.file_id)));
     }
     let document = message.document.as_ref()?;
-    let mime = document.mime_type.as_deref().unwrap_or("");
-    if !READABLE_IMAGES.contains(&mime) {
+    let readable = match document.mime_type.as_deref() {
+        // Some apps don't say what they send; then the name has to do.
+        None | Some("" | "application/octet-stream") => {
+            let name = document.file_name.as_deref().unwrap_or("");
+            let extension = name.rsplit_once('.').map_or("", |(_, extension)| extension);
+            READABLE_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str())
+        }
+        Some(mime) => READABLE_IMAGES.contains(&mime),
+    };
+    if !readable {
         return Some(Err("bukan gambar JPG, PNG, WEBP, GIF, BMP, atau TIFF"));
     }
     if document.file_size.unwrap_or(0) > MAX_DOWNLOAD_BYTES as u64 {
@@ -258,11 +303,65 @@ fn photo_in(message: &Message) -> Option<std::result::Result<IncomingPhoto, &'st
 
 #[doc(hidden)]
 pub async fn handle(client: &TelegramClient, settings: &BotSettings, work: Work) -> Result<()> {
-    match work {
-        Work::Message(message) => handle_message(client, settings, message).await,
-        Work::Photos { first, photos } => handle_photos(client, settings, first, photos).await,
-        Work::Pressed(query) => handle_button(client, settings, query).await,
+    let (chat, done) = match work {
+        Work::Message(message) => (
+            message.chat.clone(),
+            handle_message(client, settings, message).await,
+        ),
+        Work::Photos { first, photos } => (
+            first.chat.clone(),
+            handle_photos(client, settings, first, photos).await,
+        ),
+        Work::Pressed(query) => return handle_button(client, settings, query).await,
+    };
+    // Telegram won't deliver the message again, so the user has to know.
+    if done.is_err() && chat.is_private() {
+        let _ = client.send_message(chat.id, TROUBLE, &Vec::new()).await;
     }
+    done
+}
+
+/// Adds the current draft's id to the buttons that act on "the" draft (`cancel_doc#42`). Messages
+/// stay in a Telegram chat, and a button from an earlier draft must not touch the current one.
+async fn tie_to_draft(user_key: &str, mut rows: ButtonRows) -> Result<ButtonRows> {
+    if rows.is_empty() {
+        return Ok(rows);
+    }
+    let Some(session) = flow::get_active_session(user_key).await? else {
+        return Ok(rows);
+    };
+    for button in rows.iter_mut().flatten() {
+        let id = button.custom_id.as_str();
+        let skips = id.starts_with("skip_field");
+        if !skips && !["create_doc", "cancel_doc", "next_section", "prev_section"].contains(&id) {
+            continue;
+        }
+        let mut tied = format!("{id}#{}", session.id);
+        if skips && tied.len() > MAX_CALLBACK_BYTES {
+            tied = format!("skip_field#{}", session.id);
+        }
+        button.custom_id = tied;
+    }
+    Ok(rows)
+}
+
+/// [`flow::press_button`] for a button that may be tied to a draft.
+async fn press(user_key: &str, data: &str) -> Result<Pressed> {
+    let tied = data
+        .rsplit_once('#')
+        .and_then(|(action, id)| Some((action, id.parse::<i64>().ok()?)));
+    let Some((action, draft)) = tied else {
+        return flow::press_button(user_key, data).await;
+    };
+    if action == "create_doc" {
+        // Knows by itself what to say about a draft that is busy or gone.
+        return flow::press_button(user_key, &format!("{CREATE_DOC_RETRY_PREFIX}{draft}")).await;
+    }
+    let current = flow::get_active_session(user_key).await?;
+    if current.is_none_or(|session| session.id != draft) {
+        return Ok(Pressed::Reply(Err(OLD_BUTTON.into())));
+    }
+    flow::press_button(user_key, action).await
 }
 
 /// The sender when they may use the bot here; otherwise they get told why not.
@@ -307,13 +406,23 @@ async fn handle_message(
         }
         return Ok(());
     }
-    if text.is_empty() {
-        return Ok(());
-    }
     let Some(person) = admit(client, settings, &message).await? else {
         return Ok(());
     };
     let key = &person.key;
+    if text.is_empty() {
+        let only = "Bot ini hanya menerima foto dan teks.";
+        client.send_message(chat, only, &Vec::new()).await?;
+        return Ok(());
+    }
+    let about_draft = matches!(
+        command.as_deref(),
+        None | Some("/status" | "/cancel" | "/skip")
+    );
+    if about_draft && flow::is_generating(key).await? {
+        client.send_message(chat, GENERATING, &Vec::new()).await?;
+        return Ok(());
+    }
 
     let (content, rows) = match command.as_deref() {
         Some("/start") => {
@@ -366,6 +475,7 @@ async fn handle_message(
             }
         }
     };
+    let rows = tie_to_draft(key, rows).await?;
     client.send_message(chat, &content, &rows).await?;
     Ok(())
 }
@@ -400,6 +510,11 @@ async fn handle_photos(
         client.send_message(chat, &notice, &Vec::new()).await?;
         return Ok(());
     }
+    if flow::is_generating(&person.key).await? {
+        let text = format!("{GENERATING} Foto ini tidak disimpan.");
+        client.send_message(chat, &text, &Vec::new()).await?;
+        return Ok(());
+    }
     let (chat_id, message_id) = (chat.to_string(), first.message_id.to_string());
     let (content, rows) =
         flow::save_photos_for_user(&person.key, &usable, Some(&chat_id), Some(&message_id)).await?;
@@ -408,6 +523,7 @@ async fn handle_photos(
     } else {
         format!("{content}\n\n{notice}")
     };
+    let rows = tie_to_draft(&person.key, rows).await?;
     client.send_message(chat, &content, &rows).await?;
     Ok(())
 }
@@ -430,7 +546,7 @@ async fn handle_button(
         return Ok(());
     };
     let chat = message.chat.id;
-    let pressed = flow::press_button(&person.key, query.data.as_deref().unwrap_or("")).await;
+    let pressed = press(&person.key, query.data.as_deref().unwrap_or("")).await;
     // Whatever happens next, the button must stop spinning. Telegram refuses answers to presses
     // that waited too long, for example while the bot was down; the press itself still counts.
     let popup = match &pressed {
@@ -446,6 +562,7 @@ async fn handle_button(
     match pressed? {
         // The next step takes the place of the message, so a used button can't be pressed again.
         Pressed::Reply(Ok((content, rows))) => {
+            let rows = tie_to_draft(&person.key, rows).await?;
             replace(client, chat, message.message_id, &content, &rows).await?;
         }
         Pressed::Reply(Err(notice)) => {
@@ -519,6 +636,13 @@ async fn create_doc(
             )
         }
     };
+    // The message still says "please wait", so a short network failure must not be the end.
+    for wait in RESULT_RETRIES {
+        match replace(client, chat, pending, &content, &rows).await {
+            Err(TelegramError::Network(_)) => tokio::time::sleep(wait).await,
+            other => return Ok(other.map(|_| ())?),
+        }
+    }
     replace(client, chat, pending, &content, &rows).await?;
     Ok(())
 }

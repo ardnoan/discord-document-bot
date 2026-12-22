@@ -229,6 +229,22 @@ pub async fn get_active_session(user_key: &str) -> Result<Option<DocSessionRow>>
     Ok(row)
 }
 
+/// Whether the user's newest draft is being turned into a document right now.
+pub async fn is_generating(user_key: &str) -> Result<bool> {
+    let newest: Option<DocSessionRow> = db::table("doc_sessions")
+        .filter(col("discord_user_id").eq(user_key))
+        .order_by(col("id").desc())
+        .first()
+        .await?;
+    match newest.filter(|session| session.status == STATUS_GENERATING) {
+        Some(session) => {
+            release_stale_claim(&session).await?;
+            Ok(get_active_session(user_key).await?.is_none())
+        }
+        None => Ok(false),
+    }
+}
+
 /// `/start` text plus a select menu of every active (version, template) choice; no menu when
 /// there is nothing to choose.
 pub async fn build_start_prompt(user_key: &str) -> Result<(String, Option<SelectDef>)> {
@@ -658,25 +674,29 @@ pub async fn save_photos_for_user(
     };
 
     let t_save = std::time::Instant::now();
-    let mut saved = 0usize;
     let now = laravel::now();
-    for photo in photos.iter().take(remaining) {
-        saved += 1;
-        db::table("session_photos")
-            .insert(values! {
-                session_id: session.id,
-                section_key: section_key.clone(),
-                attachment_url: photo.url.clone(),
-                attachment_id: photo.id.clone(),
-                channel_id: channel_id.map(|s| s.to_string()),
-                message_id: message_id.map(|s| s.to_string()),
-                caption: photo.caption.clone(),
-                sort_order: (total_existing + saved) as i32,
-                created_at: now.clone(),
-                updated_at: now.clone(),
-            })
-            .await?;
-    }
+    // All or none: after an error the user sends them again, and must not get some twice.
+    db::transaction(async |_tx| {
+        for (idx, photo) in photos.iter().take(remaining).enumerate() {
+            db::table("session_photos")
+                .insert(values! {
+                    session_id: session.id,
+                    section_key: section_key.clone(),
+                    attachment_url: photo.url.clone(),
+                    attachment_id: photo.id.clone(),
+                    channel_id: channel_id.map(|s| s.to_string()),
+                    message_id: message_id.map(|s| s.to_string()),
+                    caption: photo.caption.clone(),
+                    sort_order: (total_existing + idx + 1) as i32,
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                })
+                .await?;
+        }
+        Ok(())
+    })
+    .await?;
+    let saved = photos.len().min(remaining);
     tracing::info!(
         session_id = session.id,
         user_key,
@@ -716,10 +736,17 @@ pub async fn save_photos_for_user(
         .map(|s| format!(" **[{}]**", s.label))
         .unwrap_or_default();
 
-    Ok((
+    let left_out = photos.len() - saved;
+    let next = if left_out > 0 {
         format!(
-            "{saved} foto tersimpan{sec_label} (total draft: **{total_now}** foto). Kirim lagi atau klik **Create Doc**."
-        ),
+            "{left_out} foto lain **tidak disimpan** karena batasnya {} foto. Klik **Create Doc**.",
+            schema.image_rules.max_photos_per_doc
+        )
+    } else {
+        "Kirim lagi atau klik **Create Doc**.".into()
+    };
+    Ok((
+        format!("{saved} foto tersimpan{sec_label} (total draft: **{total_now}** foto). {next}"),
         rows,
     ))
 }
