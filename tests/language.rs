@@ -22,7 +22,7 @@ const DISCORD_ADMIN: &str = "809545341077946398";
 /// The app as it runs without `DEFAULT_LANGUAGE`.
 fn create() -> Application {
     app::testing::configure()
-        .with_envs([("DEFAULT_LANGUAGE", "en")])
+        .with_envs([("DEFAULT_LANGUAGE", "en"), ("APP_URL", "http://docbot.test")])
         .create()
 }
 
@@ -38,7 +38,7 @@ async fn the_login_page_switches_language(app: Application) {
 
     let chosen = app
         .post("/language")
-        .header("referer", "http://127.0.0.1:8000/admin/login")
+        .header("referer", "http://docbot.test/admin/login")
         .form([("language", "id")])
         .await;
     chosen.assert_redirect_to("/admin/login");
