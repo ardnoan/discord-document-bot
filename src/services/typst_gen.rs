@@ -254,6 +254,59 @@ mod tests {
         assert!(pdf.len() > 1000);
     }
 
+    /// `checks` runs inside the template, after the photos of these sizes.
+    fn check_capture_d2p(sizes: &[(u32, u32)], checks: &str) {
+        let tpl = include_str!("../../resources/templates/d2p_v3_full.typ");
+        let mut ctx = sample_ctx();
+        let sample = ctx.photos[0].clone();
+        ctx.photos = sizes
+            .iter()
+            .enumerate()
+            .map(|(i, &(width, height))| {
+                let mut photo = sample.clone();
+                photo.index = i + 1;
+                (photo.image.width, photo.image.height) = (width, height);
+                photo
+            })
+            .collect();
+        let source = format!(
+            "{tpl}\n#let baris = baris-foto\n#let tinggi = tinggi-baris(baris)\n\
+             #let mm(x) = calc.round(x / 1mm, digits: 1)\n\
+             #let halaman(n) = context assert.eq(counter(page).final().first(), n)\n{checks}"
+        );
+        if let Err(err) = render_typst_pdf(&source, &ctx) {
+            panic!("{sizes:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn capture_d2p_fills_the_page_width_and_keeps_the_order() {
+        check_capture_d2p(&[], "#assert.eq(baris, ())\n#halaman(1)");
+        // Wide photos get a row each, two rows per page.
+        check_capture_d2p(
+            &[(1600, 900); 10],
+            "#assert.eq(baris.len(), 10)\n#assert(baris.all(penuh))\n#halaman(5)",
+        );
+        check_capture_d2p(&[(1600, 1200); 5], "#assert(baris.all(penuh))\n#halaman(3)");
+        // Phone screenshots go side by side until the row is as wide as the page.
+        check_capture_d2p(
+            &[(1080, 2340); 7],
+            "#assert.eq(baris.map(b => b.len()), (3, 3, 1))\n\
+             #assert(penuh(baris.first()) and not penuh(baris.last()))\n\
+             #assert.eq(tinggi.at(1), tinggi.at(2))\n#halaman(2)",
+        );
+        // An almost square window keeps its own size, also below a very wide one.
+        check_capture_d2p(&[(3840, 1080), (1000, 900)], "#assert.eq(tinggi.last(), tinggi-maks)");
+        // Neighbours only: the order never changes. A long scroll gets its own row.
+        check_capture_d2p(
+            &[(1600, 900), (900, 1600), (1200, 1200), (1600, 500), (900, 1600), (1080, 5000)],
+            "#assert.eq(baris.map(b => b.map(f => f.index)), ((1,), (2, 3), (4,), (5,), (6,)))\n\
+             #assert.eq(mm(tinggi-penuh(baris.at(1))), 111.4)\n#assert(not penuh(baris.last()))",
+        );
+        // The smallest and the most extreme sizes still render.
+        check_capture_d2p(&[(1, 1), (1600, 1), (1, 5000), (120, 80)], "");
+    }
+
     #[test]
     fn rejects_documents_longer_than_max_pages() {
         let pages = |n: usize| {

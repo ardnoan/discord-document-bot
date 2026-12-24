@@ -7,6 +7,7 @@ pub mod doc_service;
 pub mod docx_gen;
 pub mod flow;
 pub mod image_proc;
+pub mod photo_file;
 pub mod preview;
 pub mod render_limit;
 pub mod seeder;

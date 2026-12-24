@@ -17,17 +17,20 @@ use crate::domain::lang::pick;
 use crate::domain::platform::Platform;
 use crate::services::doc_service::{PhotoSource, SessionPhotoRow};
 use crate::services::flow::{OutgoingFile, Person};
+use crate::services::photo_file;
 use crate::services::stored_file::StoredFile;
 use crate::services::ui::{ButtonRows, SelectDef};
 
 const TELEGRAM_API_BASE: &str = "https://api.telegram.org";
 
 /// Bots can't download larger files.
-pub const MAX_DOWNLOAD_BYTES: usize = 20 * 1024 * 1024;
+pub const MAX_DOWNLOAD_BYTES: usize = photo_file::MAX_FILE_BYTES as usize;
 
 /// Limit for calls that don't wait for anything on Telegram's side.
 const CALL_TIMEOUT: Duration = Duration::from_secs(20);
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a look at the start of a file may take.
+const LOOK_TIMEOUT: Duration = Duration::from_secs(3);
 /// Longest wait Telegram may ask for (429) before a call is given up.
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
 
@@ -136,6 +139,8 @@ pub struct Document {
     pub file_name: Option<String>,
     pub mime_type: Option<String>,
     pub file_size: Option<u64>,
+    /// Telegram makes one for images it can read.
+    pub thumbnail: Option<PhotoSize>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -427,6 +432,19 @@ impl TelegramClient {
             filename: file.filename.clone(),
             size: size as i64,
         }))
+    }
+
+    /// Whether a file users sent really is an image. One that can't be looked at in time counts as
+    /// one: Create Doc still names the photo that turns out to be broken.
+    pub async fn is_image(&self, file_id: &str) -> bool {
+        let look = async {
+            let file = self.call("getFile", &json!({ "file_id": file_id })).await.ok()?;
+            let url = format!("{}/file/bot{}/{}", self.base, self.token, file["file_path"].as_str()?);
+            let answer = photo_file::head_only(self.http.get(&url)).send().await.ok()?;
+            photo_file::answer_is_image(answer).await
+        };
+        let seen = tokio::time::timeout(LOOK_TIMEOUT, look).await;
+        seen.ok().flatten().unwrap_or(true)
     }
 
     /// Downloads a file users or the bot sent, at most [`MAX_DOWNLOAD_BYTES`].

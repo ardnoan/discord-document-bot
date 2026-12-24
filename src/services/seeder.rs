@@ -14,7 +14,11 @@ pub const STARTER_D2P_SCHEMA_YAML: &str = include_str!("../../resources/template
 pub const STARTER_D2P_TYPST: &str = include_str!("../../resources/templates/d2p_starter.typ");
 pub const STARTER_D2P_V2_TYPST: &str = include_str!("../../resources/templates/d2p_v2.typ");
 
-pub const STARTER_CAPTURE_D2P_TYPST: &str = include_str!("../../resources/templates/d2p_v3.typ");
+pub const STARTER_CAPTURE_D2P_TYPST: &str =
+    include_str!("../../resources/templates/d2p_v3_full.typ");
+/// What "Capture D2P" started with until 24 Dec 2026. Frozen: [`widen_capture_d2p_photos`]
+/// recognizes templates nobody changed by it.
+const FIRST_CAPTURE_D2P_TYPST: &str = include_str!("../../resources/templates/d2p_v3.typ");
 
 /// Label of the latest active Typst template of slug `d2p` (D2P v1).
 pub const D2P_V1_TYPST_LABEL: &str = "Foto saja (3 per halaman)";
@@ -292,7 +296,8 @@ pub async fn rename_default_d2p_files(tx: &mut Transaction<'_>) -> laravel::Resu
 ///
 /// Skipped on an empty `doc_types` table (a fresh install, where the seeder creates v1 first).
 /// Called once by migration `2026_12_22_000003` and by the fresh-install seed. Treat what it
-/// writes, and `resources/templates/d2p_v3.typ`, as frozen like [`create_d2p_v2_if_missing`].
+/// writes as frozen like [`create_d2p_v2_if_missing`], except for the template: change that together
+/// with a migration like [`widen_capture_d2p_photos`].
 pub async fn create_capture_d2p_if_missing(tx: &mut Transaction<'_>) -> laravel::Result<bool> {
     #[derive(db::FromRow)]
     struct VersionRow {
@@ -367,6 +372,46 @@ pub async fn create_capture_d2p_if_missing(tx: &mut Transaction<'_>) -> laravel:
 
     tracing::info!(doc_type_id, version, "Created Capture D2P with its starter template");
     Ok(true)
+}
+
+/// Give "Capture D2P" the template with photos as wide as the page. A template an admin changed is
+/// never touched. Called once by migration `2026_12_24_000001`. Returns how many were replaced.
+pub async fn widen_capture_d2p_photos(tx: &mut Transaction<'_>) -> laravel::Result<u64> {
+    #[derive(db::FromRow)]
+    struct TemplateRow {
+        id: i64,
+        content_bytes: Vec<u8>,
+    }
+    let rows: Vec<TemplateRow> = laravel::db::query!(
+        tx,
+        "SELECT id, content_bytes FROM doc_templates WHERE filename = 'd2p_v3.typ' \
+         AND doc_type_id IN (SELECT id FROM doc_types WHERE family = 'd2p')"
+    )
+    .select_as()
+    .await?;
+    // A build on Windows may have stored other line ends.
+    let plain = |source: &str| source.replace("\r\n", "\n");
+    let mut replaced = 0;
+    for row in rows {
+        let id = row.id;
+        let untouched = std::str::from_utf8(&row.content_bytes)
+            .is_ok_and(|source| plain(source) == plain(FIRST_CAPTURE_D2P_TYPST));
+        if !untouched {
+            tracing::info!(template_id = id, "Capture D2P template was changed, so it stays as it is");
+            continue;
+        }
+        let content = STARTER_CAPTURE_D2P_TYPST.as_bytes().to_vec();
+        let updated_at = laravel::now();
+        replaced += laravel::db::query!(
+            tx,
+            "UPDATE doc_templates SET content_bytes = {content}, updated_at = {updated_at} \
+             WHERE id = {id}"
+        )
+        .update()
+        .await?;
+        tracing::info!(template_id = id, "Capture D2P photos are now as wide as the page");
+    }
+    Ok(replaced)
 }
 
 /// Give every template whose `label` is NULL a label: the latest active Typst template of

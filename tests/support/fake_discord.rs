@@ -251,6 +251,9 @@ fn answer(stream: TcpStream, state: &State) -> std::io::Result<()> {
 }
 
 fn default_answer(request: &Recorded, state: &State) -> (u16, &'static str, Vec<u8>) {
+    if request.method == "GET" && request.path == "/cdn/palsu.jpg" {
+        return (200, "image/jpeg", b"ini catatan, bukan foto".to_vec());
+    }
     if request.method == "GET" && request.path.starts_with("/cdn/") {
         let photo = app::services::image_proc::make_placeholder_jpeg(320, 200).expect("photo");
         return (200, "image/jpeg", photo);

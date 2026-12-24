@@ -369,17 +369,10 @@ async fn unusable_files_are_named_not_saved(_app: Application) -> laravel::Resul
         ],
     )
     .await?;
-    assert_eq!(methods(&calls), ["sendMessage"]);
-    assert!(
-        calls[0].text().contains("1 foto tersimpan"),
-        "{}",
-        calls[0].text()
-    );
-    assert!(
-        calls[0].text().contains("1 file dilewati"),
-        "{}",
-        calls[0].text()
-    );
+    // A file without a thumbnail is looked at before it is saved.
+    assert_eq!(methods(&calls), ["getFile", "sendMessage"]);
+    assert!(calls[1].text().contains("1 foto tersimpan"), "{}", calls[1].text());
+    assert!(calls[1].text().contains("1 file dilewati"), "{}", calls[1].text());
 
     let calls = send(&telegram, vec![file("BESAR", "image/png", 25_000_000)]).await?;
     assert!(
@@ -388,6 +381,30 @@ async fn unusable_files_are_named_not_saved(_app: Application) -> laravel::Resul
         calls[0].text()
     );
     assert_eq!(photo_rows().await?, [("TAJAM".to_string(), None)]);
+
+    // Text that only calls itself a photo.
+    telegram.serve_file(b"ini catatan, bukan foto, walau namanya berakhiran jpg");
+    let named = |thumbnail: Value| {
+        message(
+            BUDI,
+            json!({ "document": {
+                "file_id": "PALSU", "file_name": "catatan.jpg", "mime_type": "image/jpeg",
+                "file_size": 53, "thumbnail": thumbnail,
+            } }),
+        )
+    };
+    let calls = send(&telegram, vec![named(Value::Null)]).await?;
+    let told = calls.last().unwrap().text();
+    assert!(told.contains("1 file dilewati") && told.contains("catatan.jpg"), "{told}");
+    assert!(!told.contains("tersimpan"), "{told}");
+    assert_eq!(photo_rows().await?.len(), 1);
+
+    // Telegram made a thumbnail, or can't be asked right now: no reason to refuse the photo.
+    let calls = send(&telegram, vec![named(json!({ "file_id": "kecil" }))]).await?;
+    assert_eq!(methods(&calls), ["sendMessage"]);
+    telegram.fail_next("getFile", 500, "Internal Server Error");
+    send(&telegram, vec![named(Value::Null)]).await?;
+    assert_eq!(photo_rows().await?.len(), 3);
     Ok(())
 }
 

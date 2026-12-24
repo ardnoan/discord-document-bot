@@ -19,14 +19,15 @@ use crate::services::discord::{
     DiscordUser, FileMessage, INTERACTION_APP_COMMAND, INTERACTION_MESSAGE_COMPONENT,
     INTERACTION_MODAL_SUBMIT, INTERACTION_PING,
 };
-use crate::services::doc_service::DocTypeRow;
+use crate::services::doc_service::{DocSessionRow, DocTypeRow};
 use crate::services::flow::{
     self, AccessInfo, CHOICE_UNAVAILABLE, CREATE_DOC_DONE, CREATE_DOC_PENDING, CreateDocClaim,
     CreateDocFailure, IncomingPhoto, Pressed, START_SELECT_ID, STEP_STALE, StepReply, WhitelistRow,
     build_start_prompt, build_status_prompt, cancel_active_session, check_access,
     claim_for_create_doc, create_doc_failure_reply, get_active_session, is_current_field, lerr,
-    release_claim, reply_parts, save_photos_for_user, start_session_for_choice, submit_field_value,
+    release_claim, reply_parts, start_session_for_choice, submit_field_value,
 };
+use crate::services::photo_file::{self, Skipped};
 use crate::services::ui::{ButtonDef, ButtonRows, SelectDef};
 
 /// Reply to a button, or to a modal opened from one. The next step replaces the bot's own
@@ -292,9 +293,15 @@ async fn handle_slash_command(
                     atts.push(att);
                 }
             }
-            let (content, rows) = save_photos_for_user(
+            let (draft, (photos, skipped)) = tokio::join!(
+                get_active_session(&user.id),
+                incoming_photos(&atts, caption)
+            );
+            let (content, rows) = save_attachments(
+                draft?,
                 &user.id,
-                &incoming_photos(&atts, caption),
+                &photos,
+                &skipped,
                 interaction.channel_id.as_deref(),
                 None,
             )
@@ -726,12 +733,17 @@ pub async fn handle_gateway_message(
         } else {
             Some(trimmed.to_string())
         };
-        let draft = get_active_session(&msg.author.id).await?;
+        let (draft, (photos, skipped)) = tokio::join!(
+            get_active_session(&msg.author.id),
+            incoming_photos(&msg.attachments, caption)
+        );
+        let draft = draft?;
         let draft_id = draft.as_ref().map(|draft| draft.id);
-        let (content, mut rows) = flow::save_photos(
+        let (content, mut rows) = save_attachments(
             draft,
             &msg.author.id,
-            &incoming_photos(&msg.attachments, caption),
+            &photos,
+            &skipped,
             Some(&msg.channel_id),
             Some(&msg.id),
         )
@@ -757,20 +769,54 @@ pub async fn handle_gateway_message(
     Ok(())
 }
 
-/// The images among `attachments`, all with the message's caption.
-fn incoming_photos(
+/// The photos among `attachments`, all with the message's caption, and the files that are none.
+async fn incoming_photos(
     attachments: &[DiscordAttachment],
     caption: Option<String>,
-) -> Vec<IncomingPhoto> {
-    attachments
-        .iter()
-        .filter(|a| a.is_image())
-        .map(|a| IncomingPhoto {
+) -> (Vec<IncomingPhoto>, Vec<Skipped>) {
+    let looks = attachments.iter().map(|a| async {
+        let name = Some(a.filename.as_str());
+        photo_file::check_label(a.content_type.as_deref(), name, a.size)?;
+        // Discord measures every image it can read. Without a size, the file itself has to tell.
+        if a.width.is_none() && !photo_file::url_is_image(&a.url).await {
+            return Err(Skipped::not_an_image(name));
+        }
+        Ok(IncomingPhoto {
             url: a.url.clone(),
             id: Some(a.id.clone()),
             caption: caption.clone(),
         })
-        .collect()
+    });
+    let (mut photos, mut skipped) = (Vec::new(), Vec::new());
+    for look in futures_util::future::join_all(looks).await {
+        match look {
+            Ok(photo) => photos.push(photo),
+            Err(file) => skipped.push(file),
+        }
+    }
+    (photos, skipped)
+}
+
+/// Saves `photos` to the draft and names the files that were `skipped`.
+async fn save_attachments(
+    draft: Option<DocSessionRow>,
+    user_id: &str,
+    photos: &[IncomingPhoto],
+    skipped: &[Skipped],
+    channel_id: Option<&str>,
+    message_id: Option<&str>,
+) -> Result<(String, ButtonRows)> {
+    let notice = photo_file::skipped_notice(skipped);
+    if draft.is_some() && photos.is_empty() && !notice.is_empty() {
+        return Ok((notice, Vec::new()));
+    }
+    let has_draft = draft.is_some();
+    let (content, rows) =
+        flow::save_photos(draft, user_id, photos, channel_id, message_id).await?;
+    if has_draft && !notice.is_empty() {
+        return Ok((format!("{content}\n\n{notice}"), rows));
+    }
+    Ok((content, rows))
 }
 
 fn build_help_text(is_admin: bool) -> String {

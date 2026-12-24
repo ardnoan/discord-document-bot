@@ -5191,3 +5191,105 @@ async fn capture_d2p_takes_ten_discord_photos_and_a_typed_name(
 fn content_text(payload: &Value) -> &str {
     payload["content"].as_str().unwrap_or_default()
 }
+
+#[laravel::test]
+async fn discord_files_that_are_no_photos_are_named_not_saved(
+    _app: Application,
+) -> laravel::Result<()> {
+    seeder::ensure_seeded().await?;
+    let discord = FakeDiscord::start();
+    let client = fake_client(&discord);
+    let settings = laravel::config()
+        .section::<app::config::services::BotSettings>()
+        .clone();
+    let photo = discord.photo_url();
+    let fake = photo.replace("1.jpg", "palsu.jpg");
+    let file = |name: &str, kind: &str, url: &str, width: Option<u64>| {
+        json!({
+            "id": name, "filename": name, "content_type": kind, "size": 9, "url": url,
+            "width": width,
+        })
+    };
+    // Sends the files in one message and returns the bot's answer.
+    let drop_files = async |files: Vec<Value>| -> laravel::Result<Value> {
+        discord.clear();
+        let message = serde_json::from_value(json!({
+            "id": "31",
+            "channel_id": "555666777",
+            "author": { "id": ADMIN_KEY, "username": "ardnoan" },
+            "content": "",
+            "attachments": files,
+        }))
+        .unwrap();
+        bot_handler::handle_gateway_message(&client, &settings, message).await?;
+        Ok(discord.api_requests()[0].payload())
+    };
+    let saved = async || db::table("session_photos").count().await;
+    let txt = || file("catatan.txt", "text/plain; charset=utf-8", &photo, None);
+
+    let told = drop_files(vec![txt()]).await?;
+    assert!(content_text(&told).contains("Belum ada draft"), "{told}");
+
+    handle_direct(click("start_doc:d2p")).await?;
+    let told = drop_files(vec![txt()]).await?;
+    assert!(content_text(&told).contains("1 file dilewati (`catatan.txt`)"), "{told}");
+    assert!(button_ids(&told).is_empty(), "{told}");
+    assert_eq!(saved().await?, 0);
+
+    let told = drop_files(vec![
+        file("a.jpg", "image/jpeg", &photo, None),
+        txt(),
+        file("IMG_1.HEIC", "image/heic", &photo, Some(3024)),
+        file("palsu.jpg", "image/jpeg", &fake, None),
+        // Measured by Discord, so its content is not asked for.
+        file("b.png", "image/png", &fake, Some(1080)),
+    ])
+    .await?;
+    let text = content_text(&told);
+    assert!(text.contains("2 foto tersimpan"), "{told}");
+    assert!(
+        text.contains("3 file dilewati (`catatan.txt`, `IMG_1.HEIC`, `palsu.jpg`)"),
+        "{told}"
+    );
+    assert!(!button_ids(&told).is_empty(), "{told}");
+    assert_eq!(saved().await?, 2);
+    Ok(())
+}
+
+#[laravel::test]
+async fn migration_widens_photos_only_in_an_untouched_capture_d2p(
+    _app: Application,
+) -> laravel::Result<()> {
+    let run = || db::transaction(async |tx| seeder::widen_capture_d2p_photos(tx).await);
+    clear_doc_types().await?;
+    assert_eq!(run().await?, 0);
+    seeder::ensure_seeded().await?;
+    assert_eq!(run().await?, 0, "a fresh install already has the new template");
+
+    let old = include_str!("../resources/templates/d2p_v3.typ").replace("\r\n", "\n");
+    let new = include_bytes!("../resources/templates/d2p_v3_full.typ").to_vec();
+    let store = async |source: String| {
+        db::table("doc_templates")
+            .filter(col("filename").eq("d2p_v3.typ"))
+            .update(values! { content_bytes: source.into_bytes() })
+            .await
+    };
+    let stored = async || -> laravel::Result<Vec<u8>> {
+        let bytes: Option<Vec<u8>> = db::table("doc_templates")
+            .filter(col("filename").eq("d2p_v3.typ"))
+            .value("content_bytes")
+            .await?;
+        Ok(bytes.unwrap())
+    };
+    let changed = old.replace("82mm", "90mm");
+    store(changed.clone()).await?;
+    assert_eq!(run().await?, 0, "an admin's own template stays");
+    assert_eq!(stored().await?, changed.into_bytes());
+
+    for source in [old.clone(), old.replace('\n', "\r\n")] {
+        store(source).await?;
+        assert_eq!(run().await?, 1);
+        assert_eq!(stored().await?, new);
+    }
+    Ok(())
+}

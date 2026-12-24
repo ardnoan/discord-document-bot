@@ -17,8 +17,9 @@ use crate::services::background::{
 use crate::services::flow::{
     self, CREATE_DOC_DONE, CREATE_DOC_PENDING, CreateDocClaim, IncomingPhoto, Person, Pressed,
 };
+use crate::services::photo_file::{self, Skipped};
 use crate::services::telegram::{
-    CallbackQuery, MAX_CALLBACK_BYTES, MAX_DOWNLOAD_BYTES, MAX_POPUP_CHARS, Message,
+    CallbackQuery, MAX_CALLBACK_BYTES, MAX_POPUP_CHARS, Message,
     TelegramClient, TelegramError, Update, User, to_plain,
 };
 use crate::services::ui::ButtonRows;
@@ -42,8 +43,6 @@ const RESULT_RETRIES: [Duration; 3] = [
     Duration::from_secs(45),
 ];
 
-const READABLE_EXTENSIONS: [&str; 8] = ["jpg", "jpeg", "png", "webp", "gif", "bmp", "tif", "tiff"];
-
 const PRIVATE_ONLY: Text = Text {
     en: "This bot works in private chat. Open a chat with the bot, then type /start.",
     id: "Bot ini dipakai lewat chat pribadi. Buka chat dengan bot ini, lalu ketik /start.",
@@ -58,26 +57,6 @@ const GENERATING: Text = Text {
     en: "Your document is being prepared. Please wait until it is done.",
     id: "Dokumen Anda sedang disusun. Tunggu sampai selesai, ya.",
 };
-
-/// Why a file was skipped.
-const NOT_AN_IMAGE: Text = Text {
-    en: "not a JPG, PNG, WEBP, GIF, BMP, or TIFF image",
-    id: "bukan gambar JPG, PNG, WEBP, GIF, BMP, atau TIFF",
-};
-const TOO_LARGE: Text = Text {
-    en: "larger than 20 MB",
-    id: "lebih besar dari 20 MB",
-};
-
-/// Image files the document pipeline can read. iPhones send HEIC, which it can't.
-const READABLE_IMAGES: [&str; 6] = [
-    "image/jpeg",
-    "image/png",
-    "image/webp",
-    "image/gif",
-    "image/bmp",
-    "image/tiff",
-];
 
 /// Waiting times of the polling loop. Production uses the default; tests shorten them.
 #[doc(hidden)]
@@ -200,9 +179,19 @@ pub enum Work {
     /// Photos sent together, such as an album, which Telegram delivers one by one.
     Photos {
         first: Message,
-        photos: Vec<std::result::Result<IncomingPhoto, Text>>,
+        photos: Vec<std::result::Result<Received, Skipped>>,
     },
     Pressed(CallbackQuery),
+}
+
+/// A photo whose label is fine.
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct Received {
+    photo: IncomingPhoto,
+    /// Sent as a file, and Telegram made no thumbnail of it, so only the file itself can tell.
+    unproven: bool,
+    name: Option<String>,
 }
 
 impl Work {
@@ -291,32 +280,30 @@ fn caption_of(message: &Message) -> Option<String> {
 fn photo_in(
     message: &Message,
     album_caption: Option<&String>,
-) -> Option<std::result::Result<IncomingPhoto, Text>> {
+) -> Option<std::result::Result<Received, Skipped>> {
     let photo = |file_id: &str| IncomingPhoto {
         url: file_id.into(),
         id: None,
         caption: caption_of(message).or_else(|| album_caption.cloned()),
     };
     if let Some(largest) = message.photo.iter().max_by_key(|p| p.width * p.height) {
-        return Some(Ok(photo(&largest.file_id)));
+        return Some(Ok(Received {
+            photo: photo(&largest.file_id),
+            unproven: false,
+            name: None,
+        }));
     }
     let document = message.document.as_ref()?;
-    let readable = match document.mime_type.as_deref() {
-        // Some apps don't say what they send; then the name has to do.
-        None | Some("" | "application/octet-stream") => {
-            let name = document.file_name.as_deref().unwrap_or("");
-            let extension = name.rsplit_once('.').map_or("", |(_, extension)| extension);
-            READABLE_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str())
-        }
-        Some(mime) => READABLE_IMAGES.contains(&mime),
-    };
-    if !readable {
-        return Some(Err(NOT_AN_IMAGE));
-    }
-    if document.file_size.unwrap_or(0) > MAX_DOWNLOAD_BYTES as u64 {
-        return Some(Err(TOO_LARGE));
-    }
-    Some(Ok(photo(&document.file_id)))
+    let label = photo_file::check_label(
+        document.mime_type.as_deref(),
+        document.file_name.as_deref(),
+        document.file_size,
+    );
+    Some(label.map(|()| Received {
+        photo: photo(&document.file_id),
+        unproven: document.thumbnail.is_none(),
+        name: document.file_name.clone(),
+    }))
 }
 
 #[doc(hidden)]
@@ -517,7 +504,7 @@ async fn handle_photos(
     client: &TelegramClient,
     settings: &BotSettings,
     first: Message,
-    photos: Vec<std::result::Result<IncomingPhoto, Text>>,
+    photos: Vec<std::result::Result<Received, Skipped>>,
 ) -> Result<()> {
     if !first.chat.is_private() {
         return Ok(());
@@ -533,19 +520,23 @@ async fn handle_photos(
     if access.is_none() {
         return refuse(client, chat, &person).await;
     }
-    let refused: Vec<Text> = photos
-        .iter()
-        .filter_map(|p| p.as_ref().err().copied())
-        .collect();
-    let usable: Vec<IncomingPhoto> = photos
-        .iter()
-        .filter_map(|p| p.as_ref().ok().cloned())
-        .collect();
-
-    let mut notice = String::new();
-    if let Some(reason) = refused.first() {
-        notice = tr!("{} file(s) skipped: {reason}.", "{} file dilewati: {reason}.", refused.len());
+    // Nothing is saved without a free draft, so then nothing needs a closer look either.
+    let look = draft.is_some() && !generating;
+    let looks = photos.into_iter().map(|photo| async move {
+        let received = photo?;
+        if look && received.unproven && !client.is_image(&received.photo.url).await {
+            return Err(Skipped::not_an_image(received.name.as_deref()));
+        }
+        Ok(received.photo)
+    });
+    let (mut usable, mut skipped) = (Vec::new(), Vec::new());
+    for photo in futures_util::future::join_all(looks).await {
+        match photo {
+            Ok(photo) => usable.push(photo),
+            Err(file) => skipped.push(file),
+        }
     }
+    let notice = photo_file::skipped_notice(&skipped);
     if usable.is_empty() {
         client.send_message(chat, &notice, &Vec::new()).await?;
         return Ok(());

@@ -181,22 +181,8 @@ pub struct DiscordAttachment {
     pub url: String,
     pub content_type: Option<String>,
     pub size: Option<u64>,
-}
-
-impl DiscordAttachment {
-    pub fn is_image(&self) -> bool {
-        let by_mime = self
-            .content_type
-            .as_deref()
-            .map(|m| m.starts_with("image/"))
-            .unwrap_or(false);
-        let lower = self.filename.to_ascii_lowercase();
-        let by_ext = lower.ends_with(".jpg")
-            || lower.ends_with(".jpeg")
-            || lower.ends_with(".png")
-            || lower.ends_with(".webp");
-        by_mime || by_ext
-    }
+    /// Only on images Discord could read.
+    pub width: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

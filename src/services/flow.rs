@@ -694,17 +694,7 @@ pub async fn move_to_section(user_key: &str, forward: bool) -> Result<StepReply>
     }
 }
 
-pub async fn save_photos_for_user(
-    user_key: &str,
-    photos: &[IncomingPhoto],
-    channel_id: Option<&str>,
-    message_id: Option<&str>,
-) -> Result<(String, ButtonRows)> {
-    let session = get_active_session(user_key).await?;
-    save_photos(session, user_key, photos, channel_id, message_id).await
-}
-
-/// [`save_photos_for_user`] for an adapter that already looked up the user's active `session`.
+/// Adds `photos` to the user's active draft, `session`.
 pub async fn save_photos(
     session: Option<DocSessionRow>,
     user_key: &str,
