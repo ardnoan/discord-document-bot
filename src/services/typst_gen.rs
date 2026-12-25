@@ -58,15 +58,60 @@ pub struct DocumentRenderContext {
 /// memori per halaman.
 pub const MAX_PAGES: usize = 120;
 
+/// The photo as a PDF of one page, one point per pixel, with the JPEG inside as it is. Typst keeps
+/// every JPEG decoded until the document is done, over 4 MB each, although the finished PDF only
+/// needs the JPEG itself. It never decodes the photos in a PDF.
+fn photo_as_pdf(photo: &ProcessedImage) -> Vec<u8> {
+    let (width, height) = (photo.width, photo.height);
+    let draw = format!("q {width} 0 0 {height} 0 0 cm /P Do Q");
+    let objects = [
+        "<</Type/Catalog/Pages 2 0 R>>".to_string(),
+        "<</Type/Pages/Kids[3 0 R]/Count 1>>".to_string(),
+        format!(
+            "<</Type/Page/Parent 2 0 R/MediaBox[0 0 {width} {height}]\
+             /Resources<</XObject<</P 5 0 R>>>>/Contents 4 0 R>>"
+        ),
+        format!("<</Length {}>>stream\n{draw}\nendstream", draw.len()),
+        // `process_image` always writes RGB.
+        format!(
+            "<</Type/XObject/Subtype/Image/Width {width}/Height {height}/ColorSpace/DeviceRGB\
+             /BitsPerComponent 8/Filter/DCTDecode/Length {}>>stream\n",
+            photo.jpeg_bytes.len()
+        ),
+    ];
+    let mut pdf = Vec::with_capacity(photo.jpeg_bytes.len() + 1024);
+    pdf.extend_from_slice(b"%PDF-1.7\n");
+    let mut offsets = Vec::with_capacity(objects.len());
+    for (i, object) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n{object}", i + 1).as_bytes());
+        if i + 1 == objects.len() {
+            pdf.extend_from_slice(&photo.jpeg_bytes);
+            pdf.extend_from_slice(b"\nendstream");
+        }
+        pdf.extend_from_slice(b"\nendobj\n");
+    }
+    let table = pdf.len();
+    let size = objects.len() + 1;
+    pdf.extend_from_slice(format!("xref\n0 {size}\n0000000000 65535 f \n").as_bytes());
+    for offset in offsets {
+        pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!("trailer\n<</Size {size}/Root 1 0 R>>\nstartxref\n{table}\n%%EOF\n").as_bytes(),
+    );
+    pdf
+}
+
 /// Compile a Typst `.typ` template into PDF bytes purely in Rust (no external binaries).
 pub fn render_typst_pdf(template_source: &str, ctx: &DocumentRenderContext) -> Result<Vec<u8>> {
     let mut virtual_files: Vec<(String, Vec<u8>)> = Vec::with_capacity(ctx.photos.len());
     let mut photo_paths: Vec<String> = Vec::with_capacity(ctx.photos.len());
 
     for (i, photo) in ctx.photos.iter().enumerate() {
-        let vpath = format!("media/photo_{}.jpg", i + 1);
+        let vpath = format!("media/photo_{}.pdf", i + 1);
         photo_paths.push(vpath.clone());
-        virtual_files.push((vpath, photo.image.jpeg_bytes.clone()));
+        virtual_files.push((vpath, photo_as_pdf(&photo.image)));
     }
 
     let mut fields_dict = Dict::new();
@@ -146,11 +191,6 @@ pub fn render_typst_pdf(template_source: &str, ctx: &DocumentRenderContext) -> R
     inputs.insert("photos".into(), Value::Array(photo_dicts.into_iter().collect()));
     inputs.insert("sections".into(), Value::Array(sections_arr));
 
-    let static_refs: Vec<(&str, &[u8])> = virtual_files
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_slice()))
-        .collect();
-
     let engine = TypstEngine::builder()
         .main_file(template_source)
         .search_fonts_with(
@@ -158,7 +198,8 @@ pub fn render_typst_pdf(template_source: &str, ctx: &DocumentRenderContext) -> R
                 .include_system_fonts(false)
                 .include_embedded_fonts(true),
         )
-        .with_static_file_resolver(static_refs)
+        // Handed over, not copied.
+        .with_static_file_resolver(virtual_files.iter_mut().map(|(k, v)| (k.as_str(), std::mem::take(v))))
         .build();
 
     let compiled = engine.compile_with_input(inputs);
@@ -305,6 +346,26 @@ mod tests {
         );
         // The smallest and the most extreme sizes still render.
         check_capture_d2p(&[(1, 1), (1600, 1), (1, 5000), (120, 80)], "");
+    }
+
+    #[test]
+    fn photos_go_into_the_document_without_being_decoded() {
+        let mut ctx = sample_ctx();
+        // Nothing can decode this, so a document that has it never tried to.
+        let undecodable = b"\xFF\xD8\xFF not a real photo \xFF\xD9".repeat(50);
+        ctx.photos[0].image.jpeg_bytes = undecodable.clone();
+        for tpl in [
+            include_str!("../../resources/templates/d2p_starter.typ"),
+            include_str!("../../resources/templates/d2p_v2.typ"),
+            include_str!("../../resources/templates/d2p_v3_full.typ"),
+        ] {
+            // Without a size, a photo is as large as before: one point per pixel.
+            let size = "#for p in sys.inputs.photos { context assert.eq(measure(image(p.path)), \
+                        (width: 400pt, height: 250pt)) }";
+            let pdf = render_typst_pdf(&format!("{tpl}\n{size}"), &ctx).unwrap();
+            let photos = pdf.windows(undecodable.len()).filter(|part| *part == undecodable);
+            assert_eq!(photos.count(), 1);
+        }
     }
 
     #[test]
