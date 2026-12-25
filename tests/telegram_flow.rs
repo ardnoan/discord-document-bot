@@ -460,8 +460,12 @@ struct Bot(JoinHandle<()>);
 
 impl Bot {
     fn start(client: TelegramClient, retry: Duration) -> Self {
+        Self::start_waiting(client, retry, Duration::ZERO)
+    }
+
+    fn start_waiting(client: TelegramClient, retry: Duration, poll: Duration) -> Self {
         let options = PollOptions {
-            poll: Duration::ZERO,
+            poll,
             backoff: [retry; 5],
             rejected: retry,
             conflict: retry,
@@ -525,6 +529,37 @@ async fn polling_survives_errors_and_handles_each_update_once(
     assert!(calls.iter().any(|c| c.method == "deleteWebhook"));
     drop(bot);
     Ok(())
+}
+
+#[laravel::test]
+async fn after_a_lost_connection_the_first_try_does_not_wait(
+    _app: Application,
+) -> laravel::Result<()> {
+    let telegram = ready().await?;
+    telegram.reply_next("getUpdates", json!("<html>502</html>"));
+    let poll = Duration::from_secs(10);
+    let _bot = Bot::start_waiting(client(&telegram), Duration::from_millis(5), poll);
+
+    let waits = |calls: &[Call]| -> Vec<i64> {
+        let polls = calls.iter().filter(|c| c.method == "getUpdates");
+        polls.filter_map(|c| c.params["timeout"].as_i64()).collect()
+    };
+    telegram
+        .wait_for("three polls", |calls| waits(calls).len() >= 3)
+        .await;
+    assert_eq!(waits(&telegram.calls())[..3], [10, 0, 10]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_dead_connection_is_given_up_soon() {
+    // Accepts the connection but never answers, like a line that died unnoticed.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", silent.local_addr().unwrap());
+    let client = TelegramClient::with_api_base(TOKEN, &base);
+    let updates = client.updates(None, Duration::ZERO);
+    let given_up = tokio::time::timeout(Duration::from_secs(10), updates).await;
+    assert!(given_up.expect("still waiting after 10 seconds").is_err());
 }
 
 #[tokio::test]

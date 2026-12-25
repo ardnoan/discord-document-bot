@@ -75,7 +75,9 @@ pub struct PollOptions {
 impl Default for PollOptions {
     fn default() -> Self {
         Self {
-            poll: Duration::from_secs(50),
+            // Telegram allows longer, but this also bounds how late a message can come through when
+            // the connection dies.
+            poll: Duration::from_secs(10),
             backoff: [1, 2, 5, 20, 60].map(Duration::from_secs),
             rejected: Duration::from_secs(5 * 60),
             conflict: Duration::from_secs(30),
@@ -99,6 +101,7 @@ pub async fn poll_forever(client: TelegramClient, settings: BotSettings, options
     let mut offset = None;
     let mut ready = false;
     let mut failures = 0;
+    let mut lost_at = Instant::now();
     // The last lasting problem logged as ERROR, and when.
     let mut logged: Option<(&str, Instant)> = None;
     loop {
@@ -107,7 +110,9 @@ pub async fn poll_forever(client: TelegramClient, settings: BotSettings, options
                 let bot = client.prepare().await?;
                 tracing::info!(bot, "Telegram bot READY!");
             }
-            client.updates(offset, options.poll).await
+            // After a failure without waiting, to know at once that the connection is back.
+            let wait = if failures > 0 { Duration::ZERO } else { options.poll };
+            client.updates(offset, wait).await
         }
         .await;
         let updates = match polled {
@@ -131,6 +136,9 @@ pub async fn poll_forever(client: TelegramClient, settings: BotSettings, options
                         options.backoff[failures.min(options.backoff.len() - 1)],
                     ),
                 };
+                if failures == 0 {
+                    lost_at = Instant::now();
+                }
                 failures += 1;
                 let news = advice.filter(|advice| {
                     logged.is_none_or(|(last, at)| {
@@ -142,6 +150,12 @@ pub async fn poll_forever(client: TelegramClient, settings: BotSettings, options
                         logged = Some((advice, Instant::now()));
                         tracing::error!("Bot Telegram tidak bisa berjalan: {advice}");
                     }
+                    // Connections drop now and then, and the next try nearly always works.
+                    None if failures == 1 => tracing::info!(
+                        error = %err,
+                        retry_seconds = wait.as_secs(),
+                        "Koneksi Telegram putus sebentar, menyambung lagi"
+                    ),
                     None => tracing::warn!(
                         error = %err,
                         retry_seconds = wait.as_secs(),
@@ -153,7 +167,8 @@ pub async fn poll_forever(client: TelegramClient, settings: BotSettings, options
             }
         };
         if failures > 0 {
-            tracing::info!(failures, "Bot Telegram tersambung lagi");
+            let offline_seconds = format!("{:.1}", lost_at.elapsed().as_secs_f32());
+            tracing::info!(offline_seconds, failures, "Bot Telegram tersambung lagi");
         }
         ready = true;
         failures = 0;

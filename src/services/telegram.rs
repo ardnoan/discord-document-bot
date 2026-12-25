@@ -28,6 +28,9 @@ pub const MAX_DOWNLOAD_BYTES: usize = photo_file::MAX_FILE_BYTES as usize;
 
 /// Limit for calls that don't wait for anything on Telegram's side.
 const CALL_TIMEOUT: Duration = Duration::from_secs(20);
+/// How much later than asked Telegram's answer to a wait for updates may come. A connection that
+/// died unnoticed holds up every new message until then, so this is short.
+const UPDATES_MARGIN: Duration = Duration::from_secs(5);
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long a look at the start of a file may take.
 const LOOK_TIMEOUT: Duration = Duration::from_secs(3);
@@ -318,7 +321,7 @@ impl TelegramClient {
             "allowed_updates": ["message", "callback_query"],
         });
         let updates = self
-            .call_within("getUpdates", &params, wait + CALL_TIMEOUT)
+            .call_within("getUpdates", &params, wait + UPDATES_MARGIN)
             .await?;
         Ok(updates.as_array().cloned().unwrap_or_default())
     }
