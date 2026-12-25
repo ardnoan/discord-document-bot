@@ -339,6 +339,19 @@ async fn a_failed_upload_can_be_tried_again(_app: Application) -> laravel::Resul
     assert!(calls.last().unwrap().text().contains("Dokumen selesai"));
     assert_eq!(draft_status().await?, "completed");
 
+    // A document that is too large fails every time, so there is no button to try again.
+    let d2p = choice(&telegram, "Foto saja").await?;
+    send(&telegram, vec![press(&d2p)]).await?;
+    send(&telegram, vec![photo("FOTO-1")]).await?;
+    telegram.fail_next("sendDocument", 413, "Request Entity Too Large");
+    let calls = send(&telegram, vec![text("/create_doc")]).await?;
+    let last = calls.last().unwrap();
+    assert!(last.text().contains("terlalu besar untuk Telegram"), "{}", last.text());
+    assert!(last.text().contains("tetap tersimpan"), "{}", last.text());
+    assert!(last.buttons().is_empty());
+    assert_eq!(draft_status().await?, "collecting_photos");
+    send(&telegram, vec![text("/cancel")]).await?;
+
     // The draft must not stay locked when even the "please wait" message can't be sent.
     let d2p = choice(&telegram, "Foto saja").await?;
     send(&telegram, vec![press(&d2p)]).await?;

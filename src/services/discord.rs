@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use crate::domain::lang::{pick, tr};
 use crate::domain::platform::Platform;
 use crate::services::doc_service::{PhotoSource, SessionPhotoRow};
-use crate::services::flow::Person;
+use crate::services::flow::{Person, SendFailure};
 use crate::services::stored_file::StoredFile;
 use crate::services::ui::{ButtonDef, ButtonStyle, SelectDef};
 
@@ -33,11 +33,22 @@ const CHANNEL_FILE_PATIENCE: Duration = Duration::from_secs(90);
 
 /// Why Discord did not take a request.
 #[derive(Debug, thiserror::Error)]
-enum SendError {
+pub enum SendError {
     #[error("{}", pick("Discord is limiting what the bot's server may send (429). Try again in a few minutes", "Discord sedang membatasi kiriman dari server bot (429). Coba lagi beberapa menit lagi"))]
     RateLimited,
+    #[error("{}", pick("the file is too large for Discord", "file terlalu besar untuk Discord"))]
+    TooLarge,
     #[error("{0}")]
     Failed(String),
+}
+
+impl From<SendError> for SendFailure {
+    fn from(err: SendError) -> Self {
+        match err {
+            SendError::TooLarge => Self::TooLarge(Platform::Discord),
+            err => Self::Other(err.into()),
+        }
+    }
 }
 
 /// A finished document to upload.
@@ -707,6 +718,9 @@ impl DiscordClient {
             let after = header("retry-after");
             let scope = header("x-ratelimit-scope");
             let body = resp.text().await.unwrap_or_default();
+            if status == StatusCode::PAYLOAD_TOO_LARGE {
+                return Err(SendError::TooLarge);
+            }
             if status != StatusCode::TOO_MANY_REQUESTS {
                 return Err(SendError::Failed(format!(
                     "Discord {what} error ({status}): {body}"
@@ -788,7 +802,7 @@ impl DiscordClient {
         interaction_token: &str,
         channel_id: Option<&str>,
         file: &FileMessage<'_>,
-    ) -> Result<Option<SentFile>> {
+    ) -> std::result::Result<Option<SentFile>, SendError> {
         let url = self.original_url(app_id, interaction_token);
         let payload = json!({
             "content": truncate_str(file.content, 1950),
@@ -811,7 +825,7 @@ impl DiscordClient {
         interaction_token: &str,
         channel_id: Option<&str>,
         file: &FileMessage<'_>,
-    ) -> Result<Option<SentFile>> {
+    ) -> std::result::Result<Option<SentFile>, SendError> {
         let url = self.api_url(format_args!("/webhooks/{app_id}/{interaction_token}"));
         let payload = followup_file_payload(file.content);
         let sent = self
@@ -829,7 +843,7 @@ impl DiscordClient {
         sent: std::result::Result<Response, SendError>,
         channel_id: Option<&str>,
         file: &FileMessage<'_>,
-    ) -> Result<Option<SentFile>> {
+    ) -> std::result::Result<Option<SentFile>, SendError> {
         let resp = match (sent, channel_id) {
             (Err(SendError::RateLimited), Some(channel_id)) => self
                 .post_channel_file(channel_id, file)
@@ -837,7 +851,10 @@ impl DiscordClient {
                 // The bot may not be a member there; what stopped it first is the real reason.
                 .map_err(|err| {
                     tracing::warn!(error = %err, "Sending the document to the channel failed too");
-                    SendError::RateLimited
+                    match err {
+                        SendError::TooLarge => err,
+                        _ => SendError::RateLimited,
+                    }
                 })?,
             (sent, _) => sent?,
         };
@@ -920,7 +937,7 @@ impl DiscordClient {
         &self,
         channel_id: &str,
         file: &FileMessage<'_>,
-    ) -> Result<Option<SentFile>> {
+    ) -> std::result::Result<Option<SentFile>, SendError> {
         let resp = self.post_channel_file(channel_id, file).await?;
         Ok(read_sent_file(resp).await)
     }

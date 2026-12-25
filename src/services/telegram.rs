@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use crate::domain::lang::pick;
 use crate::domain::platform::Platform;
 use crate::services::doc_service::{PhotoSource, SessionPhotoRow};
-use crate::services::flow::{OutgoingFile, Person};
+use crate::services::flow::{OutgoingFile, Person, SendFailure};
 use crate::services::photo_file;
 use crate::services::stored_file::StoredFile;
 use crate::services::ui::{ButtonRows, SelectDef};
@@ -31,6 +31,8 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(20);
 /// How much later than asked Telegram's answer to a wait for updates may come. A connection that
 /// died unnoticed holds up every new message until then, so this is short.
 const UPDATES_MARGIN: Duration = Duration::from_secs(5);
+/// The largest file a bot may send.
+const MAX_UPLOAD_BYTES: usize = 50 * 1024 * 1024;
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long a look at the start of a file may take.
 const LOOK_TIMEOUT: Duration = Duration::from_secs(3);
@@ -74,6 +76,15 @@ impl TelegramError {
     /// The URL holds the bot token, so it never leaves this function.
     fn network(err: reqwest::Error) -> Self {
         Self::Network(err.without_url().to_string())
+    }
+}
+
+impl From<TelegramError> for SendFailure {
+    fn from(err: TelegramError) -> Self {
+        match err {
+            TelegramError::Api { code: 413, .. } => Self::TooLarge(Platform::Telegram),
+            err => Self::Other(err.into()),
+        }
     }
 }
 
@@ -398,7 +409,10 @@ impl TelegramClient {
         &self,
         chat_id: i64,
         file: OutgoingFile,
-    ) -> Result<Option<StoredFile>> {
+    ) -> std::result::Result<Option<StoredFile>, SendFailure> {
+        if file.bytes.len() > MAX_UPLOAD_BYTES {
+            return Err(SendFailure::TooLarge(Platform::Telegram));
+        }
         let caption = to_html(&shorten(&file.caption, MAX_CAPTION_CHARS));
         // Shared, not copied, when the upload has to be sent again.
         let bytes = bytes::Bytes::from(file.bytes);

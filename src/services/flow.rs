@@ -163,6 +163,35 @@ pub struct CreateDocClaim {
     resume_status: String,
 }
 
+/// Why a finished document did not reach the user.
+pub enum SendFailure {
+    /// The platform takes no file of this size, so sending it again can't help.
+    TooLarge(Platform),
+    Other(laravel::Error),
+}
+
+impl From<laravel::Error> for SendFailure {
+    fn from(err: laravel::Error) -> Self {
+        Self::Other(err)
+    }
+}
+
+/// Tells the user what to do about a document of `size` bytes that `platform` does not take.
+fn too_large_message(platform: Platform, size: usize) -> String {
+    let mb = size.div_ceil(1024 * 1024);
+    match platform {
+        // Servers with boosts allow more.
+        Platform::Discord => tr!(
+            "the document is {mb} MB, too large for Discord (usually at most 10 MB). Make it with fewer photos, or make it on Telegram (at most 50 MB).",
+            "ukuran dokumennya {mb} MB, terlalu besar untuk Discord (biasanya paling besar 10 MB). Bagi jadi beberapa dokumen dengan foto lebih sedikit, atau buat lewat Telegram (paling besar 50 MB)."
+        ),
+        Platform::Telegram => tr!(
+            "the document is {mb} MB, too large for Telegram (at most 50 MB). Make it with fewer photos.",
+            "ukuran dokumennya {mb} MB, terlalu besar untuk Telegram (paling besar 50 MB). Bagi jadi beberapa dokumen dengan foto lebih sedikit."
+        ),
+    }
+}
+
 /// Why a Create Doc job failed, and whether the draft is collecting again so a retry can work.
 pub struct CreateDocFailure {
     pub message: String,
@@ -1362,7 +1391,7 @@ pub async fn create_doc<S, F>(
 ) -> std::result::Result<(), CreateDocFailure>
 where
     S: FnOnce(OutgoingFile) -> F,
-    F: Future<Output = Result<Option<StoredFile>>>,
+    F: Future<Output = std::result::Result<Option<StoredFile>, SendFailure>>,
 {
     let (doc, doc_name) = generate_claimed(source, person, claim).await?;
     let file = OutgoingFile {
@@ -1371,14 +1400,19 @@ where
         mime_type: doc.mime_type.clone(),
         bytes: doc.bytes,
     };
+    let size = file.bytes.len();
     let upload = async {
         let t_send = std::time::Instant::now();
         let sent = send(file).await;
         (sent, t_send.elapsed().as_millis() as i64)
     };
     let (log_id, (sent, upload_ms)) = tokio::join!(log_generation(&doc.log, &doc.metrics), upload);
-    let error = sent.as_ref().err().map(ToString::to_string);
-    let outcome = sent.map_err(|err| err.to_string());
+    let too_large = matches!(sent, Err(SendFailure::TooLarge(_)));
+    let outcome = sent.map_err(|failure| match failure {
+        SendFailure::TooLarge(platform) => too_large_message(platform, size),
+        SendFailure::Other(err) => err.to_string(),
+    });
+    let error = outcome.as_ref().err().cloned();
     let complete = async {
         if error.is_none() {
             complete_claim(claim).await;
@@ -1389,7 +1423,17 @@ where
         record_upload_timing(log_id, doc.metrics, upload_ms, &doc.filename, outcome),
     );
     match error {
-        Some(message) => Err(release_claim_failure(claim, message).await),
+        Some(message) => {
+            let mut failure = release_claim_failure(claim, message).await;
+            if too_large && failure.retryable {
+                failure.retryable = false;
+                failure.message.push_str(pick(
+                    "\n\nYour draft is still saved. Cancel it with `/cancel` to start again.",
+                    "\n\nDraft Anda tetap tersimpan. Batalkan dengan `/cancel` untuk mulai lagi.",
+                ));
+            }
+            Err(failure)
+        }
         None => Ok(()),
     }
 }

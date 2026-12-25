@@ -4522,6 +4522,42 @@ async fn create_doc_upload_failure_offers_retry_end_to_end(
     Ok(())
 }
 
+#[laravel::test]
+async fn a_document_too_large_for_discord_says_what_to_do(
+    app: Application,
+) -> laravel::Result<()> {
+    const TOO_LARGE: &str = r#"{"message":"Request entity too large","code":40005}"#;
+    seeder::ensure_seeded().await?;
+    let discord = FakeDiscord::start();
+    let draft = draft_with_photo(&app, &discord).await?;
+    let before = session_status(draft).await?;
+
+    discord.reply_next("POST", FOLLOWUP, 413, TOO_LARGE);
+    run_create_doc(&discord, click("create_doc")).await?;
+    let failed = discord.api_requests().last().unwrap().payload();
+    let text = content_text(&failed);
+    assert!(text.contains("terlalu besar untuk Discord"), "{failed}");
+    assert!(text.contains("lewat Telegram") && text.contains("tetap tersimpan"), "{failed}");
+    // Trying again would fail again.
+    assert_eq!(failed["components"], json!([]));
+    assert_eq!(session_status(draft).await?, before);
+    let (status, error) = latest_log_status().await?;
+    assert_eq!(status, "error");
+    assert!(error.unwrap_or_default().contains("terlalu besar"));
+
+    // The same for `!create_doc`, which sends a channel message.
+    discord.clear();
+    discord.reply_next("POST", CHANNEL_MESSAGES, 200, r#"{"id":"1"}"#);
+    discord.reply_next("POST", CHANNEL_MESSAGES, 413, TOO_LARGE);
+    gateway_create_doc(&discord).await?;
+    let failed = discord.api_requests().last().unwrap().payload();
+    let text = content_text(&failed);
+    assert!(text.contains("terlalu besar untuk Discord"), "{failed}");
+    assert_eq!(text.matches("tetap tersimpan").count(), 1, "{failed}");
+    assert_eq!(session_status(draft).await?, before);
+    Ok(())
+}
+
 /// Status and error message of the newest `generation_logs` row.
 async fn latest_log_status() -> laravel::Result<(String, Option<String>)> {
     #[derive(db::FromRow)]
