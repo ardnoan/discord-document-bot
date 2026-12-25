@@ -41,7 +41,8 @@ subtle = "2"
 regex = "1"
 base64 = "0.22"
 
-# Batas memori dan CPU untuk proses anak preview (setrlimit), hanya di Linux.
+# Batas memori dan CPU untuk proses anak preview (setrlimit) dan pengembalian memori foto ke sistem
+# (mallopt), hanya di Linux.
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 
