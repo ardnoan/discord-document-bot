@@ -58,35 +58,50 @@ pub struct DocumentRenderContext {
 /// memori per halaman.
 pub const MAX_PAGES: usize = 120;
 
+/// The sRGB profile Typst itself writes into a PDF (from krilla, CC0).
+const SRGB_PROFILE: &[u8] = include_bytes!("../../resources/icc/sRGB-v4.icc");
+
 /// The photo as a PDF of one page, one point per pixel, with the JPEG inside as it is. Typst keeps
 /// every JPEG decoded until the document is done, over 4 MB each, although the finished PDF only
 /// needs the JPEG itself. It never decodes the photos in a PDF.
+///
+/// The photo names its color profile: Typst puts the page in a group that has one, and Microsoft
+/// Edge shows a photo without a profile in such a group far too dark.
 fn photo_as_pdf(photo: &ProcessedImage) -> Vec<u8> {
     let (width, height) = (photo.width, photo.height);
     let draw = format!("q {width} 0 0 {height} 0 0 cm /P Do Q");
-    let objects = [
-        "<</Type/Catalog/Pages 2 0 R>>".to_string(),
-        "<</Type/Pages/Kids[3 0 R]/Count 1>>".to_string(),
-        format!(
-            "<</Type/Page/Parent 2 0 R/MediaBox[0 0 {width} {height}]\
-             /Resources<</XObject<</P 5 0 R>>>>/Contents 4 0 R>>"
+    // Each object, and its stream if it has one.
+    let objects: [(String, Option<&[u8]>); 6] = [
+        ("<</Type/Catalog/Pages 2 0 R>>".into(), None),
+        ("<</Type/Pages/Kids[3 0 R]/Count 1>>".into(), None),
+        (
+            format!(
+                "<</Type/Page/Parent 2 0 R/MediaBox[0 0 {width} {height}]\
+                 /Resources<</XObject<</P 5 0 R>>>>/Contents 4 0 R>>"
+            ),
+            None,
         ),
-        format!("<</Length {}>>stream\n{draw}\nendstream", draw.len()),
+        (format!("<</Length {}>>", draw.len()), Some(draw.as_bytes())),
         // `process_image` always writes RGB.
-        format!(
-            "<</Type/XObject/Subtype/Image/Width {width}/Height {height}/ColorSpace/DeviceRGB\
-             /BitsPerComponent 8/Filter/DCTDecode/Length {}>>stream\n",
-            photo.jpeg_bytes.len()
+        (
+            format!(
+                "<</Type/XObject/Subtype/Image/Width {width}/Height {height}\
+                 /ColorSpace[/ICCBased 6 0 R]/BitsPerComponent 8/Filter/DCTDecode/Length {}>>",
+                photo.jpeg_bytes.len()
+            ),
+            Some(&photo.jpeg_bytes),
         ),
+        (format!("<</N 3/Length {}>>", SRGB_PROFILE.len()), Some(SRGB_PROFILE)),
     ];
-    let mut pdf = Vec::with_capacity(photo.jpeg_bytes.len() + 1024);
+    let mut pdf = Vec::with_capacity(photo.jpeg_bytes.len() + 2048);
     pdf.extend_from_slice(b"%PDF-1.7\n");
     let mut offsets = Vec::with_capacity(objects.len());
-    for (i, object) in objects.iter().enumerate() {
+    for (i, (object, stream)) in objects.iter().enumerate() {
         offsets.push(pdf.len());
         pdf.extend_from_slice(format!("{} 0 obj\n{object}", i + 1).as_bytes());
-        if i + 1 == objects.len() {
-            pdf.extend_from_slice(&photo.jpeg_bytes);
+        if let Some(stream) = stream {
+            pdf.extend_from_slice(b"stream\n");
+            pdf.extend_from_slice(stream);
             pdf.extend_from_slice(b"\nendstream");
         }
         pdf.extend_from_slice(b"\nendobj\n");
@@ -365,6 +380,10 @@ mod tests {
             let pdf = render_typst_pdf(&format!("{tpl}\n{size}"), &ctx).unwrap();
             let photos = pdf.windows(undecodable.len()).filter(|part| *part == undecodable);
             assert_eq!(photos.count(), 1);
+            // Microsoft Edge shows photos without a color profile far too dark.
+            let text = String::from_utf8_lossy(&pdf);
+            let photo = text.split("endobj").find(|object| object.contains("/DCTDecode")).unwrap();
+            assert!(photo.contains("/ICCBased") && !text.contains("/DeviceRGB"), "{photo}");
         }
     }
 
